@@ -13,6 +13,14 @@ local PGN bytes OR one bounded public Lichess NDJSON response
     -> immutable input snapshots + W/D/L forecasts + outcomes
     -> append-only SQLite ledger (authority)
     -> deterministic derived metrics and read-only reports
+
+validated Lichess NDJSON with SAN moves
+    -> strict legal SAN replay into UCI moves
+    -> one local Stockfish UCI subprocess
+    -> fixed-node, one-thread, cleared-hash position evaluations
+    -> post-game move and game features
+    -> append-only engine evidence tables
+    -> read-only Stockfish report
 ```
 
 The chess adapter is the only chess-specific ingestion boundary. It maps White
@@ -46,8 +54,10 @@ derived reads and cannot rewrite source evidence.
 
 The Lichess adapter makes exactly one anonymous request to the configured public
 user-game export URL. It requests only finished, rated, standard games in
-selected ordinary time controls, chronological order, with moves, engine
-evaluations, clocks, opening, and annotations disabled. The system caps a
+selected ordinary time controls and chronological order. Calibration disables
+moves, engine evaluations, clocks, opening, and annotations. The separate local
+Stockfish route requests SAN moves but still disables remote engine evaluation
+and every unrelated field. The system caps a
 request at 1,000 games, locally caps the selected sample to the requested
 number, and hard-caps a response at 1,100 games and 32 MiB. The separate hard
 ceiling allows a small server-side overshoot to be preserved and validated
@@ -92,6 +102,29 @@ which is walk-forward evaluation rather than a frozen batch prediction.
 `calibration_experiments`, `calibration_candidates`, and
 `experiment_forecasts` are append-only derived-audit tables linked to the
 validated source acquisition and exact forecast rows.
+
+## Post-game engine boundary
+
+The Stockfish route is deliberately parallel to the forecast path, not an input
+to it. Strict SAN replay resolves legal source moves into UCI coordinate moves
+without importing ParlAWL or a chess-library dependency. Castling, promotion,
+en passant, disambiguation, path blocking, friendly occupancy, and king safety
+are enforced. Stockfish's diagnostic FEN must encode the same ply count, so an
+ignored or truncated move sequence fails before analysis is trusted.
+
+The local engine must identify itself as Stockfish and expose `Threads`,
+`Hash`, `Clear Hash`, and `UCI_ShowWDL`. Every position uses one thread, the
+configured fixed node count, and a cleared hash. Only an exact, non-bound score
+is accepted. Scores and WDL are normalized to White; mate transitions remain a
+separate category and are never presented as centipawn loss.
+
+`engine_analysis_runs`, `engine_analysis_games`,
+`engine_position_evaluations`, `engine_move_features`, and
+`engine_game_features` are append-only. A run requires a validated acquisition.
+Its identity includes that acquisition, engine name and author, binary SHA-256,
+resolved executable path, SAN converter version, node limit, hash size, and the
+one-thread contract. Offline
+replay can repair derived analysis without repeating source acquisition.
 
 ## Generic extension seam
 

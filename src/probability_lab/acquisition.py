@@ -354,6 +354,30 @@ class AcquisitionStore:
             raise LedgerConflictError("source acquisition raw bytes failed hash verification")
         return body
 
+    def get(self, acquisition_id: str) -> SourceAcquisition:
+        require_nonempty(acquisition_id, "acquisition_id")
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT * FROM source_acquisitions WHERE acquisition_id = ?",
+                (acquisition_id,),
+            ).fetchone()
+        if row is None:
+            raise LedgerNotFoundError("source acquisition does not exist")
+        return _row_to_acquisition(row)
+
+    def require_validated(self, acquisition: SourceAcquisition) -> None:
+        with closing(self._connect()) as connection:
+            dispositions = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT disposition FROM source_acquisition_assessments "
+                    "WHERE acquisition_id = ?",
+                    (acquisition.acquisition_id,),
+                ).fetchall()
+            }
+        if "validated" not in dispositions or "blocked" in dispositions:
+            raise LedgerConflictError("source acquisition is not validated for promotion")
+
 
 def read_acquisition_rows(database_path: Path) -> tuple[dict[str, object], ...]:
     if not database_path.is_file():

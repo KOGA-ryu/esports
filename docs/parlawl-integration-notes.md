@@ -69,3 +69,11 @@ No license, copying notice, or third-party notice was tracked in the reviewed
 ParlAWL tree. Therefore no ParlAWL source was copied. Licensing and provenance
 must be clarified before extraction or redistribution; design-level adaptation
 is the only recommendation in this milestone.
+
+## Milestone 3 outcome
+
+The later adapter is now implemented independently. It does not import
+`python-chess`, ParlAWL code, or ParlAWL runtime state. A dependency-free strict
+SAN replay module emits UCI moves, and a standard-library subprocess boundary
+speaks directly to a separately installed Stockfish executable. Engine analysis
+remains append-only post-game evidence and is not a pre-match model feature.

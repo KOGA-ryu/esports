@@ -9,3 +9,8 @@ quality or real-world calibration.
 shape follows the public Lichess `GameJson` schema reviewed on 2026-08-15, but
 its game IDs, usernames, ratings, timestamps, and outcomes are invented. It was
 not downloaded from Lichess and makes no claim about a real account.
+
+`lichess_engine_games.ndjson` is a freely authored two-game synthetic move
+fixture. It uses legal SAN move sequences for Fool's Mate and Scholar's Mate,
+with invented IDs, users, ratings, and timestamps. It was not downloaded from
+Lichess and contains no engine output.

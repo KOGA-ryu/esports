@@ -49,6 +49,18 @@ outcomes are unavailable to selection. Once parameters are fixed, test games
 are forecast in order; a result can affect a later test forecast only after its
 recorded `lastMoveAt` boundary.
 
+## Stockfish is post-game evidence
+
+Every Stockfish position depends on moves that occurred after the game began.
+Its evaluations, move-loss categories, mate transitions, volatility, and game
+aggregates are therefore stored in a separate post-game evidence class. They do
+not receive a forecast `as_of_utc`, do not enter a `PreMatchFeatureSnapshot`,
+and cannot be joined into the current pre-match Davidson-Elo model.
+
+These features can later describe historical player tendencies only after a
+new experiment defines a strictly earlier training window and freezes aggregates
+before each forecasted game. This milestone does not make that inference.
+
 ## What the boundary proves
 
 It proves that this implementation does not update its internal rating state

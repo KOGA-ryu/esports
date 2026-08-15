@@ -32,11 +32,20 @@ quality, profitability, or an edge over any market.
 - Deterministic parameter selection on a chronological training partition and
   a held-out test report for both internal chronological ratings and Lichess's
   declared pre-match ratings.
+- A dependency-free SAN replay boundary and direct local Stockfish UCI runner.
+  It uses one thread, a fixed node budget, a fixed hash size, clears hash before
+  every position, validates every returned FEN, and records the exact engine
+  binary hash.
+- Append-only post-game position evaluations, move-loss categories, separate
+  mate transitions, per-game aggregates, offline acquisition replay, and a
+  read-only Stockfish report.
 - Network-free deterministic tests and a freely authored synthetic fixture.
 
 ## Quick start
 
-No runtime dependency beyond Python 3.11 is required.
+No core runtime dependency beyond Python 3.11 is required. Stockfish analysis
+requires a separately installed Stockfish executable; no engine binary is
+bundled with this repository.
 
 ```sh
 python3 -m venv .venv
@@ -114,6 +123,54 @@ score was `0.4694258398`, compared with `0.5242311764` for the internally
 updated baseline. This is a pipeline acceptance result, not evidence of a
 repeatable predictive or betting edge.
 
+## Local Stockfish analysis
+
+Plan a two-game move acquisition and local engine run without network access,
+starting Stockfish, or creating a store:
+
+```sh
+probability-lab stockfish-lichess-user USERNAME \
+  --store work/stockfish-lab.sqlite3 \
+  --engine /ABSOLUTE/PATH/TO/stockfish --max-games 2
+```
+
+Run the source and engine boundaries explicitly, then read the post-game
+report:
+
+```sh
+probability-lab stockfish-lichess-user USERNAME \
+  --store work/stockfish-lab.sqlite3 \
+  --engine /ABSOLUTE/PATH/TO/stockfish --max-games 2 \
+  --node-limit 10000 --live-source --run-engine
+probability-lab stockfish-report --store work/stockfish-lab.sqlite3
+```
+
+If engine parsing fails after the source has already been validated, replay the
+preserved bytes without contacting Lichess:
+
+```sh
+probability-lab stockfish-replay-acquisition USERNAME \
+  --store work/stockfish-lab.sqlite3 --acquisition ACQUISITION_ID \
+  --engine /ABSOLUTE/PATH/TO/stockfish --max-games 2 \
+  --node-limit 10000 --run-engine
+```
+
+On 2026-08-15, the isolated acceptance run preserved two public historical
+games in one acquisition with content SHA-256
+`894b14b23d679dfaa95d360983e3d51e874460934eed4f9fff8cd9bacc9a5b5c`.
+The first source pass exposed SAN rather than UCI move notation. After strict
+SAN replay was added, Stockfish exposed a final bounded score; the runner was
+repaired to select the latest exact score and reject runs containing only
+bounds. Offline replay then analysed 73 positions and 71 transitions with
+Stockfish 18 at 10,000 nodes, one thread, and 16 MiB hash.
+
+The run ID is
+`stockfish-analysis-run-v1:592d699a2faebaf69f17bdaf428c12275e4eb646007ad3d2279d7c8ce026c082`.
+An identical replay produced zero new rows, and SQLite integrity and
+foreign-key checks passed. Mate-driven transitions are counted separately from
+centipawn loss rather than converted into misleading enormous values. The live
+store and engine output were not committed.
+
 Run the deterministic gate:
 
 ```sh
@@ -138,15 +195,17 @@ retrospective simulation contract, not proof that a forecast existed live.
 See [architecture](docs/architecture.md), the
 [no-lookahead contract](docs/no-lookahead.md), and the
 [model card](docs/model-card.md). The exact live-source boundary is in the
-[Lichess source contract](docs/lichess-source-contract.md). A read-only review of the user's existing
+[Lichess source contract](docs/lichess-source-contract.md) and the
+[Stockfish contract](docs/stockfish-contract.md). A read-only review of the user's existing
 ParlAWL chess application is recorded in
 [ParlAWL integration notes](docs/parlawl-integration-notes.md); no code, cache,
 credential, or live service was imported.
 
 ## Deliberate non-goals
 
-No live odds, wagering, money movement, market comparison, Discord alerts,
-Stockfish evaluation, AI analysis, crawling, UI, roster/map/patch features, or
-bulk downloaded chess corpus is included. The only live source path is one
-explicit bounded public Lichess export. Market probabilities, when introduced
-in a future milestone, must remain separate from model probabilities.
+No live odds, wagering, money movement, market comparison, Discord alerts, AI
+analysis, crawling, UI, roster/map/patch features, or bulk downloaded chess
+corpus is included. The only live source path is one explicit bounded public
+Lichess export. Stockfish output is post-game evidence only. Market
+probabilities, when introduced in a future milestone, must remain separate from
+model probabilities.
