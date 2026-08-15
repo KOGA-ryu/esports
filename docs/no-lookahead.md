@@ -26,6 +26,29 @@ Sorting source rows by event time is allowed; inventing an order for timestamp
 ties is not. A future live system will need independently captured availability
 timestamps and cannot reuse the PGN fallback as proof of live publication.
 
+## Lichess timestamps and retrospective availability
+
+For a validated Lichess game, `createdAt` is the event start and `lastMoveAt` is
+the earliest outcome-observation time accepted by this adapter. The export is
+sorted oldest first. The chronological model requires each preceding result to
+be observed strictly before the next event starts. Equal-time or overlapping
+games remain in the preserved response but are deterministically excluded from
+the sequential calibration sample instead of receiving a guessed update order.
+The exclusion count is explicit in the live command output and acquisition
+assessment.
+
+The acquisition itself occurs when this program downloads the historical
+export, often long after every game. Therefore a backtest snapshot at
+`createdAt` means “features whose semantics describe the pre-match state,” not
+proof the program actually possessed those bytes then. Every Lichess snapshot
+labels its source rating as retrospective, and reports repeat that no historical
+forecast is claimed to have existed live.
+
+Parameter selection uses only the chronological training partition. Held-out
+outcomes are unavailable to selection. Once parameters are fixed, test games
+are forecast in order; a result can affect a later test forecast only after its
+recorded `lastMoveAt` boundary.
+
 ## What the boundary proves
 
 It proves that this implementation does not update its internal rating state

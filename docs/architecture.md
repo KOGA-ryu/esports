@@ -3,10 +3,13 @@
 ## Boundary map
 
 ```text
-local PGN bytes
+local PGN bytes OR one bounded public Lichess NDJSON response
+    -> exact source acquisition + append-only assessment
     -> strict chess adapter
     -> validated generic match observations
-    -> chronological forecast-before-update backtester
+    -> chronological train/held-out split
+    -> training-only parameter selection
+    -> forecast-before-update backtester with fixed selected parameters
     -> immutable input snapshots + W/D/L forecasts + outcomes
     -> append-only SQLite ledger (authority)
     -> deterministic derived metrics and read-only reports
@@ -38,6 +41,57 @@ All authority tables reject `UPDATE` and `DELETE` through database triggers.
 An identical insert is a no-op. A semantic identity with different content is a
 conflict, and the enclosing backtest transaction rolls back. Reports are always
 derived reads and cannot rewrite source evidence.
+
+## Source acquisition boundary
+
+The Lichess adapter makes exactly one anonymous request to the configured public
+user-game export URL. It requests only finished, rated, standard games in
+selected ordinary time controls, chronological order, with moves, engine
+evaluations, clocks, opening, and annotations disabled. The system caps a
+request at 1,000 games, locally caps the selected sample to the requested
+number, and hard-caps a response at 1,100 games and 32 MiB. The separate hard
+ceiling allows a small server-side overshoot to be preserved and validated
+without silently expanding the research sample.
+
+Every HTTP response is written to a content-addressed raw path before status,
+host/path/query, content type, NDJSON, result, or chronology classification.
+Candidate, parser-error, blocked, and validated assessments are append-only.
+Blocked acquisitions are terminal. A match link requires a validated
+acquisition through both the Python API and a SQLite trigger.
+
+Before calibration, equal-time or overlapping games are deterministically
+excluded until the preceding selected result is strictly observable. They stay
+in the immutable raw acquisition, while only no-lookahead-eligible observations
+are promoted and linked. The CLI reports response, local-cap, exclusion, and
+promotion counts.
+
+The additive source migration creates `source_acquisitions`,
+`source_acquisition_assessments`, and `match_source_links`. Raw bytes live beside
+the SQLite file under `<database>.evidence/raw/sha256/`; the database remains
+the authority for identity and trust state. Repeating identical bytes for the
+same request returns the original acquisition and first retrieval time.
+
+## Calibration experiment boundary
+
+The ordered game sequence is divided once by event time. The default first 70%
+is training and the remainder is held out. Each draw-parameter/White-advantage
+candidate is scored only on training outcomes. Selection uses training Brier
+score, then training log loss, then deterministic model identity. Altering only
+held-out outcomes cannot change the selected parameters.
+
+Two independent rating contracts are compared:
+
+1. `internal_chronological` starts competitors at the configured initial rating
+   and updates only after earlier resolved results.
+2. `declared_pre_match` uses the ratings embedded in each historical game and
+   never updates them locally.
+
+The selected configuration for each contract is run across the whole sequence.
+Held-out forecasts may update internal state after each earlier held-out result,
+which is walk-forward evaluation rather than a frozen batch prediction.
+`calibration_experiments`, `calibration_candidates`, and
+`experiment_forecasts` are append-only derived-audit tables linked to the
+validated source acquisition and exact forecast rows.
 
 ## Generic extension seam
 

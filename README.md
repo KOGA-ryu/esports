@@ -1,8 +1,8 @@
 # Esports Probability Lab
 
-An offline, evidence-first probability research project. Milestone 1 uses chess
-as a clean calibration test bed while keeping the domain, model interface,
-forecast ledger, evaluation, and CLI reusable for later esports adapters.
+An evidence-first probability research project. Chess is the clean calibration
+test bed while the domain, model interface, forecast ledger, evaluation, and
+source boundaries remain reusable for later esports adapters.
 
 This is research and education software, **not gambling advice**. The included
 synthetic games demonstrate mechanics only. They do not establish predictive
@@ -23,6 +23,15 @@ quality, profitability, or an edge over any market.
 - Deterministic multiclass Brier score, bounded log loss, accuracy, and
   fixed-bin one-vs-rest calibration summaries.
 - Read-only PGN inspection, report, and forecast-ledger commands.
+- A bounded public Lichess user-game export adapter. It makes one anonymous
+  request, preserves exact NDJSON before parsing, validates `createdAt` versus
+  `lastMoveAt`, enforces the requested sample cap locally, excludes timing
+  overlaps from sequential calibration, and links accepted matches to their
+  acquisition.
+- Append-only candidate, validated, parser-error, and blocked source assessments.
+- Deterministic parameter selection on a chronological training partition and
+  a held-out test report for both internal chronological ratings and Lichess's
+  declared pre-match ratings.
 - Network-free deterministic tests and a freely authored synthetic fixture.
 
 ## Quick start
@@ -60,6 +69,51 @@ probability-lab show-ledger --store work/chess-lab.sqlite3
 read-only store is an error. Replaying the identical backtest is idempotent;
 redefining an existing identity with different evidence fails closed.
 
+Plan one bounded Lichess calibration without network access or filesystem
+writes:
+
+```sh
+probability-lab calibrate-lichess-user USERNAME \
+  --store work/lichess-lab.sqlite3 --max-games 200
+```
+
+Make the single public request explicitly, then inspect its evidence and
+held-out report:
+
+```sh
+probability-lab calibrate-lichess-user USERNAME \
+  --store work/lichess-lab.sqlite3 --max-games 200 \
+  --perf-types blitz,rapid,classical --train-fraction 0.7 --live
+probability-lab source-acquisitions --store work/lichess-lab.sqlite3
+probability-lab calibration-report --store work/lichess-lab.sqlite3
+```
+
+No token is accepted or required for this public endpoint. The adapter never
+retries automatically. Lichess asks API clients to make one request at a time
+and, after HTTP 429, wait a full minute before resuming; the command preserves
+that response and exits with the same instruction.
+
+## Live acceptance
+
+On 2026-08-15, one isolated public export for `thibault` requested at most 100
+finished rated blitz, rapid, or classical games. Lichess returned 108 NDJSON
+objects. The exact 51,514-byte response was preserved with SHA-256
+`c0118db546a4896a2b224972fdf79d400a46127a9bb9797848262d55856af4aa`.
+
+The first strict parser pass correctly stopped instead of silently accepting
+the server-side overshoot. The repaired parser validated every returned object,
+locally capped the sample at 100, excluded six games whose result was not known
+strictly before the next selected game began, and promoted 94 linked matches.
+The chronological split contained 65 training and 29 held-out games. Two model
+contracts produced 188 immutable forecasts. SQLite integrity and foreign-key
+checks passed. The isolated live database and raw evidence were not added to
+the repository.
+
+On this small historical sample, the declared-rating model's held-out Brier
+score was `0.4694258398`, compared with `0.5242311764` for the internally
+updated baseline. This is a pipeline acceptance result, not evidence of a
+repeatable predictive or betting edge.
+
 Run the deterministic gate:
 
 ```sh
@@ -83,7 +137,8 @@ retrospective simulation contract, not proof that a forecast existed live.
 
 See [architecture](docs/architecture.md), the
 [no-lookahead contract](docs/no-lookahead.md), and the
-[model card](docs/model-card.md). A read-only review of the user's existing
+[model card](docs/model-card.md). The exact live-source boundary is in the
+[Lichess source contract](docs/lichess-source-contract.md). A read-only review of the user's existing
 ParlAWL chess application is recorded in
 [ParlAWL integration notes](docs/parlawl-integration-notes.md); no code, cache,
 credential, or live service was imported.
@@ -91,6 +146,7 @@ credential, or live service was imported.
 ## Deliberate non-goals
 
 No live odds, wagering, money movement, market comparison, Discord alerts,
-esports API, AI analysis, crawling, UI, roster/map/patch features, or downloaded
-chess corpus is included. Market probabilities, when introduced in a future
-milestone, must remain separate from model probabilities.
+Stockfish evaluation, AI analysis, crawling, UI, roster/map/patch features, or
+bulk downloaded chess corpus is included. The only live source path is one
+explicit bounded public Lichess export. Market probabilities, when introduced
+in a future milestone, must remain separate from model probabilities.

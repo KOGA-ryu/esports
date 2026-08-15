@@ -158,6 +158,8 @@ def parse_pgn(text: str, *, source_id: str) -> tuple[MatchObservation, ...]:
                 "adapter": "chess-pgn",
                 "black_declared_elo": str(black_rating),
                 "parser_version": PGN_PARSER_VERSION,
+                "side_a_declared_rating": str(white_rating),
+                "side_b_declared_rating": str(black_rating),
                 "white_declared_elo": str(white_rating),
             }
         )

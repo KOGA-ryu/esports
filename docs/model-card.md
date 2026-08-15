@@ -30,6 +30,12 @@ default parameters are an initial rating of 1500, scale 400, update factor 20,
 side-A/White advantage 35 rating points, and draw parameter 0.6. These are
 visible starting values, not fitted estimates.
 
+The same probability model is evaluated under two distinct rating contracts:
+
+- internal ratings updated only from previously resolved matches;
+- source-declared historical pre-match ratings, recorded as retrospective
+  evidence and never locally updated.
+
 After observing an outcome, side A receives score 1, 0.5, or 0. Its expected
 score is `P(A win) + 0.5 * P(draw)`. The zero-sum update is:
 
@@ -50,10 +56,17 @@ R_B' = R_B - delta
 - Calibration is reported one-vs-rest for each outcome with fixed-width bins.
   Empty bins remain visible.
 
+Milestone 2 selects draw parameter and White advantage from an explicit finite
+grid using only the training partition. Brier score is the primary selection
+metric, log loss is the secondary tie-break, and model identity makes the final
+tie deterministic. The selected configurations are then reported separately on
+training and held-out games. No test outcome participates in parameter choice.
+
 ## Assumptions and limitations
 
 - One scalar rating represents all relevant competitor strength.
-- Parameters are not fitted or validated on a real corpus.
+- Default parameters are not universal estimates; a bounded experiment can fit
+  two of them to its own training partition.
 - Color advantage and draw tendency are constant across players and time.
 - The update ignores opening, time control, tournament format, fatigue, and
   rating uncertainty.
