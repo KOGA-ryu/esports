@@ -1,0 +1,38 @@
+[Event "Synthetic Calibration Match 1"]
+[Site "Offline Fixture"]
+[Round "1"]
+[White "Alice Example"]
+[Black "Bob Example"]
+[WhiteElo "1600"]
+[BlackElo "1550"]
+[Result "1-0"]
+[UTCDate "2025.01.01"]
+[UTCTime "12:00:00"]
+
+1. e4 e5 1-0
+
+[Event "Synthetic Calibration Match 2"]
+[Site "Offline Fixture"]
+[Round "2"]
+[White "Alice Example"]
+[Black "Bob Example"]
+[WhiteElo "1610"]
+[BlackElo "1540"]
+[Result "1/2-1/2"]
+[UTCDate "2025.01.02"]
+[UTCTime "12:00:00"]
+
+1. d4 d5 1/2-1/2
+
+[Event "Synthetic Calibration Match 3"]
+[Site "Offline Fixture"]
+[Round "3"]
+[White "Bob Example"]
+[Black "Alice Example"]
+[WhiteElo "1545"]
+[BlackElo "1605"]
+[Result "0-1"]
+[UTCDate "2025.01.03"]
+[UTCTime "12:00:00"]
+
+1. c4 e5 0-1
