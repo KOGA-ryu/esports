@@ -5,7 +5,7 @@ from datetime import timedelta
 from pathlib import Path
 import unittest
 
-from probability_lab.backtest import ChronologicalBacktester
+from probability_lab.backtest import ChronologicalBacktester, RatingSource
 from probability_lab.domain import DomainValidationError, Outcome
 from probability_lab.model import DavidsonEloConfig, DavidsonEloModel
 from probability_lab.pgn import PgnValidationError, parse_pgn, parse_pgn_file
@@ -106,6 +106,20 @@ class PgnAndBacktestTests(unittest.TestCase):
         self.assertNotEqual(
             records[0].snapshot.side_a_rating,
             float(records[0].observation.metadata["WhiteElo"]),
+        )
+
+    def test_declared_rating_mode_is_explicit_and_does_not_update_source_ratings(self) -> None:
+        observations = parse_pgn_file(FIXTURE, source_id="fixture-v1")
+        internal = ChronologicalBacktester(DavidsonEloModel()).run(observations)
+        declared = ChronologicalBacktester(
+            DavidsonEloModel(), rating_source=RatingSource.DECLARED_PRE_MATCH
+        ).run(observations)
+        self.assertNotEqual(internal.model_id, declared.model_id)
+        self.assertEqual(1600.0, declared.records[0].snapshot.side_a_rating)
+        self.assertEqual(1610.0, declared.records[1].snapshot.side_a_rating)
+        self.assertEqual(
+            "source_declared_pre_match_rating",
+            declared.records[0].snapshot.features["rating_source"],
         )
 
 
