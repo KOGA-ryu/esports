@@ -151,9 +151,12 @@ migrations or writes.
 
 ## Acceptance state and licensing boundary
 
-No live Chess.com request was made for this milestone. Network-free tests use
-freely authored fixtures with invented accounts, URLs, UUIDs, ratings,
-timestamps, and games. No real Hikaru response or bulk corpus is committed.
+Automated acceptance remains network-free and uses freely authored fixtures
+with invented accounts, URLs, UUIDs, ratings, timestamps, and games. A later
+isolated, operator-approved acceptance made exactly three serial requests
+(index, JSON, and PGN) for the official `magnuscarlsen` August 2026 archive,
+validated a 50-game strict v3 bundle, and retained it only in an ignored local
+store. No real source response or bulk corpus is committed.
 
 The PubAPI republishes public game data and is read-only. This project retains
 only operator-requested evidence in local ignored stores. It does not reproduce

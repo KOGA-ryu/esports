@@ -221,8 +221,12 @@ offline handoffs for a later Stockfish/tactical-puzzle stage; this milestone
 does not run an engine or manufacture puzzles.
 See [the trusted bundle inventory contract](docs/chesscom-inventory.md).
 
-No Chess.com live acceptance was attempted for this implementation. All source
-tests use freely authored fixtures and no real Hikaru games are committed.
+Automated source tests remain network-free and use freely authored fixtures.
+A later isolated, operator-approved live acceptance captured the official
+`magnuscarlsen` August 2026 archive snapshot: 50 games through three serial
+HTTP 200 requests (index, JSON, and PGN), validated into a strict v3 bundle in
+an ignored local store. No real source response, database, raw acquisition, or
+generated replay is committed.
 
 ## Retrospective player research
 
