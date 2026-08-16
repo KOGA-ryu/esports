@@ -1,0 +1,48 @@
+{
+  "games": [
+    {
+      "url": "https://www.chess.com/game/live/100000001",
+      "pgn": "[Event \"Synthetic Arena\"]\n[Site \"Chess.com\"]\n[Date \"2025.01.01\"]\n[Round \"1\"]\n[White \"hikaru-fixture\"]\n[Black \"opponent-one\"]\n[Result \"0-1\"]\n[Link \"https://www.chess.com/game/live/100000001\"]\n[UTCDate \"2025.01.01\"]\n[UTCTime \"00:00:00\"]\n\n1. f3 e5 2. g4 Qh4# 0-1",
+      "time_control": "180+2",
+      "end_time": 1735690200,
+      "rated": true,
+      "uuid": "00000000-0000-4000-8000-000000000001",
+      "time_class": "blitz",
+      "rules": "chess",
+      "white": {
+        "rating": 3200,
+        "result": "checkmated",
+        "@id": "https://api.chess.com/pub/player/hikaru-fixture",
+        "username": "hikaru-fixture"
+      },
+      "black": {
+        "rating": 3100,
+        "result": "win",
+        "@id": "https://api.chess.com/pub/player/opponent-one",
+        "username": "opponent-one"
+      }
+    },
+    {
+      "url": "https://www.chess.com/game/live/100000002",
+      "pgn": "[Event \"Synthetic Arena\"]\n[Site \"Chess.com\"]\n[Date \"2025.01.02\"]\n[Round \"2\"]\n[White \"opponent-two\"]\n[Black \"hikaru-fixture\"]\n[Result \"1-0\"]\n[Link \"https://www.chess.com/game/live/100000002\"]\n[UTCDate \"2025.01.02\"]\n[UTCTime \"00:00:00\"]\n\n1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# 1-0",
+      "time_control": "600",
+      "end_time": 1735776600,
+      "rated": true,
+      "uuid": "00000000-0000-4000-8000-000000000002",
+      "time_class": "rapid",
+      "rules": "chess",
+      "white": {
+        "rating": 3000,
+        "result": "win",
+        "@id": "https://api.chess.com/pub/player/opponent-two",
+        "username": "opponent-two"
+      },
+      "black": {
+        "rating": 3210,
+        "result": "checkmated",
+        "@id": "https://api.chess.com/pub/player/hikaru-fixture",
+        "username": "hikaru-fixture"
+      }
+    }
+  ]
+}

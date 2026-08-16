@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "esports-probability-lab"
-version = "0.3.0"
+version = "0.10.0"
 description = "Offline, no-lookahead probability research laboratory for chess and future esports adapters"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,3 +17,6 @@ probability-lab = "probability_lab.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+probability_lab = ["data/lichess_openings/*.tsv", "data/lichess_openings/*.txt", "data/lichess_openings/*.md"]

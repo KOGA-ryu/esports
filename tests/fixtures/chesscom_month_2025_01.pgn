@@ -1,0 +1,25 @@
+[Event "Synthetic Arena"]
+[Site "Chess.com"]
+[Date "2025.01.01"]
+[Round "1"]
+[White "hikaru-fixture"]
+[Black "opponent-one"]
+[Result "0-1"]
+[Link "https://www.chess.com/game/live/100000001"]
+[UTCDate "2025.01.01"]
+[UTCTime "00:00:00"]
+
+1. f3 e5 2. g4 Qh4# 0-1
+
+[Event "Synthetic Arena"]
+[Site "Chess.com"]
+[Date "2025.01.02"]
+[Round "2"]
+[White "opponent-two"]
+[Black "hikaru-fixture"]
+[Result "1-0"]
+[Link "https://www.chess.com/game/live/100000002"]
+[UTCDate "2025.01.02"]
+[UTCTime "00:00:00"]
+
+1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# 1-0

@@ -55,11 +55,24 @@ class StockfishConfig:
             raise StockfishConfigurationError("Stockfish engine path does not exist") from None
         if not resolved.is_file() or not os.access(resolved, os.X_OK):
             raise StockfishConfigurationError("Stockfish engine path is not executable")
-        if isinstance(self.node_limit, bool) or not 1_000 <= self.node_limit <= 1_000_000:
+        if (
+            isinstance(self.node_limit, bool)
+            or not isinstance(self.node_limit, int)
+            or not 1_000 <= self.node_limit <= 1_000_000
+        ):
             raise StockfishConfigurationError("node_limit must be between 1000 and 1000000")
-        if not 1 <= self.hash_mebibytes <= 1024:
+        if (
+            isinstance(self.hash_mebibytes, bool)
+            or not isinstance(self.hash_mebibytes, int)
+            or not 1 <= self.hash_mebibytes <= 1024
+        ):
             raise StockfishConfigurationError("hash_mebibytes must be between 1 and 1024")
-        if not math.isfinite(self.timeout_seconds) or not 2.0 <= self.timeout_seconds <= 120.0:
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or not isinstance(self.timeout_seconds, (int, float))
+            or not math.isfinite(self.timeout_seconds)
+            or not 2.0 <= self.timeout_seconds <= 120.0
+        ):
             raise StockfishConfigurationError("timeout_seconds must be between 2 and 120")
         object.__setattr__(self, "engine_path", resolved)
 
@@ -356,6 +369,10 @@ class StockfishRunner:
             self._buffer.extend(chunk)
 
     def _read_until(self, predicate) -> list[str]:
+        # Bound each command/response exchange. A process-wide counter makes a
+        # safe, explicitly bounded multi-position batch fail merely because
+        # many individually small replies accumulate over time.
+        self._output_bytes = len(self._buffer)
         deadline = time.monotonic() + self.config.timeout_seconds
         lines: list[str] = []
         while True:
@@ -513,6 +530,57 @@ class StockfishRunner:
             move_features=tuple(features),
             game_features=tuple(summaries),
         )
+
+    def analyse_positions(
+        self,
+        games: Iterable[UciGame],
+        position_indices: dict[str, Iterable[int]],
+    ) -> tuple[PositionEvaluation, ...]:
+        """Analyse an explicit, bounded set of pre-move positions.
+
+        This is the source-neutral deep-validation boundary used by tactical
+        extraction.  Callers must identify every game explicitly and cannot
+        request a terminal position after the final recorded move.
+        """
+
+        ordered = tuple(games)
+        if not ordered:
+            raise DomainValidationError("Stockfish analysis requires at least one game")
+        game_ids = {game.match_id for game in ordered}
+        if len(game_ids) != len(ordered):
+            raise DomainValidationError("Stockfish analysis game IDs must be unique")
+        unknown = set(position_indices) - game_ids
+        if unknown:
+            raise DomainValidationError("selected positions reference an unknown game")
+
+        normalized: dict[str, tuple[int, ...]] = {}
+        for game in ordered:
+            raw_indices = tuple(position_indices.get(game.match_id, ()))
+            if any(isinstance(index, bool) or not isinstance(index, int) for index in raw_indices):
+                raise DomainValidationError("selected position indices must be integers")
+            indices = tuple(sorted(set(raw_indices)))
+            if any(index < 0 or index >= len(game.moves) for index in indices):
+                raise DomainValidationError(
+                    "selected position index is outside the recorded game"
+                )
+            if indices:
+                normalized[game.match_id] = indices
+        selected_count = sum(len(indices) for indices in normalized.values())
+        if selected_count == 0:
+            raise DomainValidationError("at least one position must be selected")
+        if selected_count > MAX_ANALYSIS_POSITIONS:
+            raise DomainValidationError(
+                f"Stockfish analysis exceeds the {MAX_ANALYSIS_POSITIONS}-position limit"
+            )
+
+        positions: list[PositionEvaluation] = []
+        for game in ordered:
+            indices = normalized.get(game.match_id)
+            if not indices:
+                continue
+            self._send("ucinewgame")
+            positions.extend(self._analyse_position(game, index) for index in indices)
+        return tuple(positions)
 
 
 def _category(loss: int) -> str:

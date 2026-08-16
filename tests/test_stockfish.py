@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 from probability_lab.acquisition import AcquisitionStore
 from probability_lab.cli import main
@@ -245,6 +246,11 @@ class StockfishTests(unittest.TestCase):
                 analysis = runner.analyse((game,))
             self.assertEqual([30, -30], [item.numeric_white for item in analysis.positions])
             self.assertEqual((100, 800, 100), analysis.positions[1].wdl_white)
+
+            with patch("probability_lab.stockfish.MAX_ENGINE_OUTPUT_BYTES", 512):
+                with StockfishRunner(config) as runner:
+                    bounded = runner.analyse((game,))
+            self.assertEqual(2, len(bounded.positions))
 
             invalid = UciGame("bad-game", "white", "black", ("a1a1", "e7e5"))
             with StockfishRunner(config) as runner, self.assertRaises(StockfishProtocolError):
