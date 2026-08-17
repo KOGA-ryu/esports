@@ -82,6 +82,10 @@ quality, profitability, or an edge over any market.
   to chronological player-profile observations. It binds operational
   availability, rejects duplicate game revisions, and never treats postgame
   Chess.com ratings as pregame evidence.
+- A manifest-driven cohort operator that freezes exact source corrections,
+  greedily packs bounded Stockfish windows, resumes completed game/config
+  pairs, derives evidence, and creates per-player descriptive reports. Every
+  network, engine, derived-store, and report permission remains explicit.
 - A deterministic annotated-game replay that regenerates strict SAN, separates
   source/mechanical/opening/engine/threshold facts, legally checks stored
   fixed-budget PVs before showing them as temporary alternatives, and records
@@ -120,6 +124,21 @@ Read the derived report and exact forecast ledger:
 probability-lab report --store work/chess-lab.sqlite3 --bins 10
 probability-lab show-ledger --store work/chess-lab.sqlite3
 ```
+
+Plan a multi-player analysis without network access, engine processes, or
+writes, then explicitly allow the phases you want to execute:
+
+```sh
+probability-lab automate-chess-cohort --spec /ABS/cohort-spec.json
+probability-lab automate-chess-cohort --spec /ABS/cohort-spec.json \
+  --freeze-sources --live-source --run-engine \
+  --write-derived --write-reports
+```
+
+The first successful source phase freezes exact monthly corrections before
+Stockfish. Rerunning the same command resumes pending bounded batches rather
+than rediscovering “latest.” See
+[the cohort automation contract](docs/cohort-analysis.md).
 
 `inspect-pgn`, `report`, and `show-ledger` do not create a database. A missing
 read-only store is an error. Replaying the identical backtest is idempotent;

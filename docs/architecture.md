@@ -303,6 +303,25 @@ then requires every other eligible observation to be strictly available before
 the target start. Postgame Chess.com ratings are not emitted as pregame rating
 evidence.
 
+## Cohort automation boundary
+
+`cohort_resolution` turns either explicit monthly bundle IDs or an explicitly
+permitted bounded live collection into one immutable resolved-source artifact.
+`cohort` then verifies those raw/normalized source contracts, greedily packs
+chronological performance windows under the 100-game/5,000-position limits,
+and resumes the existing performance and derived-evidence writers. The analysis
+manifest is frozen before the engine can start. A corrected source version or
+engine binary therefore creates a different lineage instead of changing a
+resumed job.
+
+`cohort_automation` is the permission-gated state machine joining those two
+layers. Its default execution is read-only. Source-manifest, network, engine,
+derived-store, and report writes are separately authorized. Final v1 output is
+retrospective descriptive evidence and a coverage index; player profiles and
+matchup probabilities remain explicit unsupported states until game-level
+rated partitioning, trustworthy pregame ratings, tournament targets, and a
+fitted calibration are present.
+
 The versioned vocabulary produces exact per-game quotients for WDL loss, move
 severity, engine-best agreement, missed advantages/mates, and player-game
 conversion/recovery/punishment facts. Missing and not-applicable cells remain

@@ -46,6 +46,11 @@ from probability_lab.chesscom import (
 from probability_lab.chesscom_inventory import (
     read_trusted_chesscom_bundle_inventory,
 )
+from probability_lab.cohort_automation import (
+    CohortAutomationPermissions,
+    automate_chess_cohort,
+    load_cohort_automation_spec,
+)
 from probability_lab.performance import (
     MAX_PERFORMANCE_BATCH_POSITIONS,
     CompleteStockfishPerformanceEngine,
@@ -504,6 +509,52 @@ def _list_chesscom_bundles(args: argparse.Namespace) -> int:
             "source_network_requests": 0,
         }
     )
+    return 0
+
+
+def _automate_chess_cohort(args: argparse.Namespace) -> int:
+    """Advance the frozen-source cohort state machine under explicit permissions."""
+
+    spec = load_cohort_automation_spec(args.spec.absolute())
+    permissions = CohortAutomationPermissions(
+        allow_source_writes=args.freeze_sources,
+        allow_network=args.live_source,
+        allow_engine_writes=args.run_engine,
+        allow_derived_writes=args.write_derived,
+        allow_output_writes=args.write_reports,
+    )
+
+    def collector_factory(player: object) -> ChessComCollector:
+        contact = args.contact or os.environ.get("PROBABILITY_LAB_CHESSCOM_CONTACT")
+        if not contact:
+            raise DomainValidationError(
+                "live Chess.com cohort resolution requires --contact or "
+                "PROBABILITY_LAB_CHESSCOM_CONTACT"
+            )
+        store_locator = getattr(player, "store_locator", None)
+        if not isinstance(store_locator, str):
+            raise DomainValidationError("cohort player store locator is invalid")
+        return ChessComCollector(
+            ChessComHttpClient(live=True, contact=contact),
+            ChessComEvidenceStore(Path(store_locator)),
+        )
+
+    result = automate_chess_cohort(
+        spec,
+        permissions=permissions,
+        collector_factory=(collector_factory if args.live_source else None),
+    )
+    payload = result.to_mapping()
+    payload.update(
+        {
+            "engine_permission": args.run_engine,
+            "network_permission": args.live_source,
+            "source_write_permission": args.freeze_sources,
+            "derived_write_permission": args.write_derived,
+            "output_write_permission": args.write_reports,
+        }
+    )
+    _print_json(payload)
     return 0
 
 
@@ -1683,6 +1734,49 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-bundles", type=int, default=24
     )
     chesscom_inventory_parser.set_defaults(handler=_list_chesscom_bundles)
+
+    cohort_parser = subparsers.add_parser(
+        "automate-chess-cohort",
+        help=(
+            "resolve, freeze, resume, derive, and report an exact player cohort"
+        ),
+    )
+    cohort_parser.add_argument(
+        "--spec",
+        type=Path,
+        required=True,
+        help="strict automation spec with source intent, engine, and bounds",
+    )
+    cohort_parser.add_argument(
+        "--freeze-sources",
+        action="store_true",
+        help="write or reuse the resolved-source and analysis manifests",
+    )
+    cohort_parser.add_argument(
+        "--live-source",
+        action="store_true",
+        help="permit bounded serial Chess.com requests; requires --freeze-sources",
+    )
+    cohort_parser.add_argument(
+        "--contact",
+        help="public operator contact for the Chess.com User-Agent",
+    )
+    cohort_parser.add_argument(
+        "--run-engine",
+        action="store_true",
+        help="start the pinned local engine and append pending performance batches",
+    )
+    cohort_parser.add_argument(
+        "--write-derived",
+        action="store_true",
+        help="append deterministic move and opening evidence after engine coverage",
+    )
+    cohort_parser.add_argument(
+        "--write-reports",
+        action="store_true",
+        help="create or verify exact per-player and cohort report artifacts",
+    )
+    cohort_parser.set_defaults(handler=_automate_chess_cohort)
 
     chesscom_export_parser = subparsers.add_parser(
         "export-chesscom-pgn",
