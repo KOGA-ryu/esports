@@ -19,6 +19,11 @@ The URL explicitly requests `rated=true`, `finished=true`, `ongoing=false`,
 evaluations, accuracy, opening, division, FEN, PGN embedding, tags, and literate
 annotations are disabled because pre-match calibration does not need them.
 
+The post-game Stockfish command uses the same route and trust boundary but sets
+`moves=true`. Lichess supplies SAN move text. That source text stays in the
+exact preserved NDJSON and is converted to UCI only by the separately versioned
+strict replay adapter. Lichess-provided engine evaluations remain disabled.
+
 The client is anonymous: it has no token setting, Authorization header, OAuth
 flow, or ParlAWL credential bridge. The configured maximum is 1,000 games and
 the response byte ceiling is 32 MiB. Network use requires the explicit `--live`
@@ -73,4 +78,4 @@ This adapter requests public game records and retains their source URL and
 exact bytes for reproducibility. No live response or generated evidence store is
 committed to this repository. Deterministic tests use freely authored synthetic
 NDJSON only. Lichess separately publishes bulk database exports under CC0, but
-Milestone 2 does not download or redistribute that corpus.
+This project does not download or redistribute that corpus.

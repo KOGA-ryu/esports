@@ -69,3 +69,46 @@ No license, copying notice, or third-party notice was tracked in the reviewed
 ParlAWL tree. Therefore no ParlAWL source was copied. Licensing and provenance
 must be clarified before extraction or redistribution; design-level adaptation
 is the only recommendation in this milestone.
+
+## Milestone 3 outcome
+
+The later adapter is now implemented independently. It does not import
+`python-chess`, ParlAWL code, or ParlAWL runtime state. A dependency-free strict
+SAN replay module emits UCI moves, and a standard-library subprocess boundary
+speaks directly to a separately installed Stockfish executable. Engine analysis
+remains append-only post-game evidence and is not a pre-match model feature.
+
+## Puzzle-interchange compatibility
+
+The v1 puzzle interchange was compared with ParlAWL's read-only
+`PuzzleDefinition`, `PuzzleMetadata`, and `PuzzleAnalysisSeed` shapes at the
+same reviewed commit. A small future ParlAWL adapter can map:
+
+| Interchange field | ParlAWL field |
+| --- | --- |
+| `puzzle_id` | `PuzzleDefinition.id` |
+| `fen` | `PuzzleDefinition.fenStart` / fixture `fen_start` |
+| `solution_uci` | `PuzzleDefinition.solutionMoves` / fixture `solution_moves` |
+| `themes` | `PuzzleMetadata.themes` |
+| `source_game.game_id` | `PuzzleAnalysisSeed.sourceGameId` |
+| `side_to_move` | `PuzzleAnalysisSeed.sideToMove` |
+| selected source metadata | player, rating, time-control, and label fields |
+
+The JSONL is not directly interchangeable with ParlAWL's current fixture
+wrapper (`{"puzzles": [...]}`), so this must be an explicit adapter rather than
+a renamed file. ParlAWL should import only `engine_validated` records. It must
+not map numeric engine features to ParlAWL's `difficulty` or `rating` fields;
+those are human-facing labels with a different evidence contract.
+
+ParlAWL does not currently expose enough immutable session evidence to export
+the new attempt schema safely. Its analysis handoff contains a puzzle-level
+`solved` field, but not a distinct attempt ID, attempt start/outcome timestamps,
+wrong-move count, hint count, or reveal state. Therefore existing ParlAWL rows
+must not be converted into training labels. A later integration should emit an
+append-only attempt event at solve/fail/reveal time and then map that event into
+`PuzzleAttempt`. Its solver, session, puzzle, and start timestamp must identify
+one logical attempt; a later conflicting outcome is rejected rather than
+double-counted. No ParlAWL code or runtime state was changed here.
+
+The full field, identity, and probability contract is documented in
+[puzzle-interchange.md](puzzle-interchange.md).

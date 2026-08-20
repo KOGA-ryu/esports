@@ -35,6 +35,7 @@ MAX_RESPONSE_GAMES = MAX_EXPORT_GAMES + 100
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,30}$")
 _GAME_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,12}$")
+_SAN_TOKEN_RE = re.compile(r"^[KQRBNO0a-h1-8x=+#-]{2,16}$", re.ASCII)
 _SUPPORTED_PERF_TYPES = frozenset({"bullet", "blitz", "rapid", "classical"})
 _DRAW_STATUSES = frozenset(
     {"draw", "stalemate", "timeout", "outoftime", "insufficientMaterialClaim"}
@@ -62,6 +63,7 @@ class LichessExportRequest:
     username: str
     max_games: int = 200
     perf_types: tuple[str, ...] = ("blitz", "rapid", "classical")
+    include_moves: bool = False
     since_utc: datetime | None = None
     until_utc: datetime | None = None
 
@@ -85,6 +87,8 @@ class LichessExportRequest:
                 f"unsupported Lichess performance types: {', '.join(sorted(unsupported))}"
             )
         object.__setattr__(self, "perf_types", normalized)
+        if not isinstance(self.include_moves, bool):
+            raise DomainValidationError("include_moves must be boolean")
         if self.since_utc is not None:
             require_utc(self.since_utc, "since_utc")
         if self.until_utc is not None:
@@ -111,7 +115,7 @@ class LichessExportRequest:
             ("lastFen", "false"),
             ("literate", "false"),
             ("max", str(self.max_games)),
-            ("moves", "false"),
+            ("moves", str(self.include_moves).lower()),
             ("ongoing", "false"),
             ("opening", "false"),
             ("perfType", ",".join(self.perf_types)),
@@ -266,6 +270,19 @@ def _required_integer(value: object, field: str, game_number: int) -> int:
     return value
 
 
+def _parse_san_moves(value: object, game_number: int) -> tuple[str, ...]:
+    text = _required_text(value, "moves", game_number)
+    moves = tuple(text.split())
+    if not 2 <= len(moves) <= 700:
+        raise LichessParseError(
+            f"game {game_number}: moves must contain between 2 and 700 plies"
+        )
+    for move in moves:
+        if not _SAN_TOKEN_RE.fullmatch(move):
+            raise LichessParseError(f"game {game_number}: invalid SAN move token")
+    return moves
+
+
 def _millisecond_utc(value: object, field: str, game_number: int) -> datetime:
     milliseconds = _required_integer(value, field, game_number)
     if milliseconds < 0:
@@ -358,6 +375,11 @@ def parse_lichess_ndjson(
             raise LichessParseError(
                 f"game {game_number}: unsupported or unresolved result status"
             )
+        moves_san = (
+            _parse_san_moves(game.get("moves"), game_number)
+            if request_contract.include_moves
+            else ()
+        )
         metadata = MappingProxyType(
             {
                 "adapter": "lichess-user-games-ndjson",
@@ -374,6 +396,14 @@ def parse_lichess_ndjson(
                 "speed": speed,
                 "status": status,
                 "variant": "standard",
+                **(
+                    {
+                        "move_count": str(len(moves_san)),
+                        "moves_san": " ".join(moves_san),
+                    }
+                    if request_contract.include_moves
+                    else {}
+                ),
             }
         )
         observations.append(

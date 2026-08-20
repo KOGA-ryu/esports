@@ -3,13 +3,28 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from datetime import datetime, timezone
+import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 from typing import Any, Sequence
 
 from probability_lab import __version__
+from probability_lab.analysis_pipeline import (
+    AnalysisPipelineError,
+    run_analysis_pipeline,
+)
+from probability_lab.annotated_replay import (
+    AnnotatedReplayError,
+    AnnotatedReplayPolicy,
+    build_annotated_game_replay,
+    render_annotated_game_replay_json,
+    write_annotated_game_replay,
+)
 from probability_lab.acquisition import AcquisitionStore, read_acquisition_rows
 from probability_lab.backtest import ChronologicalBacktester
 from probability_lab.calibration import (
@@ -17,7 +32,99 @@ from probability_lab.calibration import (
     calibrate_models,
     read_calibration_report,
 )
-from probability_lab.domain import DomainValidationError, utc_text
+from probability_lab.chesscom import (
+    MAX_ATTEMPTS as CHESSCOM_MAX_ATTEMPTS,
+    ChessComCollector,
+    ChessComError,
+    ChessComEvidenceStore,
+    ChessComHttpClient,
+    ChessComRequest,
+    plan_validated_chesscom_pgn_export,
+    read_chesscom_game_rows,
+    write_validated_chesscom_pgn,
+)
+from probability_lab.chesscom_inventory import (
+    read_trusted_chesscom_bundle_inventory,
+)
+from probability_lab.cohort_automation import (
+    CohortAutomationPermissions,
+    automate_chess_cohort,
+    load_cohort_automation_spec,
+)
+from probability_lab.cohort_candidate_inventory import (
+    build_cohort_game_candidate_inventory_from_file,
+)
+from probability_lab.cohort_candidate_expansion import (
+    build_cohort_candidate_expansion_from_file,
+)
+from probability_lab.candidate_expansion_source_binding import (
+    load_candidate_expansion_operator_store_bindings,
+    load_candidate_expansion_source_binding_policy,
+)
+from probability_lab.cohort_candidate_expansion_source_binding import (
+    build_cohort_candidate_expansion_source_binding_from_file,
+)
+from probability_lab.cohort_candidate_partition import (
+    build_cohort_candidate_partition_from_file,
+)
+from probability_lab.cohort_matchup import prepare_cohort_matchup_from_files
+from probability_lab.cohort_training import (
+    CohortTrainingChronologyMode,
+    build_cohort_matchup_training_dataset_from_file,
+)
+from probability_lab.performance import (
+    MAX_PERFORMANCE_BATCH_POSITIONS,
+    CompleteStockfishPerformanceEngine,
+    PerformanceSourceSelector,
+    read_validated_performance_games,
+)
+from probability_lab.classification_evidence import (
+    derive_game_classification_evidence,
+)
+from probability_lab.descriptive_analysis import (
+    DescriptiveAnalysisBounds,
+    build_descriptive_report,
+)
+from probability_lab.move_vocabulary import (
+    DEFAULT_MOVE_VOCABULARY,
+    MoveSeverity,
+    derive_move_game_evidence,
+)
+from probability_lab.opening_classification import load_bundled_lichess_openings
+from probability_lab.performance_replay import (
+    PerformanceReplayBounds,
+    read_persisted_performance_runs,
+)
+from probability_lab.performance_evidence import (
+    PerformanceDatasetSelection,
+    read_chronological_player_performance,
+    read_performance_status,
+    run_performance_batch,
+)
+from probability_lab.holdout import (
+    TemporalHoldoutWindows,
+    evaluate_player_holdout,
+    partition_player_research_rows,
+    read_player_holdout_seal,
+    read_strict_bundle_game_manifest,
+    seal_player_holdout,
+    write_player_holdout_report,
+    write_player_holdout_seal,
+)
+from probability_lab.player_research import (
+    build_player_research_inputs,
+    read_strict_source_manifest,
+    run_player_research,
+    write_player_study_report,
+)
+from probability_lab.profile_adapter import (
+    PROFILE_AVAILABILITY_POLICY_VERSION,
+    ProfileAdapterBounds,
+    ProfileAdapterSelection,
+    read_player_profile_observations,
+)
+from probability_lab.domain import DomainValidationError, parse_utc_text, utc_text
+from probability_lab.engine_evidence import EngineEvidenceStore, read_engine_report
 from probability_lab.ledger import (
     LedgerError,
     ProbabilityLedger,
@@ -38,10 +145,39 @@ from probability_lab.lichess import (
 from probability_lab.metrics import MetricReport, summarize_metrics
 from probability_lab.model import DavidsonEloConfig, DavidsonEloModel
 from probability_lab.pgn import PgnValidationError, parse_pgn_file
+from probability_lab.stockfish import (
+    MAX_ANALYSIS_POSITIONS,
+    StockfishConfig,
+    StockfishError,
+    StockfishRunner,
+    games_from_observations,
+)
+from probability_lab.tactical import TacticalExtractionConfig, extract_tactical_candidates
+from probability_lab.tactical_evidence import TacticalEvidenceStore, read_tactical_report
+from probability_lab.tactical_pgn import load_tactical_pgn
+from probability_lab.tactical_puzzles import (
+    read_tactical_puzzle_export,
+    write_tactical_puzzle_jsonl,
+)
+
+
+def _json_compatible(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _json_compatible(member) for key, member in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_json_compatible(member) for member in value]
+    return value
 
 
 def _print_json(value: Any) -> None:
-    print(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True))
+    print(
+        json.dumps(
+            _json_compatible(value),
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+    )
 
 
 def _utc_argument(value: str) -> datetime:
@@ -52,6 +188,14 @@ def _utc_argument(value: str) -> datetime:
     if parsed.tzinfo is None or parsed.utcoffset() != timezone.utc.utcoffset(parsed):
         raise argparse.ArgumentTypeError("timestamp must use UTC offset Z or +00:00")
     return parsed.astimezone(timezone.utc)
+
+
+def _absolute_path(value: Path, label: str) -> Path:
+    """Require absolute CLI input; loaders enforce direct-file semantics."""
+
+    if not isinstance(value, Path) or not value.is_absolute():
+        raise DomainValidationError(f"{label} must be an absolute path")
+    return value
 
 
 def _csv_text(value: str) -> tuple[str, ...]:
@@ -315,6 +459,1313 @@ def _acquisitions(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ingest_chesscom_player(args: argparse.Namespace) -> int:
+    request_contract = ChessComRequest.archives(args.username)
+    if not 1 <= args.months <= 24:
+        raise DomainValidationError("months must be between 1 and 24")
+    if not args.live:
+        _print_json(
+            {
+                "archive_index_request_id": request_contract.request_id,
+                "archive_index_url": request_contract.canonical_url,
+                "contact_environment": "PROBABILITY_LAB_CHESSCOM_CONTACT",
+                "latest_months": args.months,
+                "max_attempts_per_request": CHESSCOM_MAX_ATTEMPTS,
+                "mode": "dry-run",
+                "monthly_formats": ["json", "pgn"],
+                "network_access": False,
+                "request_order": "archive index, then JSON and PGN serially per month",
+                "would_create_store": False,
+            }
+        )
+        return 0
+    contact = args.contact or os.environ.get("PROBABILITY_LAB_CHESSCOM_CONTACT")
+    if not contact:
+        raise DomainValidationError(
+            "live Chess.com access requires --contact or "
+            "PROBABILITY_LAB_CHESSCOM_CONTACT"
+        )
+    store = ChessComEvidenceStore(args.store)
+    collector = ChessComCollector(
+        ChessComHttpClient(live=True, contact=contact), store
+    )
+    result = collector.collect_latest_months(args.username, month_count=args.months)
+    _print_json(
+        {
+            "archive_index_acquisition_id": result.index.acquisition.acquisition_id,
+            "archive_months_available": len(result.index.parsed.months),
+            "game_count": sum(
+                len(bundle.json.parsed.games) for bundle in result.months
+            ),
+            "mode": "live-public-chesscom-serial-ingest",
+            "months": [
+                {
+                    "bundle_id": bundle.bundle_id,
+                    "json_acquisition_id": bundle.json.acquisition.acquisition_id,
+                    "month": f"{bundle.month.year:04d}-{bundle.month.month:02d}",
+                    "pgn_acquisition_id": bundle.pgn.acquisition.acquisition_id,
+                    "games": len(bundle.json.parsed.games),
+                }
+                for bundle in result.months
+            ],
+            "network_requests": result.network_requests,
+            "serial_requests": True,
+            "store": str(args.store),
+        }
+    )
+    return 0
+
+
+def _chesscom_games(args: argparse.Namespace) -> int:
+    rows = read_chesscom_game_rows(args.store, acquisition_id=args.acquisition)
+    _print_json({"game_count": len(rows), "games": rows})
+    return 0
+
+
+def _list_chesscom_bundles(args: argparse.Namespace) -> int:
+    inventory = read_trusted_chesscom_bundle_inventory(
+        args.store,
+        username=args.username,
+        year=args.year,
+        month=args.month,
+        max_bundles=args.max_bundles,
+    )
+    _print_json(
+        {
+            **inventory.to_mapping(),
+            "database_writes": False,
+            "mode": "read-only-trusted-chesscom-bundle-inventory",
+            "source_network_requests": 0,
+        }
+    )
+    return 0
+
+
+def _automate_chess_cohort(args: argparse.Namespace) -> int:
+    """Advance the frozen-source cohort state machine under explicit permissions."""
+
+    spec = load_cohort_automation_spec(args.spec.absolute())
+    permissions = CohortAutomationPermissions(
+        allow_source_writes=args.freeze_sources,
+        allow_network=args.live_source,
+        allow_engine_writes=args.run_engine,
+        allow_derived_writes=args.write_derived,
+        allow_output_writes=args.write_reports,
+        allow_profile_writes=args.write_profiles,
+    )
+
+    def collector_factory(player: object) -> ChessComCollector:
+        contact = args.contact or os.environ.get("PROBABILITY_LAB_CHESSCOM_CONTACT")
+        if not contact:
+            raise DomainValidationError(
+                "live Chess.com cohort resolution requires --contact or "
+                "PROBABILITY_LAB_CHESSCOM_CONTACT"
+            )
+        store_locator = getattr(player, "store_locator", None)
+        if not isinstance(store_locator, str):
+            raise DomainValidationError("cohort player store locator is invalid")
+        return ChessComCollector(
+            ChessComHttpClient(live=True, contact=contact),
+            ChessComEvidenceStore(Path(store_locator)),
+        )
+
+    result = automate_chess_cohort(
+        spec,
+        permissions=permissions,
+        collector_factory=(collector_factory if args.live_source else None),
+    )
+    payload = result.to_mapping()
+    payload.update(
+        {
+            "engine_permission": args.run_engine,
+            "network_permission": args.live_source,
+            "source_write_permission": args.freeze_sources,
+            "derived_write_permission": args.write_derived,
+            "output_write_permission": args.write_reports,
+            "profile_write_permission": args.write_profiles,
+        }
+    )
+    _print_json(payload)
+    return 0
+
+
+def _prepare_chess_cohort_matchup(args: argparse.Namespace) -> int:
+    """Prepare exactly two frozen profiles; never fit or score a matchup."""
+
+    result = prepare_cohort_matchup_from_files(
+        args.manifest.absolute(),
+        args.target_event.absolute(),
+        write_outputs=args.write,
+    )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _audit_chess_candidate_inventory(args: argparse.Namespace) -> int:
+    """Rebuild the public game inventory; never fit, score, or use a holdout."""
+
+    result = build_cohort_game_candidate_inventory_from_file(
+        args.manifest.absolute(),
+        write_output=args.write,
+    )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _plan_chess_candidate_expansion(args: argparse.Namespace) -> int:
+    """Plan player-month expansion; never acquire, analyze, fit, or score."""
+
+    result = build_cohort_candidate_expansion_from_file(
+        args.manifest.absolute(),
+        policy_path=(None if args.policy is None else args.policy.absolute()),
+        write_output=args.write,
+    )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _audit_chess_candidate_expansion_sources(args: argparse.Namespace) -> int:
+    """Audit exact local bundles; never collect, resolve, fit, or score."""
+
+    manifest_path = _absolute_path(args.manifest, "--manifest")
+    policy_path = (
+        None if args.policy is None else _absolute_path(args.policy, "--policy")
+    )
+    store_bindings_path = (
+        None
+        if args.store_bindings is None
+        else _absolute_path(args.store_bindings, "--store-bindings")
+    )
+    kwargs: dict[str, object] = {
+        "operator_store_bindings": (
+            None
+            if store_bindings_path is None
+            else load_candidate_expansion_operator_store_bindings(
+                store_bindings_path
+            )
+        ),
+        "write_output": args.write,
+    }
+    if policy_path is not None:
+        kwargs["binding_policy"] = load_candidate_expansion_source_binding_policy(
+            policy_path
+        )
+    result = build_cohort_candidate_expansion_source_binding_from_file(
+        manifest_path,
+        **kwargs,
+    )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _audit_chess_candidate_partition(args: argparse.Namespace) -> int:
+    """Bind outcome-blind chronology/dependence receipts; never fit or score."""
+
+    result = build_cohort_candidate_partition_from_file(
+        _absolute_path(args.manifest, "--manifest"),
+        spec_path=_absolute_path(args.spec, "--spec"),
+        write_output=args.write,
+    )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _build_chess_matchup_training_dataset(args: argparse.Namespace) -> int:
+    """Construct frozen chronological rows; never fit or score a model."""
+
+    result = build_cohort_matchup_training_dataset_from_file(
+        args.manifest.absolute(),
+        chronology_mode=CohortTrainingChronologyMode(args.chronology_mode),
+        time_class=args.time_class,
+        time_control=args.time_control,
+        window_start_utc=args.window_start,
+        window_end_utc=args.window_end,
+        write_output=args.write,
+    )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _export_chesscom_pgn(args: argparse.Namespace) -> int:
+    if not args.store.is_file():
+        raise ChessComError(f"ledger does not exist: {args.store}")
+    plan = plan_validated_chesscom_pgn_export(
+        args.store, args.acquisition, args.output
+    )
+    if not args.write:
+        _print_json(
+            {
+                "acquisition_id": args.acquisition,
+                "byte_count": plan.byte_count,
+                "content_hash": plan.content_hash,
+                "mode": "dry-run",
+                "output": str(args.output),
+                "would_create_output": plan.would_create_output,
+                "wrote_output": False,
+            }
+        )
+        return 0
+    byte_count, written_hash = write_validated_chesscom_pgn(
+        args.store, args.acquisition, args.output
+    )
+    _print_json(
+        {
+            "acquisition_id": args.acquisition,
+            "byte_count": byte_count,
+            "content_hash": written_hash,
+            "mode": "explicit-atomic-export",
+            "output": str(args.output),
+            "wrote_output": True,
+        }
+    )
+    return 0
+
+
+def _stockfish_lichess(args: argparse.Namespace) -> int:
+    request_contract = LichessExportRequest(
+        username=args.username,
+        max_games=args.max_games,
+        perf_types=args.perf_types,
+        include_moves=True,
+        since_utc=args.since,
+        until_utc=args.until,
+    )
+    engine_config = StockfishConfig(
+        engine_path=args.engine,
+        node_limit=args.node_limit,
+        hash_mebibytes=args.hash_mebibytes,
+        timeout_seconds=args.timeout_seconds,
+    )
+    if args.live_source != args.run_engine:
+        raise DomainValidationError(
+            "live Stockfish analysis requires both --live-source and --run-engine"
+        )
+    if not args.live_source:
+        _print_json(
+            {
+                "mode": "dry-run",
+                "network_access": False,
+                "engine_process": False,
+                "request_id": request_contract.request_id,
+                "url": request_contract.canonical_url,
+                "engine_path": str(engine_config.engine_path),
+                "node_limit": engine_config.node_limit,
+                "threads": 1,
+                "hash_mebibytes": engine_config.hash_mebibytes,
+                "would_create_store": False,
+                "scope": "post-game engine evidence only",
+            }
+        )
+        return 0
+
+    response = LichessHttpClient(live=True).fetch(request_contract)
+    retrieved_at = datetime.now(timezone.utc)
+    acquisitions = AcquisitionStore(args.store)
+    acquisition = acquisitions.preserve_lichess_response(
+        response, retrieved_at_utc=retrieved_at
+    )
+    disposition, reason = classify_lichess_response(response)
+    if disposition == "blocked":
+        acquisitions.assess(
+            acquisition,
+            disposition="blocked",
+            reason_code=reason,
+            classifier_version=LICHESS_CLASSIFIER_VERSION,
+            detail="Lichess move response was preserved but is not eligible for parsing",
+            assessed_at_utc=retrieved_at,
+        )
+        if response.status_code == 429:
+            raise LichessResponseError(
+                "Lichess returned HTTP 429; wait a full minute before any new request"
+            )
+        raise LichessResponseError("Lichess move response was preserved but blocked")
+    acquisitions.assess(
+        acquisition,
+        disposition="candidate",
+        reason_code=reason,
+        classifier_version=LICHESS_CLASSIFIER_VERSION,
+        detail="official Lichess NDJSON move response preserved before parsing",
+        assessed_at_utc=retrieved_at,
+    )
+    try:
+        parsed = parse_lichess_ndjson(
+            acquisitions.load_raw(acquisition), request_contract=request_contract
+        )
+        games = games_from_observations(parsed.observations)
+    except (DomainValidationError, LichessParseError):
+        acquisitions.assess(
+            acquisition,
+            disposition="parser_error",
+            reason_code="strict_move_parser_or_chronology_rejected",
+            classifier_version=LICHESS_PARSER_VERSION,
+            detail="preserved Lichess move response failed strict parsing or chronology",
+            assessed_at_utc=retrieved_at,
+        )
+        raise
+    acquisitions.assess(
+        acquisition,
+        disposition="validated",
+        reason_code="strict_games_moves_and_chronology_validated",
+        classifier_version=LICHESS_PARSER_VERSION,
+        detail=(
+            f"validated {parsed.response_game_count} response games with moves; "
+            f"locally capped at {parsed.locally_capped_game_count}; "
+            f"excluded {parsed.overlap_excluded_count} overlaps; "
+            f"eligible for {len(games)} post-game analyses"
+        ),
+        assessed_at_utc=retrieved_at,
+    )
+    with StockfishRunner(engine_config) as runner:
+        analysis = runner.analyse(games)
+    recorded = EngineEvidenceStore(args.store).record(acquisition, analysis)
+    _print_json(
+        {
+            "mode": "live-lichess-local-stockfish",
+            "network_requests": 1,
+            "engine_processes": 1,
+            "acquisition_id": acquisition.acquisition_id,
+            "content_hash": acquisition.content_hash,
+            "response_games": parsed.response_game_count,
+            "analysed_games": len(games),
+            "analysed_positions": len(analysis.positions),
+            "analysed_transitions": len(analysis.move_features),
+            "run_id": recorded.run_id,
+            "engine_name": analysis.engine.name,
+            "engine_binary_sha256": analysis.engine.binary_sha256,
+            "node_limit": engine_config.node_limit,
+            "inserted_run": recorded.inserted_run,
+            "inserted_positions": recorded.inserted_positions,
+            "scope_note": (
+                "Post-game engine evidence only; no engine feature entered a "
+                "pre-match probability forecast."
+            ),
+        }
+    )
+    return 0
+
+
+def _stockfish_report(args: argparse.Namespace) -> int:
+    _print_json(read_engine_report(args.store, run_id=args.run))
+    return 0
+
+
+def _stockfish_replay(args: argparse.Namespace) -> int:
+    if not args.run_engine:
+        raise DomainValidationError("offline replay requires explicit --run-engine")
+    if not args.store.is_file():
+        raise LedgerError(f"ledger does not exist: {args.store}")
+    request_contract = LichessExportRequest(
+        username=args.username,
+        max_games=args.max_games,
+        perf_types=args.perf_types,
+        include_moves=True,
+        since_utc=args.since,
+        until_utc=args.until,
+    )
+    engine_config = StockfishConfig(
+        engine_path=args.engine,
+        node_limit=args.node_limit,
+        hash_mebibytes=args.hash_mebibytes,
+        timeout_seconds=args.timeout_seconds,
+    )
+    acquisitions = AcquisitionStore(args.store)
+    acquisition = acquisitions.get(args.acquisition)
+    acquisitions.require_validated(acquisition)
+    if acquisition.request_id != request_contract.request_id:
+        raise DomainValidationError(
+            "replay request arguments do not match the preserved acquisition"
+        )
+    parsed = parse_lichess_ndjson(
+        acquisitions.load_raw(acquisition), request_contract=request_contract
+    )
+    games = games_from_observations(parsed.observations)
+    with StockfishRunner(engine_config) as runner:
+        analysis = runner.analyse(games)
+    recorded = EngineEvidenceStore(args.store).record(acquisition, analysis)
+    _print_json(
+        {
+            "mode": "offline-preserved-acquisition-local-stockfish",
+            "network_requests": 0,
+            "engine_processes": 1,
+            "acquisition_id": acquisition.acquisition_id,
+            "content_hash": acquisition.content_hash,
+            "analysed_games": len(games),
+            "analysed_positions": len(analysis.positions),
+            "analysed_transitions": len(analysis.move_features),
+            "run_id": recorded.run_id,
+            "engine_name": analysis.engine.name,
+            "engine_binary_sha256": analysis.engine.binary_sha256,
+            "node_limit": engine_config.node_limit,
+            "inserted_run": recorded.inserted_run,
+            "inserted_positions": recorded.inserted_positions,
+            "scope_note": (
+                "Post-game engine evidence only; replay made no source request "
+                "and no engine feature entered a pre-match probability forecast."
+            ),
+        }
+    )
+    return 0
+
+
+def _extract_tactical_pgn(args: argparse.Namespace) -> int:
+    batch = load_tactical_pgn(
+        args.pgn,
+        source_id=args.source_id,
+        max_games=args.max_games,
+        game_offset=args.game_offset,
+    )
+    config = TacticalExtractionConfig(
+        scan_node_limit=args.scan_node_limit,
+        validation_node_limit=args.validation_node_limit,
+        scan_minimum_loss_cp=args.scan_minimum_loss_cp,
+        validation_minimum_loss_cp=args.validation_minimum_loss_cp,
+        max_candidates=args.max_candidates,
+        hash_mebibytes=args.hash_mebibytes,
+        timeout_seconds=args.timeout_seconds,
+    )
+    engine_config = StockfishConfig(
+        engine_path=args.engine,
+        node_limit=config.scan_node_limit,
+        hash_mebibytes=config.hash_mebibytes,
+        timeout_seconds=config.timeout_seconds,
+    )
+    input_positions = sum(len(game.moves) for game in batch.games)
+    if input_positions > MAX_ANALYSIS_POSITIONS:
+        raise DomainValidationError(
+            f"selected PGN games exceed the {MAX_ANALYSIS_POSITIONS}-position scan limit; "
+            "reduce --max-games"
+        )
+    if not args.run_engine:
+        _print_json(
+            {
+                "mode": "dry-run-local-pgn-tactical-extraction",
+                "network_access": False,
+                "engine_process": False,
+                "source_id": batch.source_id,
+                "source_content_sha256": batch.source_content_sha256,
+                "source_games": batch.response_game_count,
+                "selected_games": batch.selected_game_count,
+                "game_offset": batch.game_offset,
+                "input_positions": input_positions,
+                "engine_path": str(engine_config.engine_path),
+                "scan_node_limit": config.scan_node_limit,
+                "validation_node_limit": config.validation_node_limit,
+                "max_candidates": config.max_candidates,
+                "would_create_store": False,
+                "scope": "post-game tactical candidates only",
+            }
+        )
+        return 0
+
+    extraction = extract_tactical_candidates(
+        batch.games,
+        engine_path=engine_config.engine_path,
+        config=config,
+    )
+    recorded = TacticalEvidenceStore(args.store).record(batch, extraction)
+    _print_json(
+        {
+            "mode": "local-pgn-two-stage-stockfish-extraction",
+            "network_requests": 0,
+            "engine_processes": 1 if extraction.deep_run_id is None else 2,
+            "source_id": batch.source_id,
+            "source_content_sha256": batch.source_content_sha256,
+            "source_games": batch.response_game_count,
+            "selected_games": batch.selected_game_count,
+            "game_offset": batch.game_offset,
+            "input_positions": input_positions,
+            "cheap_run_id": extraction.cheap_run_id,
+            "deep_run_id": extraction.deep_run_id,
+            "shallow_shortlist_count": extraction.shallow_shortlist_count,
+            "validated_candidate_count": len(extraction.validated_candidates),
+            "run_id": recorded.run_id,
+            "inserted_source": recorded.inserted_source,
+            "inserted_source_preservation": recorded.inserted_source_preservation,
+            "inserted_link_claims": recorded.inserted_link_claims,
+            "inserted_run": recorded.inserted_run,
+            "inserted_candidates": recorded.inserted_candidates,
+            "scope_note": (
+                "Candidates are outputs of the recorded Stockfish binary, fixed "
+                "node limits, and research thresholds; they are not objective truth."
+            ),
+        }
+    )
+    return 0
+
+
+def _tactical_report(args: argparse.Namespace) -> int:
+    _print_json(read_tactical_report(args.store, run_id=args.run))
+    return 0
+
+
+def _export_tactical_puzzles(args: argparse.Namespace) -> int:
+    exported = read_tactical_puzzle_export(args.store, run_id=args.run)
+    count = len(exported.records)
+    message = (
+        "no deep-validated tactical candidates; output would be empty"
+        if count == 0
+        else "only deep-validated tactical candidates are eligible"
+    )
+    if not args.write:
+        _print_json(
+            {
+                "candidate_count": count,
+                "message": message,
+                "mode": "dry-run-read-only",
+                "output": str(args.output),
+                "provenance_mode": exported.provenance_mode,
+                "run_id": exported.run_id,
+                "store_writes": False,
+                "would_create_output": not args.output.exists(),
+                "wrote_output": False,
+            }
+        )
+        return 0
+    written = write_tactical_puzzle_jsonl(args.output, exported.records)
+    _print_json(
+        {
+            "candidate_count": written,
+            "message": message,
+            "mode": "explicit-atomic-export",
+            "output": str(args.output),
+            "provenance_mode": exported.provenance_mode,
+            "run_id": exported.run_id,
+            "store_writes": False,
+            "wrote_output": True,
+        }
+    )
+    return 0
+
+
+def _performance_source_selector(args: argparse.Namespace) -> PerformanceSourceSelector:
+    return PerformanceSourceSelector(
+        bundle_id=args.bundle,
+        pgn_acquisition_id=args.pgn_acquisition,
+    )
+
+
+def _analyse_chesscom_performance(args: argparse.Namespace) -> int:
+    """Plan read-only or explicitly run one bounded local Stockfish batch."""
+
+    selector = _performance_source_selector(args)
+    engine_config = StockfishConfig(
+        engine_path=args.engine,
+        node_limit=args.node_limit,
+        hash_mebibytes=args.hash_mebibytes,
+        timeout_seconds=args.timeout_seconds,
+    )
+    selected = read_validated_performance_games(
+        args.store,
+        username=args.username,
+        acquisition_id=args.acquisition,
+        source_selector=selector,
+        game_offset=args.game_offset,
+        max_games=args.max_games,
+    )
+    if not selected:
+        raise DomainValidationError(
+            "selected performance window contains no games; adjust --game-offset"
+        )
+    requested_positions = sum(len(game.uci_game.moves) + 1 for game in selected)
+    if requested_positions > MAX_PERFORMANCE_BATCH_POSITIONS:
+        raise DomainValidationError(
+            "selected games exceed the bounded performance-position limit; "
+            "reduce --max-games"
+        )
+    if not args.run_engine:
+        _print_json(
+            {
+                "bundle_id": args.bundle,
+                "engine_path": str(engine_config.engine_path),
+                "engine_process": False,
+                "game_offset": args.game_offset,
+                "mode": "dry-run-read-only-performance-plan",
+                "node_limit": engine_config.node_limit,
+                "pgn_acquisition_id": selected[0].pgn_acquisition_id,
+                "requested_positions": requested_positions,
+                "selected_game_count": len(selected),
+                "selected_game_ids": [game.source_game_id for game in selected],
+                "store_writes": False,
+                "source_network_requests": 0,
+                "would_start_engine": True,
+            }
+        )
+        return 0
+    with CompleteStockfishPerformanceEngine(engine_config) as engine:
+        result = run_performance_batch(
+            args.store,
+            username=args.username,
+            acquisition_id=args.acquisition,
+            source_selector=selector,
+            engine=engine,
+            game_offset=args.game_offset,
+            max_games=args.max_games,
+        )
+        engine_name = engine.contract.engine_name
+        engine_binary_sha256 = engine.contract.engine_binary_sha256
+    _print_json(
+        {
+            "already_completed_count": result.already_completed_count,
+            "analysed_game_count": result.analysed_game_count,
+            "config_id": result.config_id,
+            "engine_binary_sha256": engine_binary_sha256,
+            "engine_name": engine_name,
+            "inserted_player_summaries": result.inserted_player_summaries,
+            "inserted_positions": result.inserted_positions,
+            "inserted_run": result.inserted_run,
+            "inserted_transitions": result.inserted_transitions,
+            "engine_executable_network_behavior": "not_verified_by_probability_lab",
+            "mode": "local-stockfish-retrospective-performance",
+            "requested_positions": requested_positions,
+            "run_id": result.run_id,
+            "selected_game_count": result.selected_game_count,
+            "source_network_requests": 0,
+            "scope_note": (
+                "Retrospective postgame evidence only; this run does not prove "
+                "the features were available at historical game time."
+            ),
+        }
+    )
+    return 0
+
+
+def _performance_status(args: argparse.Namespace) -> int:
+    if not 1 <= args.max_rows <= 10_000:
+        raise DomainValidationError("max-rows must be between 1 and 10000")
+    selection_values = (
+        tuple(args.bundle),
+        tuple(args.json_acquisition),
+        tuple(args.pgn_acquisition),
+        tuple(args.run_id),
+    )
+    selection = (
+        PerformanceDatasetSelection(
+            bundle_ids=selection_values[0],
+            json_acquisition_ids=selection_values[1],
+            pgn_acquisition_ids=selection_values[2],
+            run_ids=selection_values[3],
+            max_rows=args.max_rows,
+        )
+        if any(selection_values)
+        else None
+    )
+    value = read_performance_status(
+        args.store,
+        config_id=args.config,
+        acquisition_id=args.acquisition,
+        selection=selection,
+    )
+    _print_json(
+        {
+            **value,
+            "mode": "read-only-performance-status",
+            "store": str(args.store),
+        }
+    )
+    return 0
+
+
+def _derive_chess_analysis(args: argparse.Namespace) -> int:
+    """Replay stored engine evidence into deterministic move/opening facts."""
+
+    bounds = PerformanceReplayBounds(
+        max_games=args.max_games,
+        max_positions=args.max_positions,
+        max_transitions=args.max_transitions,
+    )
+    requested_run_ids = tuple(args.run_id)
+    book = load_bundled_lichess_openings()
+    vocabulary = DEFAULT_MOVE_VOCABULARY
+    if not args.write:
+        persisted_runs = read_persisted_performance_runs(
+            args.store,
+            run_ids=requested_run_ids,
+            bounds=bounds,
+        )
+        severity_counts: dict[str, int] = {}
+        opening_status_counts: dict[str, int] = {}
+        player_fact_counts: dict[str, int] = {}
+        game_count = 0
+        position_count = 0
+        transition_count = 0
+        for persisted in persisted_runs:
+            for analysis in persisted.games:
+                derived_at = datetime.now(timezone.utc)
+                move = derive_move_game_evidence(
+                    analysis,
+                    source_run_id=persisted.run_id,
+                    engine_contract=persisted.engine,
+                    derived_at_utc=derived_at,
+                    vocabulary=vocabulary,
+                )
+                classified = derive_game_classification_evidence(
+                    analysis,
+                    source_run_id=persisted.run_id,
+                    engine_contract=persisted.engine,
+                    book=book,
+                    derived_at_utc=derived_at,
+                )
+                game_count += 1
+                position_count += len(move.positions)
+                transition_count += len(move.moves)
+                opening_status = classified.opening.status
+                opening_status_counts[opening_status] = (
+                    opening_status_counts.get(opening_status, 0) + 1
+                )
+                for label in move.labels:
+                    name = label.severity.value
+                    severity_counts[name] = severity_counts.get(name, 0) + 1
+                for fact in move.player_facts:
+                    name = f"{fact.fact_kind.value}:{fact.status.value}"
+                    player_fact_counts[name] = player_fact_counts.get(name, 0) + 1
+        _print_json(
+            {
+                "engine_process_started": False,
+                "game_count": game_count,
+                "mode": "dry-run-read-only-derived-chess-analysis",
+                "move_label_scope": "both_colors_all_moves",
+                "move_severity_counts": severity_counts,
+                "move_vocabulary_id": vocabulary.vocabulary_id,
+                "opening_corpus_id": book.corpus_id,
+                "opening_status_counts": opening_status_counts,
+                "player_fact_scope": "both_colors_per_game",
+                "player_fact_counts": player_fact_counts,
+                "position_count": position_count,
+                "requested_run_ids": requested_run_ids,
+                "source_network_requests": 0,
+                "store_writes": False,
+                "transition_count": transition_count,
+                "would_install_additive_schemas": True,
+            }
+        )
+        return 0
+
+    result = run_analysis_pipeline(
+        args.store,
+        run_ids=requested_run_ids,
+        opening_book=book,
+        move_vocabulary=vocabulary,
+        clock=lambda: datetime.now(timezone.utc),
+        replay_bounds=bounds,
+    )
+    game_audits = []
+    for game in result.games:
+        game_audits.append(
+            {
+                "classification": {
+                    "evidence_id": game.chess_classification.evidence_id,
+                    "error_message": game.chess_classification.error_message,
+                    "error_type": game.chess_classification.error_type,
+                    "inserted_rows": dict(
+                        game.chess_classification.inserted_rows
+                    ),
+                    "status": game.chess_classification.status,
+                },
+                "move_vocabulary": {
+                    "evidence_id": game.move_vocabulary.evidence_id,
+                    "error_message": game.move_vocabulary.error_message,
+                    "error_type": game.move_vocabulary.error_type,
+                    "inserted_rows": dict(game.move_vocabulary.inserted_rows),
+                    "status": game.move_vocabulary.status,
+                },
+                "source_game_id": game.source_game_id,
+                "source_run_id": game.source_run_id,
+                "status": game.status,
+            }
+        )
+    _print_json(
+        {
+            "engine_process_started": False,
+            "error_games": result.error_games,
+            "existing_games": result.existing_games,
+            "game_audits": game_audits,
+            "inserted_games": result.inserted_games,
+            "mode": "append-only-derived-chess-analysis",
+            "move_vocabulary_id": result.move_vocabulary_id,
+            "opening_corpus_id": result.opening_corpus_id,
+            "requested_run_ids": result.requested_run_ids,
+            "source_network_requests": 0,
+            "store_writes": True,
+        }
+    )
+    return 2 if result.error_games else 0
+
+
+def _annotated_output_exists(output_path: Path) -> bool:
+    if not isinstance(output_path, Path) or not output_path.is_absolute():
+        raise AnnotatedReplayError("annotated replay output path must be absolute")
+    try:
+        parent_status = output_path.parent.lstat()
+    except FileNotFoundError:
+        raise AnnotatedReplayError(
+            "annotated replay output directory does not exist"
+        ) from None
+    if stat.S_ISLNK(parent_status.st_mode) or not stat.S_ISDIR(parent_status.st_mode):
+        raise AnnotatedReplayError(
+            "annotated replay output directory must be direct"
+        )
+    try:
+        output_path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _annotate_chess_game(args: argparse.Namespace) -> int:
+    """Build one facts-first replay from an exact persisted performance game."""
+
+    bounds = PerformanceReplayBounds(
+        max_games=args.max_games,
+        max_positions=args.max_positions,
+        max_transitions=args.max_transitions,
+    )
+    persisted_runs = read_persisted_performance_runs(
+        args.store,
+        run_ids=(args.run_id,),
+        bounds=bounds,
+    )
+    if len(persisted_runs) != 1 or persisted_runs[0].run_id != args.run_id:
+        raise AnnotatedReplayError(
+            "annotated replay requires exactly one matching performance run"
+        )
+    persisted = persisted_runs[0]
+    selected = tuple(
+        item for item in persisted.games if item.game.source_game_id == args.game_id
+    )
+    if len(selected) != 1:
+        raise AnnotatedReplayError(
+            "annotated replay game ID does not resolve exactly once in the run"
+        )
+    analysis = selected[0]
+    book = load_bundled_lichess_openings()
+    move = derive_move_game_evidence(
+        analysis,
+        source_run_id=persisted.run_id,
+        engine_contract=persisted.engine,
+        derived_at_utc=persisted.recorded_at_utc,
+        vocabulary=DEFAULT_MOVE_VOCABULARY,
+    )
+    classified = derive_game_classification_evidence(
+        analysis,
+        source_run_id=persisted.run_id,
+        engine_contract=persisted.engine,
+        book=book,
+        derived_at_utc=persisted.recorded_at_utc,
+    )
+    policy = AnnotatedReplayPolicy(
+        minimum_variation_severity=MoveSeverity(args.minimum_variation_severity),
+        displayed_variation_plies=args.variation_plies,
+        maximum_variations=args.max_variations,
+    )
+    replay = build_annotated_game_replay(
+        move,
+        classified,
+        engine_contract=persisted.engine,
+        policy=policy,
+    )
+    encoded = render_annotated_game_replay_json(replay)
+    output_exists = _annotated_output_exists(args.output)
+    digest = hashlib.sha256(encoded).hexdigest()
+    output_created = False
+    if args.write:
+        byte_count, digest = write_annotated_game_replay(args.output, replay)
+        if byte_count != len(encoded):
+            raise AnnotatedReplayError("annotated replay writer byte count changed")
+        output_created = True
+
+    authority_counts: dict[str, int] = {}
+    for item in replay.moves:
+        for fact in item.facts:
+            authority_counts[fact.authority] = authority_counts.get(fact.authority, 0) + 1
+    _print_json(
+        {
+            "black_username": replay.black_username,
+            "database_writes": False,
+            "engine_process_started": False,
+            "fact_counts_by_authority": authority_counts,
+            "game_id": replay.source_game_id,
+            "mode": (
+                "atomic-annotated-game-replay"
+                if args.write
+                else "dry-run-read-only-annotated-game-replay"
+            ),
+            "motif_count": sum(len(item.notation.motifs) for item in replay.moves),
+            "move_count": len(replay.moves),
+            "opening": {
+                "corpus_id": replay.opening_corpus_id,
+                "eco": replay.opening_eco,
+                "name": replay.opening_name,
+                "status": replay.opening_status,
+            },
+            "output": str(args.output),
+            "output_already_existed": output_exists,
+            "output_bytes": len(encoded),
+            "output_created": output_created,
+            "output_sha256": digest,
+            "replay_id": replay.replay_id,
+            "result": replay.result,
+            "run_id": replay.source_run_id,
+            "source_network_requests": 0,
+            "variation_count": sum(
+                item.engine_preferred_alternative is not None for item in replay.moves
+            ),
+            "white_username": replay.white_username,
+            "would_create_output": (not args.write and not output_exists),
+        }
+    )
+    return 0
+
+
+def _describe_chess_analysis(args: argparse.Namespace) -> int:
+    """Read exact derived evidence into a deterministic descriptive report."""
+
+    bounds = DescriptiveAnalysisBounds(
+        max_runs=args.max_runs,
+        max_games=args.max_games,
+        max_moves=args.max_moves,
+        max_positions=args.max_positions,
+        max_opening_rows=args.max_opening_rows,
+        max_groups=args.max_groups,
+        minimum_group_games=args.minimum_group_games,
+        minimum_group_moves=args.minimum_group_moves,
+    )
+    opening_corpus_id = args.opening_corpus_id
+    if opening_corpus_id is None:
+        opening_corpus_id = load_bundled_lichess_openings().corpus_id
+    report = build_descriptive_report(
+        args.store,
+        source_run_ids=tuple(args.run_id),
+        tracked_username=args.username,
+        vocabulary_id=args.vocabulary_id,
+        opening_corpus_id=opening_corpus_id,
+        bounds=bounds,
+    )
+    _print_json(
+        {
+            **report.identity_payload(),
+            "database_writes": False,
+            "engine_process_started": False,
+            "mode": "read-only-descriptive-chess-analysis",
+            "report_id": report.report_id,
+            "source_network_requests": 0,
+        }
+    )
+    return 0
+
+
+def _profile_chess_analysis(args: argparse.Namespace) -> int:
+    """Adapt exact derived evidence into bounded player-profile observations."""
+
+    book = load_bundled_lichess_openings()
+    opening_corpus_id = (
+        book.corpus_id
+        if args.opening_corpus_id is None
+        else args.opening_corpus_id
+    )
+    selection = ProfileAdapterSelection(
+        source_run_ids=tuple(sorted(args.run_id)),
+        tracked_username=args.username.strip().casefold(),
+        expected_engine_config_id=args.engine_config,
+        move_vocabulary_id=args.vocabulary_id,
+        opening_corpus_id=opening_corpus_id,
+        expected_rated=args.expected_rated,
+    )
+    bounds = ProfileAdapterBounds(
+        max_runs=args.max_runs,
+        max_games=args.max_games,
+        max_moves=args.max_moves,
+        max_positions=args.max_positions,
+        max_opening_rows=args.max_opening_rows,
+        max_groups=args.max_groups,
+    )
+    batch = read_player_profile_observations(
+        args.store,
+        selection=selection,
+        opening_book=book,
+        bounds=bounds,
+    )
+    color_counts: dict[str, int] = {}
+    control_counts: dict[str, int] = {}
+    opening_status_counts: dict[str, int] = {}
+    outcome_counts: dict[str, int] = {}
+    measurement_status_counts: dict[str, int] = {}
+    for observation in batch.observations:
+        color_counts[observation.color.value] = (
+            color_counts.get(observation.color.value, 0) + 1
+        )
+        control_counts[observation.normalized_control_id] = (
+            control_counts.get(observation.normalized_control_id, 0) + 1
+        )
+        opening_status_counts[observation.opening.status.value] = (
+            opening_status_counts.get(observation.opening.status.value, 0) + 1
+        )
+        outcome_counts[observation.outcome.value] = (
+            outcome_counts.get(observation.outcome.value, 0) + 1
+        )
+        for measurement in observation.measurements:
+            measurement_status_counts[measurement.status.value] = (
+                measurement_status_counts.get(measurement.status.value, 0) + 1
+            )
+    event_starts = tuple(item.event_start_utc for item in batch.observations)
+    availability_times = tuple(item.observed_at_utc for item in batch.observations)
+    _print_json(
+        {
+            "availability_policy_version": PROFILE_AVAILABILITY_POLICY_VERSION,
+            "batch_id": batch.batch_id,
+            "color_counts": color_counts,
+            "database_writes": False,
+            "engine_config_id": batch.vocabulary.engine_config_id,
+            "engine_process_started": False,
+            "expected_rated": batch.selection.expected_rated,
+            "excluded_game_count": batch.rated_partition.excluded_game_count,
+            "first_event_start_utc": (
+                utc_text(min(event_starts)) if event_starts else None
+            ),
+            "first_observed_at_utc": (
+                utc_text(min(availability_times)) if availability_times else None
+            ),
+            "included_game_count": batch.rated_partition.included_game_count,
+            "last_event_start_utc": (
+                utc_text(max(event_starts)) if event_starts else None
+            ),
+            "last_observed_at_utc": (
+                utc_text(max(availability_times)) if availability_times else None
+            ),
+            "measurement_cell_count": sum(
+                len(item.measurements) for item in batch.observations
+            ),
+            "measurement_status_counts": measurement_status_counts,
+            "metric_names": [
+                item.name for item in batch.vocabulary.metric_specs
+            ],
+            "metric_vocabulary_id": batch.vocabulary.metric_vocabulary_id,
+            "mode": "read-only-player-profile-observations",
+            "move_vocabulary_id": batch.vocabulary.move_vocabulary_id,
+            "normalized_control_counts": control_counts,
+            "observation_count": len(batch.observations),
+            "opening_corpus_id": batch.vocabulary.opening_corpus_id,
+            "opening_status_counts": opening_status_counts,
+            "outcome_counts": outcome_counts,
+            "rating_evidence": "deliberately-absent-postgame-source-only",
+            "rated_partition": batch.rated_partition.to_mapping(),
+            "rated_partition_id": batch.rated_partition.partition_id,
+            "requested_run_ids": batch.selection.source_run_ids,
+            "selection_id": batch.selection.selection_id,
+            "source_network_requests": 0,
+            "tracked_username": batch.selection.tracked_username,
+            "verified_game_count": batch.rated_partition.verified_game_count,
+        }
+    )
+    return 0
+
+
+def _compare_player_research(args: argparse.Namespace) -> int:
+    selection = PerformanceDatasetSelection(
+        run_ids=tuple(args.run_id),
+        max_rows=2_000,
+    )
+    rows = read_chronological_player_performance(
+        args.store,
+        config_id=args.config,
+        username=args.username,
+        selection=selection,
+    )
+    inputs = build_player_research_inputs(rows)
+    source_manifest = read_strict_source_manifest(
+        args.store,
+        tracked_player=args.username,
+    )
+    result = run_player_research(
+        inputs,
+        strict_source_manifest=source_manifest,
+        opponent_limit=args.opponent_limit,
+    )
+    wrote_output = False
+    byte_count = 0
+    if args.write:
+        byte_count = write_player_study_report(args.output, result)
+        wrote_output = True
+    coverage = result.report["coverage"]
+    if not isinstance(coverage, Mapping):
+        raise DomainValidationError("player study coverage is malformed")
+    comparison = result.comparison
+    _print_json(
+        {
+            "analysed_game_count": len(inputs.observations),
+            "baseline_mean_brier_score": comparison.rating_baseline.mean_brier_score,
+            "baseline_mean_log_loss": comparison.rating_baseline.mean_log_loss,
+            "byte_count": byte_count,
+            "claim_status": comparison.claim_status,
+            "comparison_report_id": comparison.report_id,
+            "coverage_status": coverage["coverage_status"],
+            "dataset_id": inputs.dataset_id,
+            "enriched_mean_brier_score": comparison.enriched.mean_brier_score,
+            "enriched_mean_log_loss": comparison.enriched.mean_log_loss,
+            "mode": (
+                "explicit-atomic-player-study-report"
+                if args.write
+                else "dry-run-read-only-player-study"
+            ),
+            "output": str(args.output),
+            "report_id": result.report["report_id"],
+            "run_ids": list(inputs.run_ids),
+            "strict_source_game_count": coverage["strict_source_game_count"],
+            "wrote_output": wrote_output,
+        }
+    )
+    return 0
+
+
+def _seal_player_holdout(args: argparse.Namespace) -> int:
+    selection = PerformanceDatasetSelection(
+        run_ids=tuple(args.development_run_id),
+        max_rows=2_000,
+    )
+    rows = read_chronological_player_performance(
+        args.store,
+        config_id=args.config,
+        username=args.username,
+        selection=selection,
+    )
+    windows = TemporalHoldoutWindows(
+        args.development_start,
+        args.holdout_start,
+        args.holdout_end,
+    )
+    development, holdout = partition_player_research_rows(rows, windows)
+    if holdout:
+        raise DomainValidationError(
+            "development run selection contains holdout games"
+        )
+    manifest = read_strict_bundle_game_manifest(
+        args.store,
+        username=args.username,
+        bundle_ids=tuple(args.development_bundle_id),
+    )
+    seal = seal_player_holdout(
+        development,
+        source_manifest=manifest,
+        windows=windows,
+        sealed_at_utc=(args.sealed_at or datetime.now(timezone.utc)),
+        selected_variant_label=args.selected_model,
+    )
+    wrote_output = False
+    byte_count = 0
+    if args.write:
+        byte_count = write_player_holdout_seal(args.output, seal)
+        wrote_output = True
+    selected = seal.payload["selected_variant"]
+    development_value = seal.payload["development"]
+    assert isinstance(selected, Mapping)
+    assert isinstance(development_value, Mapping)
+    _print_json(
+        {
+            "byte_count": byte_count,
+            "candidate_metrics": development_value["candidate_metrics"],
+            "development_game_count": len(development),
+            "mode": (
+                "explicit-atomic-player-holdout-seal"
+                if args.write
+                else "dry-run-read-only-player-holdout-seal"
+            ),
+            "output": str(args.output),
+            "seal_id": seal.seal_id,
+            "selected_variant_label": selected["variant_label"],
+            "source_manifest_id": development_value["source_manifest_id"],
+            "wrote_output": wrote_output,
+        }
+    )
+    return 0
+
+
+def _evaluate_player_holdout(args: argparse.Namespace) -> int:
+    seal = read_player_holdout_seal(args.seal)
+    development_value = seal.payload["development"]
+    if not isinstance(development_value, Mapping):
+        raise DomainValidationError("holdout seal development section is malformed")
+    identity = development_value["identity"]
+    if not isinstance(identity, Mapping):
+        raise DomainValidationError("holdout seal development identity is malformed")
+    run_ids = tuple(args.development_run_id) + tuple(args.holdout_run_id)
+    if len(set(run_ids)) != len(run_ids):
+        raise DomainValidationError("development and holdout run IDs must be unique")
+    selection = PerformanceDatasetSelection(run_ids=run_ids, max_rows=2_000)
+    rows = read_chronological_player_performance(
+        args.store,
+        config_id=str(identity["config_id"]),
+        username=str(seal.payload["tracked_player"]),
+        selection=selection,
+    )
+    windows_value = seal.payload["windows"]
+    assert isinstance(windows_value, Mapping)
+    windows = TemporalHoldoutWindows(
+        parse_utc_text(
+            str(windows_value["development_start_utc"]),
+            "development_start_utc",
+        ),
+        parse_utc_text(
+            str(windows_value["holdout_start_utc"]), "holdout_start_utc"
+        ),
+        parse_utc_text(
+            str(windows_value["holdout_end_utc"]), "holdout_end_utc"
+        ),
+    )
+    development, holdout = partition_player_research_rows(rows, windows)
+    sealed_source_manifest = development_value["source_manifest"]
+    if not isinstance(sealed_source_manifest, Mapping):
+        raise DomainValidationError(
+            "holdout seal development source manifest is malformed"
+        )
+    sealed_development_bundle_ids = sealed_source_manifest["bundle_ids"]
+    if not isinstance(sealed_development_bundle_ids, tuple):
+        raise DomainValidationError(
+            "holdout seal development bundle identities are malformed"
+        )
+    development_manifest = read_strict_bundle_game_manifest(
+        args.store,
+        username=str(seal.payload["tracked_player"]),
+        bundle_ids=tuple(str(item) for item in sealed_development_bundle_ids),
+    )
+    holdout_manifest = read_strict_bundle_game_manifest(
+        args.store,
+        username=str(seal.payload["tracked_player"]),
+        bundle_ids=tuple(args.holdout_bundle_id),
+    )
+    result = evaluate_player_holdout(
+        rows,
+        seal=seal,
+        development_source_manifest=development_manifest,
+        holdout_source_manifest=holdout_manifest,
+        evaluated_at_utc=(args.as_of or datetime.now(timezone.utc)),
+    )
+    wrote_output = False
+    byte_count = 0
+    if args.write:
+        byte_count = write_player_holdout_report(args.output, result)
+        wrote_output = True
+    holdout_value = result.report["holdout"]
+    assert isinstance(holdout_value, Mapping)
+    _print_json(
+        {
+            "byte_count": byte_count,
+            "deltas": holdout_value["deltas"],
+            "holdout_game_count": holdout_value["game_count"],
+            "mode": (
+                "explicit-atomic-player-holdout-report"
+                if args.write
+                else "dry-run-read-only-player-holdout-evaluation"
+            ),
+            "output": str(args.output),
+            "protocol_passed": result.report["protocol_passed"],
+            "report_id": result.report["report_id"],
+            "seal_id": seal.seal_id,
+            "status": result.report["status"],
+            "wrote_output": wrote_output,
+        }
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="probability-lab",
@@ -323,7 +1774,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=__version__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    inspect_parser = subparsers.add_parser("inspect-pgn", help="validate a local PGN without writes")
+    inspect_parser = subparsers.add_parser(
+        "inspect-pgn", help="validate a local PGN without writes"
+    )
     inspect_parser.add_argument("pgn", type=Path)
     inspect_parser.add_argument("--source-id")
     inspect_parser.set_defaults(handler=_inspect)
@@ -387,6 +1840,688 @@ def build_parser() -> argparse.ArgumentParser:
     )
     acquisitions_parser.add_argument("--store", type=Path, required=True)
     acquisitions_parser.set_defaults(handler=_acquisitions)
+
+    chesscom_ingest_parser = subparsers.add_parser(
+        "ingest-chesscom-player",
+        help="plan or serially ingest recent public Chess.com archive months",
+    )
+    chesscom_ingest_parser.add_argument("username")
+    chesscom_ingest_parser.add_argument("--store", type=Path, required=True)
+    chesscom_ingest_parser.add_argument("--months", type=int, default=1)
+    chesscom_ingest_parser.add_argument(
+        "--contact", help="public operator contact for the Chess.com User-Agent"
+    )
+    chesscom_ingest_parser.add_argument(
+        "--live", action="store_true", help="perform bounded serial PubAPI requests"
+    )
+    chesscom_ingest_parser.set_defaults(handler=_ingest_chesscom_player)
+
+    chesscom_games_parser = subparsers.add_parser(
+        "chesscom-games", help="read normalized Chess.com game versions"
+    )
+    chesscom_games_parser.add_argument("--store", type=Path, required=True)
+    chesscom_games_parser.add_argument("--acquisition")
+    chesscom_games_parser.set_defaults(handler=_chesscom_games)
+
+    chesscom_inventory_parser = subparsers.add_parser(
+        "list-chesscom-bundles",
+        help="read exact trusted Chess.com monthly bundle IDs without writes",
+    )
+    chesscom_inventory_parser.add_argument("username")
+    chesscom_inventory_parser.add_argument("--store", type=Path, required=True)
+    chesscom_inventory_parser.add_argument("--year", type=int)
+    chesscom_inventory_parser.add_argument("--month", type=int)
+    chesscom_inventory_parser.add_argument(
+        "--max-bundles", type=int, default=24
+    )
+    chesscom_inventory_parser.set_defaults(handler=_list_chesscom_bundles)
+
+    cohort_parser = subparsers.add_parser(
+        "automate-chess-cohort",
+        help=(
+            "resolve, freeze, resume, derive, and report an exact player cohort"
+        ),
+    )
+    cohort_parser.add_argument(
+        "--spec",
+        type=Path,
+        required=True,
+        help="strict automation spec with source intent, engine, and bounds",
+    )
+    cohort_parser.add_argument(
+        "--freeze-sources",
+        action="store_true",
+        help="write or reuse the resolved-source and analysis manifests",
+    )
+    cohort_parser.add_argument(
+        "--live-source",
+        action="store_true",
+        help="permit bounded serial Chess.com requests; requires --freeze-sources",
+    )
+    cohort_parser.add_argument(
+        "--contact",
+        help="public operator contact for the Chess.com User-Agent",
+    )
+    cohort_parser.add_argument(
+        "--run-engine",
+        action="store_true",
+        help="start the pinned local engine and append pending performance batches",
+    )
+    cohort_parser.add_argument(
+        "--write-derived",
+        action="store_true",
+        help="append deterministic move and opening evidence after engine coverage",
+    )
+    cohort_parser.add_argument(
+        "--write-reports",
+        action="store_true",
+        help="create or verify exact per-player and cohort report artifacts",
+    )
+    cohort_parser.add_argument(
+        "--write-profiles",
+        action="store_true",
+        help=(
+            "create or verify exact rated profile and pregame-rating evidence; "
+            "does not score a matchup"
+        ),
+    )
+    cohort_parser.set_defaults(handler=_automate_chess_cohort)
+
+    cohort_matchup_parser = subparsers.add_parser(
+        "prepare-chess-cohort-matchup",
+        help=(
+            "rebuild exactly two frozen profiles and report target/calibration "
+            "readiness without fitting or scoring"
+        ),
+    )
+    cohort_matchup_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="direct mode-0600 canonical frozen cohort manifest",
+    )
+    cohort_matchup_parser.add_argument(
+        "--target-event",
+        type=Path,
+        required=True,
+        help="direct mode-0600 canonical Chess.com target-event artifact",
+    )
+    cohort_matchup_parser.add_argument(
+        "--write",
+        action="store_true",
+        help=(
+            "publish only the prepared-matchup and calibration-readiness "
+            "artifacts without overwriting"
+        ),
+    )
+    cohort_matchup_parser.set_defaults(handler=_prepare_chess_cohort_matchup)
+
+    candidate_inventory_parser = subparsers.add_parser(
+        "audit-chess-candidate-inventory",
+        help=(
+            "rebuild a dual-perspective canonical game inventory and coverage "
+            "audit without fitting or scoring"
+        ),
+    )
+    candidate_inventory_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="direct mode-0600 canonical frozen cohort manifest",
+    )
+    candidate_inventory_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create or exactly reuse only the canonical candidate inventory",
+    )
+    candidate_inventory_parser.set_defaults(
+        handler=_audit_chess_candidate_inventory
+    )
+
+    candidate_expansion_parser = subparsers.add_parser(
+        "plan-chess-candidate-expansion",
+        help=(
+            "rank outcome-blind player-month expansion units without source "
+            "acquisition, engine work, fitting, or scoring"
+        ),
+    )
+    candidate_expansion_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="direct mode-0600 canonical frozen cohort manifest",
+    )
+    candidate_expansion_parser.add_argument(
+        "--policy",
+        type=Path,
+        help="optional strict candidate-expansion policy JSON",
+    )
+    candidate_expansion_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create or exactly reuse only the canonical expansion plan",
+    )
+    candidate_expansion_parser.set_defaults(
+        handler=_plan_chess_candidate_expansion
+    )
+
+    source_binding_parser = subparsers.add_parser(
+        "audit-chess-candidate-expansion-sources",
+        help=(
+            "audit exact already-frozen player-month bundles without source "
+            "acquisition, resolution, fitting, or scoring"
+        ),
+    )
+    source_binding_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 frozen cohort manifest",
+    )
+    source_binding_parser.add_argument(
+        "--policy",
+        type=Path,
+        help="optional absolute canonical direct mode-0600 source-binding policy JSON",
+    )
+    source_binding_parser.add_argument(
+        "--store-bindings",
+        type=Path,
+        help=(
+            "optional absolute canonical private player-to-store binding JSON; "
+            "omitting it reports unbound statuses"
+        ),
+    )
+    source_binding_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create or exactly reuse only the canonical source-binding plan",
+    )
+    source_binding_parser.set_defaults(
+        handler=_audit_chess_candidate_expansion_sources
+    )
+
+    candidate_partition_parser = subparsers.add_parser(
+        "audit-chess-candidate-partition",
+        help=(
+            "bind an outcome-blind chronological partition and dyadic "
+            "dependence audit without fitting or scoring"
+        ),
+    )
+    candidate_partition_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 frozen cohort manifest",
+    )
+    candidate_partition_parser.add_argument(
+        "--spec",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 partition spec JSON",
+    )
+    candidate_partition_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create or exactly reuse only the canonical partition planning artifact",
+    )
+    candidate_partition_parser.set_defaults(handler=_audit_chess_candidate_partition)
+
+    cohort_training_parser = subparsers.add_parser(
+        "build-chess-matchup-training-dataset",
+        help=(
+            "rebuild frozen cohort profiles into past-only matchup feature rows "
+            "without fitting or scoring"
+        ),
+    )
+    cohort_training_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="direct mode-0600 canonical frozen cohort manifest",
+    )
+    cohort_training_parser.add_argument(
+        "--mode",
+        "--chronology-mode",
+        dest="chronology_mode",
+        choices=tuple(item.value for item in CohortTrainingChronologyMode),
+        required=True,
+        help="retrospective reconstruction or actual source-availability replay",
+    )
+    cohort_training_parser.add_argument(
+        "--time-class",
+        required=True,
+        help="exact casefolded Chess.com rating pool, for example blitz",
+    )
+    cohort_training_parser.add_argument(
+        "--time-control",
+        required=True,
+        help="exact Chess.com control text, for example 300",
+    )
+    cohort_training_parser.add_argument(
+        "--window-start",
+        type=_utc_argument,
+        required=True,
+        help="inclusive UTC development-window start",
+    )
+    cohort_training_parser.add_argument(
+        "--window-end",
+        type=_utc_argument,
+        required=True,
+        help="exclusive UTC development-window end",
+    )
+    cohort_training_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create or exactly reuse only the canonical dataset artifact",
+    )
+    cohort_training_parser.set_defaults(
+        handler=_build_chess_matchup_training_dataset
+    )
+
+    chesscom_export_parser = subparsers.add_parser(
+        "export-chesscom-pgn",
+        help="plan or atomically export one validated monthly PGN acquisition",
+    )
+    chesscom_export_parser.add_argument("--store", type=Path, required=True)
+    chesscom_export_parser.add_argument("--acquisition", required=True)
+    chesscom_export_parser.add_argument("--output", type=Path, required=True)
+    chesscom_export_parser.add_argument(
+        "--write", action="store_true", help="create the output without overwriting"
+    )
+    chesscom_export_parser.set_defaults(handler=_export_chesscom_pgn)
+
+    stockfish_parser = subparsers.add_parser(
+        "stockfish-lichess-user",
+        help="plan or run one public move export through local Stockfish",
+    )
+    stockfish_parser.add_argument("username")
+    stockfish_parser.add_argument("--store", type=Path, required=True)
+    stockfish_parser.add_argument("--engine", type=Path, required=True)
+    stockfish_parser.add_argument("--max-games", type=int, default=5)
+    stockfish_parser.add_argument(
+        "--perf-types", type=_csv_text, default=("blitz", "rapid", "classical")
+    )
+    stockfish_parser.add_argument("--since", type=_utc_argument)
+    stockfish_parser.add_argument("--until", type=_utc_argument)
+    stockfish_parser.add_argument("--node-limit", type=int, default=10_000)
+    stockfish_parser.add_argument("--hash-mebibytes", type=int, default=16)
+    stockfish_parser.add_argument("--timeout-seconds", type=float, default=30.0)
+    stockfish_parser.add_argument(
+        "--live-source", action="store_true", help="make one public Lichess request"
+    )
+    stockfish_parser.add_argument(
+        "--run-engine", action="store_true", help="start the configured local engine"
+    )
+    stockfish_parser.set_defaults(handler=_stockfish_lichess)
+
+    stockfish_report_parser = subparsers.add_parser(
+        "stockfish-report", help="read one post-game Stockfish analysis run"
+    )
+    stockfish_report_parser.add_argument("--store", type=Path, required=True)
+    stockfish_report_parser.add_argument("--run")
+    stockfish_report_parser.set_defaults(handler=_stockfish_report)
+
+    stockfish_replay_parser = subparsers.add_parser(
+        "stockfish-replay-acquisition",
+        help="rerun local Stockfish over an already validated move acquisition",
+    )
+    stockfish_replay_parser.add_argument("username")
+    stockfish_replay_parser.add_argument("--store", type=Path, required=True)
+    stockfish_replay_parser.add_argument("--acquisition", required=True)
+    stockfish_replay_parser.add_argument("--engine", type=Path, required=True)
+    stockfish_replay_parser.add_argument("--max-games", type=int, default=5)
+    stockfish_replay_parser.add_argument(
+        "--perf-types", type=_csv_text, default=("blitz", "rapid", "classical")
+    )
+    stockfish_replay_parser.add_argument("--since", type=_utc_argument)
+    stockfish_replay_parser.add_argument("--until", type=_utc_argument)
+    stockfish_replay_parser.add_argument("--node-limit", type=int, default=10_000)
+    stockfish_replay_parser.add_argument("--hash-mebibytes", type=int, default=16)
+    stockfish_replay_parser.add_argument("--timeout-seconds", type=float, default=30.0)
+    stockfish_replay_parser.add_argument("--run-engine", action="store_true")
+    stockfish_replay_parser.set_defaults(handler=_stockfish_replay)
+
+    tactical_parser = subparsers.add_parser(
+        "extract-tactical-pgn",
+        help="scan a local PGN cheaply and deeply validate tactical candidates",
+    )
+    tactical_parser.add_argument("pgn", type=Path)
+    tactical_parser.add_argument("--source-id")
+    tactical_parser.add_argument("--store", type=Path, required=True)
+    tactical_parser.add_argument("--engine", type=Path, required=True)
+    tactical_parser.add_argument("--max-games", type=int, default=20)
+    tactical_parser.add_argument("--game-offset", type=int, default=0)
+    tactical_parser.add_argument("--scan-node-limit", type=int, default=2_000)
+    tactical_parser.add_argument("--validation-node-limit", type=int, default=50_000)
+    tactical_parser.add_argument("--scan-minimum-loss-cp", type=int, default=150)
+    tactical_parser.add_argument("--validation-minimum-loss-cp", type=int, default=200)
+    tactical_parser.add_argument("--max-candidates", type=int, default=100)
+    tactical_parser.add_argument("--hash-mebibytes", type=int, default=16)
+    tactical_parser.add_argument("--timeout-seconds", type=float, default=30.0)
+    tactical_parser.add_argument(
+        "--run-engine", action="store_true", help="start the configured local engine"
+    )
+    tactical_parser.set_defaults(handler=_extract_tactical_pgn)
+
+    tactical_report_parser = subparsers.add_parser(
+        "tactical-report", help="read one two-stage tactical extraction run"
+    )
+    tactical_report_parser.add_argument("--store", type=Path, required=True)
+    tactical_report_parser.add_argument("--run")
+    tactical_report_parser.set_defaults(handler=_tactical_report)
+
+    tactical_puzzle_parser = subparsers.add_parser(
+        "export-tactical-puzzles",
+        help="plan or atomically export deeply validated tactics as puzzle JSONL",
+    )
+    tactical_puzzle_parser.add_argument("--store", type=Path, required=True)
+    tactical_puzzle_parser.add_argument("--run", required=True)
+    tactical_puzzle_parser.add_argument("--output", type=Path, required=True)
+    tactical_puzzle_parser.add_argument(
+        "--write", action="store_true", help="create the output without overwriting"
+    )
+    tactical_puzzle_parser.set_defaults(handler=_export_tactical_puzzles)
+
+    performance_parser = subparsers.add_parser(
+        "analyse-chesscom-performance",
+        help="plan or run bounded retrospective Stockfish evidence for one exact archive",
+    )
+    performance_parser.add_argument("username")
+    performance_parser.add_argument("--store", type=Path, required=True)
+    performance_parser.add_argument("--acquisition", required=True)
+    performance_parser.add_argument("--bundle", required=True)
+    performance_parser.add_argument("--pgn-acquisition")
+    performance_parser.add_argument("--engine", type=Path, required=True)
+    performance_parser.add_argument("--game-offset", type=int, default=0)
+    performance_parser.add_argument("--max-games", type=int, default=20)
+    performance_parser.add_argument("--node-limit", type=int, default=1_000)
+    performance_parser.add_argument("--hash-mebibytes", type=int, default=16)
+    performance_parser.add_argument("--timeout-seconds", type=float, default=30.0)
+    performance_parser.add_argument(
+        "--run-engine",
+        action="store_true",
+        help="start local Stockfish and append the exact evidence",
+    )
+    performance_parser.set_defaults(handler=_analyse_chesscom_performance)
+
+    performance_status_parser = subparsers.add_parser(
+        "performance-status",
+        help="read bounded performance-evidence counts without writes",
+    )
+    performance_status_parser.add_argument("--store", type=Path, required=True)
+    performance_status_parser.add_argument("--config")
+    performance_status_parser.add_argument("--acquisition")
+    performance_status_parser.add_argument("--bundle", action="append", default=[])
+    performance_status_parser.add_argument(
+        "--json-acquisition", action="append", default=[]
+    )
+    performance_status_parser.add_argument(
+        "--pgn-acquisition", action="append", default=[]
+    )
+    performance_status_parser.add_argument("--run-id", action="append", default=[])
+    performance_status_parser.add_argument("--max-rows", type=int, default=2_000)
+    performance_status_parser.set_defaults(handler=_performance_status)
+
+    derived_analysis_parser = subparsers.add_parser(
+        "derive-chess-analysis",
+        help=(
+            "derive deterministic move, position, and opening evidence from "
+            "existing performance runs without rerunning Stockfish"
+        ),
+    )
+    derived_analysis_parser.add_argument("--store", type=Path, required=True)
+    derived_analysis_parser.add_argument(
+        "--run-id",
+        action="append",
+        required=True,
+        help="exact persisted performance run; repeat for multiple runs",
+    )
+    derived_analysis_parser.add_argument("--max-games", type=int, default=100)
+    derived_analysis_parser.add_argument(
+        "--max-positions", type=int, default=100_000
+    )
+    derived_analysis_parser.add_argument(
+        "--max-transitions", type=int, default=100_000
+    )
+    derived_analysis_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="install additive schemas and append derived evidence",
+    )
+    derived_analysis_parser.set_defaults(handler=_derive_chess_analysis)
+
+    annotated_replay_parser = subparsers.add_parser(
+        "annotate-chess-game",
+        help=(
+            "build one deterministic facts-first replay with legally checked "
+            "temporary engine lines"
+        ),
+    )
+    annotated_replay_parser.add_argument("--store", type=Path, required=True)
+    annotated_replay_parser.add_argument(
+        "--run-id",
+        required=True,
+        help="exact persisted performance run containing the game",
+    )
+    annotated_replay_parser.add_argument(
+        "--game-id",
+        required=True,
+        help="exact source game identity inside the pinned run",
+    )
+    annotated_replay_parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="absolute no-overwrite JSON output path",
+    )
+    annotated_replay_parser.add_argument(
+        "--minimum-variation-severity",
+        choices=("inaccuracy", "mistake", "severe"),
+        default="mistake",
+        help="minimum threshold-derived severity eligible for an engine line",
+    )
+    annotated_replay_parser.add_argument("--variation-plies", type=int, default=8)
+    annotated_replay_parser.add_argument("--max-variations", type=int, default=16)
+    annotated_replay_parser.add_argument("--max-games", type=int, default=100)
+    annotated_replay_parser.add_argument(
+        "--max-positions", type=int, default=100_000
+    )
+    annotated_replay_parser.add_argument(
+        "--max-transitions", type=int, default=100_000
+    )
+    annotated_replay_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="atomically create the replay output; never overwrite",
+    )
+    annotated_replay_parser.set_defaults(handler=_annotate_chess_game)
+
+    descriptive_analysis_parser = subparsers.add_parser(
+        "describe-chess-analysis",
+        help=(
+            "read exact derived move/opening evidence into a non-predictive "
+            "player report"
+        ),
+    )
+    descriptive_analysis_parser.add_argument("username")
+    descriptive_analysis_parser.add_argument("--store", type=Path, required=True)
+    descriptive_analysis_parser.add_argument(
+        "--run-id",
+        action="append",
+        required=True,
+        help="exact persisted performance run; repeat for multiple runs",
+    )
+    descriptive_analysis_parser.add_argument(
+        "--vocabulary-id",
+        default=DEFAULT_MOVE_VOCABULARY.vocabulary_id,
+        help="exact recorded move-vocabulary identity",
+    )
+    descriptive_analysis_parser.add_argument(
+        "--opening-corpus-id",
+        help="exact recorded opening-corpus identity; defaults to the bundled corpus",
+    )
+    descriptive_analysis_parser.add_argument("--max-runs", type=int, default=64)
+    descriptive_analysis_parser.add_argument("--max-games", type=int, default=2_000)
+    descriptive_analysis_parser.add_argument("--max-moves", type=int, default=500_000)
+    descriptive_analysis_parser.add_argument(
+        "--max-positions", type=int, default=500_000
+    )
+    descriptive_analysis_parser.add_argument(
+        "--max-opening-rows", type=int, default=200_000
+    )
+    descriptive_analysis_parser.add_argument("--max-groups", type=int, default=50_000)
+    descriptive_analysis_parser.add_argument(
+        "--minimum-group-games", type=int, default=5
+    )
+    descriptive_analysis_parser.add_argument(
+        "--minimum-group-moves", type=int, default=20
+    )
+    descriptive_analysis_parser.set_defaults(handler=_describe_chess_analysis)
+
+    profile_analysis_parser = subparsers.add_parser(
+        "profile-chess-analysis",
+        help=(
+            "adapt exact derived evidence into chronological player-profile "
+            "observations without writes"
+        ),
+    )
+    profile_analysis_parser.add_argument("username")
+    profile_analysis_parser.add_argument("--store", type=Path, required=True)
+    profile_analysis_parser.add_argument(
+        "--run-id",
+        action="append",
+        required=True,
+        help="exact persisted performance run; repeat for multiple runs",
+    )
+    profile_analysis_parser.add_argument("--engine-config", required=True)
+    profile_analysis_parser.add_argument(
+        "--vocabulary-id",
+        default=DEFAULT_MOVE_VOCABULARY.vocabulary_id,
+        help="exact recorded move-vocabulary identity",
+    )
+    profile_analysis_parser.add_argument(
+        "--opening-corpus-id",
+        help=(
+            "assert the exact bundled opening-corpus identity; defaults to "
+            "the bundled corpus"
+        ),
+    )
+    rated_group = profile_analysis_parser.add_mutually_exclusive_group(
+        required=True
+    )
+    rated_group.add_argument(
+        "--rated",
+        action="store_true",
+        dest="expected_rated",
+        help=(
+            "include rated games after full verification; retain unrated games "
+            "in excluded lineage"
+        ),
+    )
+    rated_group.add_argument(
+        "--unrated",
+        action="store_false",
+        dest="expected_rated",
+        help=(
+            "include unrated games after full verification; retain rated games "
+            "in excluded lineage"
+        ),
+    )
+    profile_analysis_parser.add_argument("--max-runs", type=int, default=64)
+    profile_analysis_parser.add_argument("--max-games", type=int, default=2_000)
+    profile_analysis_parser.add_argument("--max-moves", type=int, default=500_000)
+    profile_analysis_parser.add_argument(
+        "--max-positions", type=int, default=500_000
+    )
+    profile_analysis_parser.add_argument(
+        "--max-opening-rows", type=int, default=200_000
+    )
+    profile_analysis_parser.add_argument("--max-groups", type=int, default=50_000)
+    profile_analysis_parser.set_defaults(handler=_profile_chess_analysis)
+
+    player_research_parser = subparsers.add_parser(
+        "compare-player-research",
+        help="compare leakage-safe past-only models over exact performance runs",
+    )
+    player_research_parser.add_argument("username")
+    player_research_parser.add_argument("--store", type=Path, required=True)
+    player_research_parser.add_argument("--config", required=True)
+    player_research_parser.add_argument(
+        "--run-id", action="append", required=True
+    )
+    player_research_parser.add_argument("--opponent-limit", type=int, default=20)
+    player_research_parser.add_argument("--output", type=Path, required=True)
+    player_research_parser.add_argument(
+        "--write", action="store_true", help="atomically create the JSON report"
+    )
+    player_research_parser.set_defaults(handler=_compare_player_research)
+
+    holdout_seal_parser = subparsers.add_parser(
+        "seal-player-holdout",
+        help="select and content-address a June-July development-only model seal",
+    )
+    holdout_seal_parser.add_argument("username")
+    holdout_seal_parser.add_argument("--store", type=Path, required=True)
+    holdout_seal_parser.add_argument("--config", required=True)
+    holdout_seal_parser.add_argument(
+        "--development-run-id", action="append", required=True
+    )
+    holdout_seal_parser.add_argument(
+        "--development-bundle-id",
+        action="append",
+        required=True,
+        help="expected validated source bundle; repeat for every development month",
+    )
+    holdout_seal_parser.add_argument(
+        "--development-start",
+        type=_utc_argument,
+        default=_utc_argument("2026-06-01T00:00:00Z"),
+    )
+    holdout_seal_parser.add_argument(
+        "--holdout-start",
+        type=_utc_argument,
+        default=_utc_argument("2026-08-01T00:00:00Z"),
+    )
+    holdout_seal_parser.add_argument(
+        "--holdout-end",
+        type=_utc_argument,
+        default=_utc_argument("2026-09-01T00:00:00Z"),
+    )
+    holdout_seal_parser.add_argument(
+        "--selected-model",
+        help="optional explicit choice from development-only candidate metrics",
+    )
+    holdout_seal_parser.add_argument("--sealed-at", type=_utc_argument)
+    holdout_seal_parser.add_argument("--output", type=Path, required=True)
+    holdout_seal_parser.add_argument(
+        "--write", action="store_true", help="atomically create the immutable seal"
+    )
+    holdout_seal_parser.set_defaults(handler=_seal_player_holdout)
+
+    holdout_evaluate_parser = subparsers.add_parser(
+        "evaluate-player-holdout",
+        help="replay the sealed model and rating baseline, scoring only August",
+    )
+    holdout_evaluate_parser.add_argument("--store", type=Path, required=True)
+    holdout_evaluate_parser.add_argument("--seal", type=Path, required=True)
+    holdout_evaluate_parser.add_argument(
+        "--development-run-id", action="append", required=True
+    )
+    holdout_evaluate_parser.add_argument(
+        "--holdout-run-id", action="append", required=True
+    )
+    holdout_evaluate_parser.add_argument(
+        "--holdout-bundle-id",
+        action="append",
+        required=True,
+        help="expected validated source bundle for the locked holdout snapshot",
+    )
+    holdout_evaluate_parser.add_argument("--as-of", type=_utc_argument)
+    holdout_evaluate_parser.add_argument("--output", type=Path, required=True)
+    holdout_evaluate_parser.add_argument(
+        "--write", action="store_true", help="atomically create the holdout report"
+    )
+    holdout_evaluate_parser.set_defaults(handler=_evaluate_player_holdout)
     return parser
 
 
@@ -396,10 +2531,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return int(args.handler(args))
     except (
+        AnalysisPipelineError,
         DomainValidationError,
         PgnValidationError,
         LedgerError,
         LichessError,
+        ChessComError,
+        StockfishError,
     ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

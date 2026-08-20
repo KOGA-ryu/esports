@@ -407,7 +407,27 @@ class LichessTests(unittest.TestCase):
                     "SELECT COUNT(*) FROM schema_migrations"
                 ).fetchone()[0]
         self.assertEqual(before, after)
-        self.assertEqual(3, migration_count)
+        self.assertEqual(4, migration_count)
+
+    def test_read_only_acquisition_view_accepts_pre_v2_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store_path = Path(temporary) / "lab.sqlite3"
+            store = AcquisitionStore(store_path)
+            acquisition = store.preserve_lichess_response(
+                _response(), retrieved_at_utc=RETRIEVED
+            )
+            with closing(sqlite3.connect(store_path)) as connection:
+                connection.execute("DROP TABLE source_observation_assessments_v2")
+                connection.execute("DROP TABLE source_observations_v2")
+                connection.execute(
+                    "DELETE FROM schema_migrations "
+                    "WHERE migration_id = '2026-08-15-source-observations-v2'"
+                )
+                connection.commit()
+            rows = read_acquisition_rows(store_path)
+        self.assertEqual(1, len(rows))
+        self.assertEqual(acquisition.acquisition_id, rows[0]["acquisition_id"])
+        self.assertEqual("source-acquisition-v1", rows[0]["identity_version"])
 
     def test_dry_run_and_read_only_commands_create_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -1,0 +1,11 @@
+[Event "Synthetic Tactical Extraction"]
+[Site "Offline Fixture"]
+[Date "2026.08.15"]
+[Round "1"]
+[White "Tactical White"]
+[Black "Tactical Black"]
+[Result "1-0"]
+[Link "https://www.chess.com/game/live/123456"]
+
+1. e4 {The main line is exact fixture data.} e5 (1... c5 2. Nf3) 2. Nf3 $1
+Nc6 3. Bb5 a6 1-0
