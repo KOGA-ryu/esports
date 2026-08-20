@@ -286,11 +286,19 @@ same exact bundle ID. The old `run_performance_batch` remains the legacy
 full-month route and intentionally refuses subset contracts, exclusions, and
 overlaps.
 
-The v2 performance replay boundary is complete, but derived move,
-classification, profile, and candidate adapters still accept only v1 run IDs.
-Those adapters must gain their own exact v2 lineage/replay support before a v2
-run can enter the candidate inventory. This milestone does not claim that
-downstream gate is open.
+The downstream evidence bridge accepts both frozen run namespaces. Move and
+classification persistence replays a v2 run's complete retained source receipt
+before recording derived rows; their readers reject a missing or changed v2
+companion. Descriptive analysis performs the same source replay before its
+single-snapshot row reconstruction, and profile evidence plus the candidate
+inventory retain that exact run lineage. Mixed v1/v2 selections remain
+deterministic and legacy v1 identities are unchanged.
+
+This admission is not source acquisition or an automatic cohort upgrade. A v2
+run must already have been explicitly created from one exact selected bundle;
+after that, downstream artifacts are rebuilt rather than patched. Holdout use,
+training-row construction, model fitting, and scoring remain separate closed
+gates.
 
 There is intentionally no network acquisition, model fitting, probability
 forecast, Parquet export, semantic chess vocabulary, clock reconstruction, or

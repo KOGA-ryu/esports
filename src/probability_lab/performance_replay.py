@@ -69,6 +69,11 @@ from probability_lab.performance_persistence_contracts import (
     build_performance_source_persistence_receipt,
     performance_source_run_id,
 )
+from probability_lab.performance_run_contracts import (
+    PERFORMANCE_RUN_ID_RE,
+    PERFORMANCE_RUN_V1_NAMESPACE,
+    performance_run_version,
+)
 from probability_lab.stockfish import UciGame
 from probability_lab.tactical_pgn import TacticalPgnError, parse_tactical_pgn
 
@@ -82,7 +87,7 @@ MAX_REPLAY_SMALL_CELL_BYTES = 64 * 1024
 MAX_REPLAY_PV_CELL_BYTES = 2 * 1024 * 1024
 MAX_REPLAY_SOURCE_WINDOW_BYTES = 64 * 1024 * 1024
 
-_RUN_ID_RE = re.compile(r"^performance-analysis-run-v[12]:[0-9a-f]{64}$")
+_RUN_ID_RE = PERFORMANCE_RUN_ID_RE
 _REQUIRED_TABLES = frozenset(
     {
         "source_observations_v2",
@@ -226,12 +231,12 @@ class PersistedPerformanceRun:
         if self.recorded_at_utc < latest_source:
             raise PerformanceReplayError("persisted run predates its complete source")
         if self.source_receipt is None:
-            if not self.run_id.startswith("performance-analysis-run-v1:"):
+            if performance_run_version(self.run_id) != 1:
                 raise PerformanceReplayError(
                     "v2 run is missing its source persistence receipt"
                 )
             expected_run_id = semantic_id(
-                "performance-analysis-run-v1",
+                PERFORMANCE_RUN_V1_NAMESPACE,
                 {
                     "bundle_id": self.bundle_id,
                     "config_id": self.engine.config_id,
@@ -1935,7 +1940,7 @@ def read_persisted_performance_runs(
             v2_requested = tuple(
                 run_id
                 for run_id in requested
-                if run_id.startswith("performance-analysis-run-v2:")
+                if performance_run_version(run_id) == 2
             )
             if v2_requested and not _V2_REQUIRED_TABLES.issubset(tables):
                 raise LedgerNotFoundError(
@@ -1980,7 +1985,7 @@ def read_persisted_performance_runs(
                     omit=("recorded_at_utc",),
                 )
                 if (
-                    str(row["run_id"]).startswith("performance-analysis-run-v1:")
+                    performance_run_version(str(row["run_id"])) == 1
                     and str(row["trust_contract_version"])
                     != CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION
                 ):
@@ -2390,7 +2395,7 @@ def read_persisted_performance_runs(
                         "run transition_count disagrees with transition rows"
                     )
                 source_receipt = None
-                if run_id.startswith("performance-analysis-run-v2:"):
+                if performance_run_version(run_id) == 2:
                     source_receipt = _verify_v2_source_slice(
                         connection,
                         resolved_database_path,

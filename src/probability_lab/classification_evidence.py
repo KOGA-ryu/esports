@@ -41,9 +41,15 @@ from probability_lab.performance import (
     performance_game_fingerprint,
 )
 from probability_lab.performance_replay import (
+    PerformanceReplayError,
     performance_analysis_digest,
     performance_row_content_hash,
     read_persisted_performance_runs,
+)
+from probability_lab.performance_run_contracts import (
+    PERFORMANCE_RUN_ID_RE,
+    PerformanceRunContractError,
+    performance_run_version,
 )
 
 
@@ -62,7 +68,7 @@ MAX_CLASSIFICATION_JSON_CELL_BYTES = 64 * 1024
 MAX_CLASSIFICATION_TEXT_CELL_BYTES = 256 * 1024
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_RUN_ID_RE = re.compile(r"^performance-analysis-run-v1:[0-9a-f]{64}$")
+_RUN_ID_RE = PERFORMANCE_RUN_ID_RE
 _SNAPSHOT_ID_RE = re.compile(r"^performance-game-snapshot-v1:[0-9a-f]{64}$")
 _EVIDENCE_ID_RE = re.compile(r"^game-classification-evidence-v1:[0-9a-f]{64}$")
 
@@ -307,6 +313,8 @@ def derive_game_classification_evidence(
     if not isinstance(book, OpeningBook):
         raise ClassificationEvidenceError("book must be an OpeningBook")
     require_nonempty(source_run_id, "source_run_id")
+    if _RUN_ID_RE.fullmatch(source_run_id) is None:
+        raise ClassificationEvidenceError("source_run_id is malformed")
     require_utc(derived_at_utc, "derived_at_utc")
     deterministic = derive_performance_game(
         analysis.game,
@@ -1208,10 +1216,14 @@ def _verify_upstream(
     )
     if actual_run != expected_run:
         raise ClassificationEvidenceError("classification run lineage differs")
+    run_version = performance_run_version(evidence.source_run_id)
     if (
         str(run["username"]).casefold() != game.username.casefold()
-        or str(run["trust_contract_version"])
-        != CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION
+        or (
+            run_version == 1
+            and str(run["trust_contract_version"])
+            != CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION
+        )
         or str(run["source_adapter_version"]) != PERFORMANCE_ADAPTER_VERSION
     ):
         raise ClassificationEvidenceError("classification run contract differs")
@@ -1224,24 +1236,25 @@ def _verify_upstream(
         raise ClassificationEvidenceError("upstream run game count is inconsistent")
     for item in run_game_rows:
         _check_performance_hash(item, "run game")
-    reconstructed_run_id = semantic_id(
-        "performance-analysis-run-v1",
-        {
-            "bundle_id": str(run["bundle_id"]),
-            "config_id": str(run["config_id"]),
-            "games": [
-                {
-                    "fingerprint": str(item["source_game_fingerprint"]),
-                    "source_game_id": str(item["source_game_id"]),
-                }
-                for item in run_game_rows
-            ],
-            "requested_game_offset": int(run["requested_game_offset"]),
-            "requested_max_games": int(run["requested_max_games"]),
-        },
-    )
-    if reconstructed_run_id != evidence.source_run_id:
-        raise ClassificationEvidenceError("upstream run identity is inconsistent")
+    if run_version == 1:
+        reconstructed_run_id = semantic_id(
+            "performance-analysis-run-v1",
+            {
+                "bundle_id": str(run["bundle_id"]),
+                "config_id": str(run["config_id"]),
+                "games": [
+                    {
+                        "fingerprint": str(item["source_game_fingerprint"]),
+                        "source_game_id": str(item["source_game_id"]),
+                    }
+                    for item in run_game_rows
+                ],
+                "requested_game_offset": int(run["requested_game_offset"]),
+                "requested_max_games": int(run["requested_max_games"]),
+            },
+        )
+        if reconstructed_run_id != evidence.source_run_id:
+            raise ClassificationEvidenceError("upstream run identity is inconsistent")
     child_counts = (
         connection.execute(
             "SELECT count(*) FROM performance_positions_v1 WHERE run_id = ?",
@@ -1456,6 +1469,62 @@ def _verify_complete_recorded_snapshot(
     _verify_book(evidence, book)
 
 
+def _verify_v2_source_replay(
+    database_path: Path,
+    evidence: GameClassificationEvidence,
+    *,
+    source_analysis: PerformanceGameAnalysis,
+    book: OpeningBook,
+) -> None:
+    """Require the complete v2 receipt before persisting derived evidence."""
+
+    try:
+        version = performance_run_version(evidence.source_run_id)
+    except PerformanceRunContractError as exc:
+        raise ClassificationEvidenceError("source_run_id is malformed") from exc
+    if version == 1:
+        return
+    try:
+        persisted = read_persisted_performance_runs(
+            database_path,
+            run_ids=(evidence.source_run_id,),
+        )[0]
+    except (PerformanceReplayError, LedgerNotFoundError) as exc:
+        raise ClassificationEvidenceError(
+            "v2 classification source replay failed"
+        ) from exc
+    if (
+        persisted.source_receipt is None
+        or persisted.engine.config_id != evidence.source_engine_config_id
+    ):
+        raise ClassificationEvidenceError(
+            "v2 classification is not bound to one source-replayed run"
+        )
+    current = next(
+        (
+            item
+            for item in persisted.games
+            if item.game.source_game_id == evidence.source_game_id
+        ),
+        None,
+    )
+    if current is None or current != source_analysis:
+        raise ClassificationEvidenceError(
+            "v2 classification source analysis differs from complete replay"
+        )
+    expected = derive_game_classification_evidence(
+        current,
+        source_run_id=persisted.run_id,
+        engine_contract=persisted.engine,
+        book=book,
+        derived_at_utc=evidence.derived_at_utc,
+    )
+    if expected != evidence:
+        raise ClassificationEvidenceError(
+            "v2 classification differs from its complete source replay"
+        )
+
+
 class ClassificationEvidenceStore:
     """Install the additive schema and record exact classification evidence."""
 
@@ -1533,6 +1602,12 @@ class ClassificationEvidenceStore:
         if not isinstance(source_analysis, PerformanceGameAnalysis):
             raise ClassificationEvidenceError("source_analysis has the wrong type")
         _verify_book(evidence, book)
+        _verify_v2_source_replay(
+            self.database_path,
+            evidence,
+            source_analysis=source_analysis,
+            book=book,
+        )
         counts = {
             "corpus": 0,
             "evidence_set": 0,

@@ -28,6 +28,7 @@ from probability_lab.performance import (
     ValidatedPerformanceSourceBundle,
     performance_game_fingerprint,
 )
+from probability_lab.performance_run_contracts import PERFORMANCE_RUN_V2_NAMESPACE
 
 
 PERFORMANCE_PERSISTENCE_CONTRACT_VERSION: Final = (
@@ -39,7 +40,7 @@ PERFORMANCE_PERSISTENCE_POLICY_VERSION: Final = (
 PERFORMANCE_SOURCE_RECEIPT_VERSION: Final = (
     "chess-performance-source-bundle-receipt-v2"
 )
-PERFORMANCE_RUN_ID_VERSION: Final = "performance-analysis-run-v2"
+PERFORMANCE_RUN_ID_VERSION: Final = PERFORMANCE_RUN_V2_NAMESPACE
 CUSTOM_START_POLICY: Final = "typed-exclusion-no-engine-v1"
 CHRONOLOGY_OVERLAP_POLICY: Final = (
     "analysis-independent-preserve-exact-event-clocks-v1"

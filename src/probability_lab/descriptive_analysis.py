@@ -70,8 +70,10 @@ from probability_lab.performance import (
 )
 from probability_lab.performance_replay import (
     MAX_REPLAY_PV_CELL_BYTES,
+    MAX_REPLAY_POSITIONS,
     MAX_REPLAY_SMALL_CELL_BYTES,
     PersistedPerformanceRun,
+    PerformanceReplayBounds,
     _engine_from_row,
     _game_from_row,
     _position_from_row,
@@ -80,6 +82,11 @@ from probability_lab.performance_replay import (
     _verify_row_hash as _verify_performance_row_hash,
     performance_analysis_digest,
     performance_row_content_hash,
+    read_persisted_performance_runs,
+)
+from probability_lab.performance_run_contracts import (
+    PERFORMANCE_RUN_ID_RE,
+    performance_run_version,
 )
 
 
@@ -95,7 +102,7 @@ MAX_DESCRIPTIVE_PV_CELL_BYTES = MAX_REPLAY_PV_CELL_BYTES
 MAX_DESCRIPTIVE_FEN_CELL_BYTES = 512
 MAX_DESCRIPTIVE_SQLITE_LENGTH = 4 * 1024 * 1024
 
-_RUN_ID_RE = re.compile(r"^performance-analysis-run-v1:[0-9a-f]{64}$")
+_RUN_ID_RE = PERFORMANCE_RUN_ID_RE
 _REQUIRED_MIGRATIONS = frozenset(
     {
         PERFORMANCE_MIGRATION_ID,
@@ -616,7 +623,9 @@ class EvidenceLineage:
     opening_corpus_id: str
 
     def __post_init__(self) -> None:
-        _require_id(self.source_run_id, "source_run_id", "performance-analysis-run-v1")
+        source_run_id = _strict_text(self.source_run_id, "source_run_id")
+        if _RUN_ID_RE.fullmatch(source_run_id) is None:
+            raise DescriptiveAnalysisError("source_run_id is malformed")
         _require_id(
             self.engine_config_id,
             "engine_config_id",
@@ -912,6 +921,20 @@ _DEFINITIONS = (
     ),
 )
 
+_V2_TRUST_SCOPE_DEFINITION = Definition(
+    "trust scope",
+    "Reconstructs complete preserved engine runs and authenticates move/classification digests; v2 runs additionally replay their retained raw-source receipt.",
+)
+
+
+def _definitions_for_runs(run_ids: tuple[str, ...]) -> tuple[Definition, ...]:
+    if not any(performance_run_version(run_id) == 2 for run_id in run_ids):
+        return _DEFINITIONS
+    return tuple(
+        _V2_TRUST_SCOPE_DEFINITION if item.field == "trust scope" else item
+        for item in _DEFINITIONS
+    )
+
 
 @dataclass(frozen=True, slots=True)
 class DescriptiveAnalysisReport:
@@ -960,7 +983,7 @@ class DescriptiveAnalysisReport:
         if not isinstance(self.selected_counts, SelectedEvidenceCounts):
             raise DescriptiveAnalysisError("report selected counts are invalid")
         _strict_tuple(self.definitions, "definitions")
-        if self.definitions != _DEFINITIONS:
+        if self.definitions != _definitions_for_runs(self.source_run_ids):
             raise DescriptiveAnalysisError("report definitions are not the pinned contract")
         lineage = _validated_lineage_tuple(self.lineage, "report lineage")
         if not isinstance(self.overall, DescriptiveStatistics) or self.overall.game_count != len(lineage):
@@ -1393,6 +1416,7 @@ def _reconstruct_preserved_performance(
     run_rows: Sequence[sqlite3.Row],
     game_rows: Sequence[sqlite3.Row],
     bounds: DescriptiveAnalysisBounds,
+    v2_source_replays: dict[str, PersistedPerformanceRun],
 ) -> tuple[
     str,
     dict[tuple[str, str], PerformanceGameAnalysis],
@@ -1669,7 +1693,7 @@ def _reconstruct_preserved_performance(
         ):
             raise DescriptiveAnalysisError("performance run child counts differ")
         try:
-            PersistedPerformanceRun(
+            reconstructed_run = PersistedPerformanceRun(
                 run_id=run_id,
                 bundle_id=str(run["bundle_id"]),
                 username=str(run["username"]),
@@ -1684,11 +1708,20 @@ def _reconstruct_preserved_performance(
                 ),
                 engine=engine,
                 games=tuple(run_analyses),
+                source_receipt=(
+                    v2_source_replays[run_id].source_receipt
+                    if run_id in v2_source_replays
+                    else None
+                ),
             )
         except Exception as exc:
             raise DescriptiveAnalysisError(
                 "performance run semantic identity is inconsistent"
             ) from exc
+        if run_id in v2_source_replays and reconstructed_run != v2_source_replays[run_id]:
+            raise DescriptiveAnalysisError(
+                "v2 performance rows differ from complete source replay"
+            )
 
     if positions_by_game or transitions_by_game or summaries_by_game or completions_by_game:
         raise DescriptiveAnalysisError(
@@ -2482,6 +2515,26 @@ def build_descriptive_report(
     if len(set(requested)) != len(requested):
         raise DescriptiveAnalysisError("source run selection contains duplicates")
     run_ids = tuple(sorted(requested))
+    v2_run_ids = tuple(
+        run_id for run_id in run_ids if performance_run_version(run_id) == 2
+    )
+    v2_source_replays: dict[str, PersistedPerformanceRun] = {}
+    if v2_run_ids:
+        try:
+            replayed = read_persisted_performance_runs(
+                resolved_database_path,
+                run_ids=v2_run_ids,
+                bounds=PerformanceReplayBounds(
+                    max_games=bounds.max_games,
+                    max_positions=min(bounds.max_positions, MAX_REPLAY_POSITIONS),
+                    max_transitions=bounds.max_moves,
+                ),
+            )
+        except LedgerConflictError as exc:
+            raise DescriptiveAnalysisError(
+                "v2 source runs failed complete retained-source replay"
+            ) from exc
+        v2_source_replays = {item.run_id: item for item in replayed}
     placeholders = ", ".join("?" for _ in run_ids)
     uri = resolved_database_path.as_uri() + "?mode=ro"
 
@@ -2541,7 +2594,11 @@ def build_descriptive_report(
                 _verify_performance_hash(row, "performance run", omit=("recorded_at_utc",))
                 if str(row["username"]).casefold() != tracked:
                     raise DescriptiveAnalysisError("selected run belongs to another player")
-                if str(row["trust_contract_version"]) != CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION:
+                if (
+                    performance_run_version(str(row["run_id"])) == 1
+                    and str(row["trust_contract_version"])
+                    != CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION
+                ):
                     raise DescriptiveAnalysisError("performance run trust contract is unsupported")
                 if str(row["source_adapter_version"]) != PERFORMANCE_ADAPTER_VERSION:
                     raise DescriptiveAnalysisError("performance run adapter is unsupported")
@@ -2593,7 +2650,7 @@ def build_descriptive_report(
             )
             game_rows = _bounded_fetch(
                 connection,
-                f"SELECT * FROM performance_games_v1 WHERE run_id IN ({placeholders}) ORDER BY run_id, end_time_utc, source_game_id LIMIT ?",
+                f"SELECT * FROM performance_games_v1 WHERE run_id IN ({placeholders}) ORDER BY run_id, start_time_utc, end_time_utc, source_game_id LIMIT ?",
                 run_ids,
                 maximum=bounds.max_games,
                 label="performance games",
@@ -2616,6 +2673,7 @@ def build_descriptive_report(
                 run_rows=run_rows,
                 game_rows=game_rows,
                 bounds=bounds,
+                v2_source_replays=v2_source_replays,
             )
 
             _require_columns_bounded(
@@ -3116,7 +3174,7 @@ def build_descriptive_report(
         opening_corpus_id=opening_corpus_id,
         bounds=bounds,
         selected_counts=selected_counts,
-        definitions=_DEFINITIONS,
+        definitions=_definitions_for_runs(run_ids),
         lineage=lineage,
         overall=_descriptive_stats(games),
         game_groups=game_groups,

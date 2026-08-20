@@ -21,6 +21,11 @@ from probability_lab.performance import (
     PerformanceEvidenceError,
 )
 from probability_lab.performance_replay import performance_row_content_hash
+from probability_lab.performance_replay import read_persisted_performance_runs
+from probability_lab.performance_run_contracts import (
+    PerformanceRunContractError,
+    performance_run_version,
+)
 from probability_lab.move_vocabulary import (
     MissingValueReason,
     MoveFactKind,
@@ -33,6 +38,7 @@ from probability_lab.move_vocabulary import (
     MoveSeverity,
     MoveVocabularyError,
     MoveVocabularyParameters,
+    derive_move_game_evidence,
 )
 
 
@@ -1275,6 +1281,57 @@ def _verify_upstream(connection: sqlite3.Connection, evidence: MoveGameEvidence)
             )
 
 
+def _verify_v2_source_replay(
+    database_path: Path,
+    evidence: MoveGameEvidence,
+) -> None:
+    """Replay the complete v2 source receipt before derived evidence is trusted."""
+
+    try:
+        version = performance_run_version(evidence.source_run_id)
+    except PerformanceRunContractError as exc:
+        raise LedgerConflictError("move evidence source_run_id is malformed") from exc
+    if version == 1:
+        return
+    try:
+        persisted = read_persisted_performance_runs(
+            database_path,
+            run_ids=(evidence.source_run_id,),
+        )[0]
+        if (
+            persisted.source_receipt is None
+            or persisted.engine.config_id != evidence.source_engine_config_id
+        ):
+            raise LedgerConflictError(
+                "v2 move evidence is not bound to one source-replayed run"
+            )
+        analysis = next(
+            (
+                item
+                for item in persisted.games
+                if item.game.source_game_id == evidence.source_game_id
+            ),
+            None,
+        )
+        if analysis is None:
+            raise LedgerConflictError(
+                "v2 move evidence game is absent from its source-replayed run"
+            )
+        expected = derive_move_game_evidence(
+            analysis,
+            source_run_id=persisted.run_id,
+            engine_contract=persisted.engine,
+            derived_at_utc=evidence.derived_at_utc,
+            vocabulary=evidence.parameters,
+        )
+        if expected != evidence:
+            raise LedgerConflictError(
+                "v2 move evidence differs from its complete source replay"
+            )
+    except (LedgerConflictError, LedgerNotFoundError, MoveVocabularyError) as exc:
+        raise LedgerConflictError("v2 move evidence source replay failed") from exc
+
+
 def _verify_recorded_move_snapshot(
     connection: sqlite3.Connection,
     evidence: MoveGameEvidence,
@@ -1409,6 +1466,7 @@ class MoveEvidenceStore:
             raise MoveVocabularyError("record requires MoveGameEvidence")
         _require_bounds(evidence)
         _require_input_cell_bounds(evidence)
+        _verify_v2_source_replay(self.database_path, evidence)
         parameters = evidence.parameters
         evidence_id = evidence.evidence_id
         counts = {
@@ -1733,4 +1791,5 @@ def read_move_game_evidence(database_path: Path, evidence_id: str) -> MoveGameEv
             )
         finally:
             connection.rollback()
+    _verify_v2_source_replay(database_path, evidence)
     return evidence

@@ -75,6 +75,7 @@ from probability_lab.performance_replay import (
     performance_analysis_digest,
     read_persisted_performance_runs,
 )
+from probability_lab.performance_run_contracts import PERFORMANCE_RUN_ID_RE
 from probability_lab.player_profiles import (
     ARITHMETIC_MEAN_AGGREGATION,
     MEASUREMENT_FORMULA,
@@ -117,7 +118,7 @@ MAX_PROFILE_ADAPTER_MOVES = min(MAX_REPLAY_TRANSITIONS, 500_000)
 MAX_PROFILE_ADAPTER_POSITIONS = min(MAX_REPLAY_POSITIONS, 500_000)
 MAX_PROFILE_ADAPTER_SQLITE_LENGTH = 4 * 1024 * 1024
 
-_RUN_ID_RE = re.compile(r"^performance-analysis-run-v1:[0-9a-f]{64}$")
+_RUN_ID_RE = PERFORMANCE_RUN_ID_RE
 _ENGINE_ID_RE = re.compile(r"^performance-engine-config-v1:[0-9a-f]{64}$")
 _MOVE_VOCABULARY_ID_RE = re.compile(r"^move-vocabulary-v1:[0-9a-f]{64}$")
 _OPENING_CORPUS_ID_RE = re.compile(r"^opening-corpus-v1:[0-9a-f]{64}$")

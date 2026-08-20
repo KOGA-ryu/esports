@@ -63,9 +63,10 @@ quality, profitability, or an edge over any market.
   Chess.com strict-v3 archive bundles. The legacy full-month writer keeps its
   v1 identities; an additive v2 receipt can persist registry-selected standard
   subsets, typed custom-start exclusions, and overlap audits without weakening
-  source replay. This feeds past-only player-history snapshots, a rating
-  baseline, and an enriched walk-forward W/D/L comparison only after each
-  downstream adapter explicitly accepts the v2 lineage.
+  source replay. Move, classification, descriptive, profile, and candidate
+  inventory adapters accept that v2 lineage only after replaying its complete
+  retained source receipt. This does not unlock holdout use, fitting, or
+  scoring.
 - A content-addressed June--July development seal and August-only temporal
   holdout replay. Evaluation runs only the rating baseline and one frozen
   feature variant, with a deterministic paired UTC-day bootstrap.

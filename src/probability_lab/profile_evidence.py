@@ -29,6 +29,7 @@ from probability_lab.performance_replay import (
     performance_analysis_digest,
     read_persisted_performance_runs,
 )
+from probability_lab.performance_run_contracts import PERFORMANCE_RUN_ID_RE
 from probability_lab.player_profiles import PlayEnvironment
 from probability_lab.pregame_ratings import (
     PREGAME_RATING_ADAPTER_VERSION,
@@ -57,7 +58,7 @@ PROFILE_EVIDENCE_CLAIM_BOUNDARY_VERSION = (
 )
 MAX_PROFILE_EVIDENCE_MAPPING_BYTES = 256 * 1024 * 1024
 
-_RUN_ID_RE = re.compile(r"performance-analysis-run-v1:[0-9a-f]{64}")
+_RUN_ID_RE = PERFORMANCE_RUN_ID_RE
 _GAME_ID_RE = re.compile(r"chesscom-game-v1:[0-9a-f]{64}")
 _ENGINE_ID_RE = re.compile(r"performance-engine-config-v1:[0-9a-f]{64}")
 _FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
