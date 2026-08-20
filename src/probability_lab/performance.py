@@ -956,13 +956,13 @@ def _verify_raw_observation(
         raise PerformanceTrustError(error) from None
 
 
-def _verify_standard_subset_source_bundle(
+def _verify_inventory_source_bundle(
     database_path: Path,
     *,
     bundle: sqlite3.Row,
     contract: ChessComBundleContract,
 ) -> tuple[int, int, int, int, int]:
-    """Require the full retained-byte inventory replay for a subset bundle."""
+    """Require the full retained-byte inventory replay for one exact bundle."""
 
     # Lazy import avoids the inventory -> performance_replay -> performance
     # module cycle while retaining the inventory's complete raw-source replay.
@@ -986,18 +986,18 @@ def _verify_standard_subset_source_bundle(
         )
     except ChessComInventoryError as exc:
         raise PerformanceTrustError(
-            "subset bundle failed complete retained-source replay"
+            "bundle failed complete retained-source replay"
         ) from exc
     if inventory.truncated:
         raise PerformanceTrustError(
-            "subset bundle month exceeds the exact replay selection bound"
+            "bundle month exceeds the exact replay selection bound"
         )
     matches = tuple(
         item for item in inventory.bundles if item.bundle_id == bundle["bundle_id"]
     )
     if len(matches) != 1:
         raise PerformanceTrustError(
-            "subset bundle was not reproduced by retained-source replay"
+            "bundle was not reproduced by retained-source replay"
         )
     trusted = matches[0]
     expected = (
@@ -1030,7 +1030,7 @@ def _verify_standard_subset_source_bundle(
     )
     if actual != expected:
         raise PerformanceTrustError(
-            "subset bundle metadata differs from retained-source replay"
+            "bundle metadata differs from retained-source replay"
         )
     coverage = (
         trusted.json_raw_game_count,
@@ -1039,8 +1039,15 @@ def _verify_standard_subset_source_bundle(
         trusted.pgn_quarantined_game_count,
         trusted.quarantined_source_game_count,
     )
+    if contract.source_replay_strategy == CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1:
+        if coverage != (None, None, None, None, None):
+            raise PerformanceTrustError(
+                "legacy bundle made an unsupported subset-coverage claim"
+            )
+        item_count = int(bundle["item_count"])
+        return (item_count, item_count, 0, 0, 0)
     if any(type(value) is not int for value in coverage):
-        raise PerformanceTrustError("subset bundle coverage receipt is incomplete")
+        raise PerformanceTrustError("bundle coverage receipt is incomplete")
     return (
         int(coverage[0]),
         int(coverage[1]),
@@ -1119,15 +1126,13 @@ def _read_validated_performance_source_bundle(
             content_hash=bundle["pgn_content_hash"],
             recorded_path=bundle["pgn_raw_content_path"],
         )
-        coverage = (
-            int(bundle["item_count"]),
-            int(bundle["item_count"]),
-            0,
-            0,
-            0,
+        coverage = _verify_inventory_source_bundle(
+            database_path,
+            bundle=bundle,
+            contract=contract,
         )
     elif contract.source_replay_strategy == CHESSCOM_STANDARD_SUBSET_REPLAY_V1:
-        coverage = _verify_standard_subset_source_bundle(
+        coverage = _verify_inventory_source_bundle(
             database_path, bundle=bundle, contract=contract
         )
     else:

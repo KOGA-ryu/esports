@@ -38,6 +38,9 @@ from probability_lab.chesscom import (
     parse_chesscom_month_json,
     parse_chesscom_month_pgn,
 )
+from probability_lab.chesscom_bundle_contracts import (
+    CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1,
+)
 from probability_lab.domain import parse_utc_text, require_nonempty, require_utc, utc_text
 from probability_lab.ledger import LedgerConflictError, LedgerNotFoundError
 from probability_lab.performance import (
@@ -55,9 +58,16 @@ from probability_lab.performance import (
     ValidatedPerformanceGame,
     derive_performance_game,
     performance_game_fingerprint,
+    read_validated_performance_source_bundle,
     _pgn_headers,
     _start_time,
     _trusted_bundle,
+)
+from probability_lab.performance_persistence_contracts import (
+    PERFORMANCE_PERSISTENCE_CONTRACT_VERSION,
+    PerformanceSourcePersistenceReceipt,
+    build_performance_source_persistence_receipt,
+    performance_source_run_id,
 )
 from probability_lab.stockfish import UciGame
 from probability_lab.tactical_pgn import TacticalPgnError, parse_tactical_pgn
@@ -72,7 +82,7 @@ MAX_REPLAY_SMALL_CELL_BYTES = 64 * 1024
 MAX_REPLAY_PV_CELL_BYTES = 2 * 1024 * 1024
 MAX_REPLAY_SOURCE_WINDOW_BYTES = 64 * 1024 * 1024
 
-_RUN_ID_RE = re.compile(r"^performance-analysis-run-v1:[0-9a-f]{64}$")
+_RUN_ID_RE = re.compile(r"^performance-analysis-run-v[12]:[0-9a-f]{64}$")
 _REQUIRED_TABLES = frozenset(
     {
         "source_observations_v2",
@@ -90,6 +100,13 @@ _REQUIRED_TABLES = frozenset(
         "performance_move_transitions_v1",
         "performance_player_game_aggregates_v1",
         "performance_completed_games_v1",
+    }
+)
+_V2_REQUIRED_TABLES = frozenset(
+    {
+        "performance_source_bundle_receipts_v2",
+        "performance_source_exclusions_v2",
+        "performance_analysis_run_contracts_v2",
     }
 )
 
@@ -138,6 +155,7 @@ class PersistedPerformanceRun:
     recorded_at_utc: datetime
     engine: PerformanceEngineContract
     games: tuple[PerformanceGameAnalysis, ...]
+    source_receipt: PerformanceSourcePersistenceReceipt | None = None
 
     def __post_init__(self) -> None:
         if not _RUN_ID_RE.fullmatch(self.run_id):
@@ -173,7 +191,11 @@ class PersistedPerformanceRun:
         if tuple(
             sorted(
                 self.games,
-                key=lambda item: (item.game.end_time_utc, item.game.source_game_id),
+                key=lambda item: (
+                    item.game.start_time_utc,
+                    item.game.end_time_utc,
+                    item.game.source_game_id,
+                ),
             )
         ) != self.games:
             raise PerformanceReplayError("persisted run game order is not canonical")
@@ -203,22 +225,60 @@ class PersistedPerformanceRun:
         )
         if self.recorded_at_utc < latest_source:
             raise PerformanceReplayError("persisted run predates its complete source")
-        expected_run_id = semantic_id(
-            "performance-analysis-run-v1",
-            {
-                "bundle_id": self.bundle_id,
-                "config_id": self.engine.config_id,
-                "games": [
-                    {
-                        "fingerprint": performance_game_fingerprint(item.game),
-                        "source_game_id": item.game.source_game_id,
-                    }
-                    for item in self.games
-                ],
-                "requested_game_offset": self.requested_game_offset,
-                "requested_max_games": self.requested_max_games,
-            },
-        )
+        if self.source_receipt is None:
+            if not self.run_id.startswith("performance-analysis-run-v1:"):
+                raise PerformanceReplayError(
+                    "v2 run is missing its source persistence receipt"
+                )
+            expected_run_id = semantic_id(
+                "performance-analysis-run-v1",
+                {
+                    "bundle_id": self.bundle_id,
+                    "config_id": self.engine.config_id,
+                    "games": [
+                        {
+                            "fingerprint": performance_game_fingerprint(item.game),
+                            "source_game_id": item.game.source_game_id,
+                        }
+                        for item in self.games
+                    ],
+                    "requested_game_offset": self.requested_game_offset,
+                    "requested_max_games": self.requested_max_games,
+                },
+            )
+        else:
+            if not isinstance(
+                self.source_receipt, PerformanceSourcePersistenceReceipt
+            ):
+                raise PerformanceReplayError(
+                    "persisted source receipt is not typed"
+                )
+            self.source_receipt.__post_init__()
+            source = self.source_receipt.source_bundle
+            if (
+                self.bundle_id != source.bundle_id
+                or self.username != source.username
+                or self.json_acquisition_id != source.json_acquisition_id
+                or self.pgn_acquisition_id != source.pgn_acquisition_id
+                or self.json_parser_version
+                != source.contract.json_parser_version
+                or self.pgn_parser_version != source.contract.pgn_parser_version
+            ):
+                raise PerformanceReplayError(
+                    "persisted run differs from its v2 source receipt"
+                )
+            try:
+                expected_run_id = performance_source_run_id(
+                    receipt=self.source_receipt,
+                    config_id=self.engine.config_id,
+                    games=tuple(item.game for item in self.games),
+                    requested_game_offset=self.requested_game_offset,
+                    requested_max_games=self.requested_max_games,
+                )
+            except Exception as exc:
+                raise PerformanceReplayError(
+                    "persisted v2 run identity inputs are invalid"
+                ) from exc
         if expected_run_id != self.run_id:
             raise PerformanceReplayError("run_id disagrees with reconstructed content")
 
@@ -1638,6 +1698,193 @@ def _verify_strict_source_slice(
         raise PerformanceReplayError("run games are not the exact pending source slice")
 
 
+def _verify_v2_source_slice(
+    connection: sqlite3.Connection,
+    database_path: Path,
+    *,
+    run: sqlite3.Row,
+    engine: PerformanceEngineContract,
+    analyses: tuple[PerformanceGameAnalysis, ...],
+) -> PerformanceSourcePersistenceReceipt:
+    """Replay one v2 source receipt and exact pending window without an engine."""
+
+    try:
+        source = read_validated_performance_source_bundle(
+            database_path,
+            username=str(run["username"]),
+            bundle_id=str(run["bundle_id"]),
+        )
+        receipt = build_performance_source_persistence_receipt(source)
+    except Exception as exc:
+        raise PerformanceReplayError(
+            "v2 performance source bundle failed complete replay"
+        ) from exc
+    if (
+        str(run["trust_contract_version"])
+        != source.contract.trust_contract_version
+        or str(run["json_parser_version"])
+        != source.contract.json_parser_version
+        or str(run["pgn_parser_version"])
+        != source.contract.pgn_parser_version
+    ):
+        raise PerformanceReplayError(
+            "v2 run source contract differs from complete source replay"
+        )
+    if (
+        source.contract.source_replay_strategy
+        == CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1
+    ):
+        try:
+            strict_bundle = _trusted_bundle(
+                connection,
+                source.username,
+                source.json_acquisition_id,
+                PerformanceSourceSelector(
+                    bundle_id=source.bundle_id,
+                    pgn_acquisition_id=source.pgn_acquisition_id,
+                ),
+            )
+            _verify_raw_normalized_bundle(
+                connection,
+                database_path,
+                run=run,
+                bundle=strict_bundle,
+            )
+        except Exception as exc:
+            raise PerformanceReplayError(
+                "v2 legacy source failed strict raw-normalized replay"
+            ) from exc
+
+    receipt_rows = connection.execute(
+        "SELECT * FROM performance_source_bundle_receipts_v2 "
+        "WHERE bundle_id = ? LIMIT 2",
+        (source.bundle_id,),
+    ).fetchall()
+    if len(receipt_rows) != 1:
+        raise PerformanceReplayError("v2 source bundle receipt is missing or ambiguous")
+    receipt_row = receipt_rows[0]
+    _verify_row_hash(receipt_row, table="performance v2 source receipt")
+    expected_receipt = {
+        "receipt_id": receipt.receipt_id,
+        "bundle_id": source.bundle_id,
+        "persistence_policy_id": receipt.policy.policy_id,
+        "registry_id": receipt.policy.registry_id,
+        "contract_id": source.contract.contract_id,
+        "json_parser_version": source.contract.json_parser_version,
+        "pgn_parser_version": source.contract.pgn_parser_version,
+        "trust_contract_version": source.contract.trust_contract_version,
+        "assessor_version": source.contract.assessor_version,
+        "source_replay_strategy": source.contract.source_replay_strategy,
+        "source_scope": source.contract.source_scope,
+        "full_month_completeness_claimed": int(
+            source.contract.full_month_completeness_claimed
+        ),
+        "admitted_standard_game_count": source.admitted_standard_game_count,
+        "adapted_game_count": len(source.games),
+        "excluded_game_count": len(source.exclusions),
+        "json_raw_game_count": source.json_raw_game_count,
+        "pgn_raw_game_count": source.pgn_raw_game_count,
+        "json_quarantined_game_count": source.json_quarantined_game_count,
+        "pgn_quarantined_game_count": source.pgn_quarantined_game_count,
+        "quarantined_source_game_count": source.quarantined_source_game_count,
+        "chronology_overlap_pair_count": source.chronology_overlap_pair_count,
+        "source_adapter_version": PERFORMANCE_ADAPTER_VERSION,
+    }
+    if any(receipt_row[key] != value for key, value in expected_receipt.items()):
+        raise PerformanceReplayError(
+            "persisted v2 source receipt differs from source replay"
+        )
+
+    exclusion_rows = connection.execute(
+        "SELECT * FROM performance_source_exclusions_v2 "
+        "WHERE receipt_id = ? ORDER BY start_time_utc, end_time_utc, source_game_id "
+        "LIMIT ?",
+        (receipt.receipt_id, len(source.exclusions) + 1),
+    ).fetchall()
+    if len(exclusion_rows) != len(source.exclusions):
+        raise PerformanceReplayError("v2 source exclusion ledger is incomplete")
+    for row, exclusion in zip(exclusion_rows, source.exclusions):
+        _verify_row_hash(row, table="performance v2 source exclusion")
+        expected = {
+            "receipt_id": receipt.receipt_id,
+            "source_game_id": exclusion.source_game_id,
+            "canonical_game_url": exclusion.canonical_game_url,
+            "start_time_utc": utc_text(exclusion.start_time_utc),
+            "end_time_utc": utc_text(exclusion.end_time_utc),
+            "reason_code": exclusion.reason_code,
+        }
+        if any(row[key] != value for key, value in expected.items()):
+            raise PerformanceReplayError(
+                "persisted v2 source exclusion differs from source replay"
+            )
+
+    contract_rows = connection.execute(
+        "SELECT * FROM performance_analysis_run_contracts_v2 "
+        "WHERE run_id = ? LIMIT 2",
+        (str(run["run_id"]),),
+    ).fetchall()
+    if len(contract_rows) != 1:
+        raise PerformanceReplayError("v2 performance run contract is missing")
+    contract_row = contract_rows[0]
+    _verify_row_hash(contract_row, table="performance v2 run contract")
+    expected_contract = {
+        "run_id": str(run["run_id"]),
+        "source_bundle_receipt_id": receipt.receipt_id,
+        "persistence_contract_version": PERFORMANCE_PERSISTENCE_CONTRACT_VERSION,
+        "persistence_policy_id": receipt.policy.policy_id,
+        "source_registry_id": receipt.policy.registry_id,
+        "source_contract_id": source.contract.contract_id,
+    }
+    if any(contract_row[key] != value for key, value in expected_contract.items()):
+        raise PerformanceReplayError(
+            "persisted v2 run contract differs from source replay"
+        )
+
+    requested_offset = int(run["requested_game_offset"])
+    requested_max = int(run["requested_max_games"])
+    source_window = source.games[requested_offset : requested_offset + requested_max]
+    if not source_window:
+        raise PerformanceReplayError("v2 run resolves an empty source window")
+    reconstructed_games = tuple(item.game for item in analyses)
+    source_by_id = {item.source_game_id: item for item in source_window}
+    if any(source_by_id.get(item.source_game_id) != item for item in reconstructed_games):
+        raise PerformanceReplayError("v2 performance game differs from source replay")
+
+    source_ids = tuple(item.source_game_id for item in source_window)
+    placeholders = ", ".join("?" for _ in source_ids)
+    completion_rows = connection.execute(
+        f"SELECT * FROM performance_completed_games_v1 "
+        f"WHERE config_id = ? AND bundle_id = ? "
+        f"AND source_game_id IN ({placeholders}) "
+        f"ORDER BY source_game_id LIMIT ?",
+        (
+            engine.config_id,
+            source.bundle_id,
+            *source_ids,
+            len(source_ids) + 1,
+        ),
+    ).fetchall()
+    if len(completion_rows) != len(source_ids):
+        raise PerformanceReplayError("v2 source window completion set is incomplete")
+    completion_by_id: dict[str, str] = {}
+    for item in completion_rows:
+        _verify_row_hash(item, table="performance v2 source-window completion")
+        source_game_id = str(item["source_game_id"])
+        if source_game_id in completion_by_id:
+            raise PerformanceReplayError("v2 completion set repeats a source game")
+        completion_by_id[source_game_id] = str(item["run_id"])
+    if set(completion_by_id) != set(source_ids):
+        raise PerformanceReplayError("v2 source window completion identities differ")
+    current_ids = tuple(
+        item.source_game_id
+        for item in source_window
+        if completion_by_id[item.source_game_id] == str(run["run_id"])
+    )
+    if current_ids != tuple(item.source_game_id for item in reconstructed_games):
+        raise PerformanceReplayError("v2 run games are not its exact pending source set")
+    return receipt
+
+
 def read_persisted_performance_runs(
     database_path: Path,
     *,
@@ -1685,6 +1932,15 @@ def read_persisted_performance_runs(
                 raise LedgerNotFoundError(
                     "database has no complete performance evidence v1 schema"
                 )
+            v2_requested = tuple(
+                run_id
+                for run_id in requested
+                if run_id.startswith("performance-analysis-run-v2:")
+            )
+            if v2_requested and not _V2_REQUIRED_TABLES.issubset(tables):
+                raise LedgerNotFoundError(
+                    "database has no complete performance source persistence v2 schema"
+                )
 
             for column in (
                 "bundle_id",
@@ -1723,10 +1979,127 @@ def read_persisted_performance_runs(
                     table="performance run",
                     omit=("recorded_at_utc",),
                 )
-                if str(row["trust_contract_version"]) != CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION:
-                    raise PerformanceReplayError("run trust contract version is unsupported")
+                if (
+                    str(row["run_id"]).startswith("performance-analysis-run-v1:")
+                    and str(row["trust_contract_version"])
+                    != CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION
+                ):
+                    raise PerformanceReplayError(
+                        "legacy run trust contract version is unsupported"
+                    )
                 if str(row["source_adapter_version"]) != PERFORMANCE_ADAPTER_VERSION:
                     raise PerformanceReplayError("run source adapter version is unsupported")
+
+            if v2_requested:
+                v2_placeholders = ", ".join("?" for _ in v2_requested)
+                for column in (
+                    "source_bundle_receipt_id",
+                    "persistence_contract_version",
+                    "persistence_policy_id",
+                    "source_registry_id",
+                    "source_contract_id",
+                    "content_hash",
+                ):
+                    _require_max_blob_length(
+                        connection,
+                        table="performance_analysis_run_contracts_v2",
+                        column=column,
+                        where=f"run_id IN ({v2_placeholders})",
+                        parameters=v2_requested,
+                        maximum=MAX_REPLAY_SMALL_CELL_BYTES,
+                    )
+                v2_contract_rows = _bounded_rows(
+                    connection,
+                    f"SELECT * FROM performance_analysis_run_contracts_v2 "
+                    f"WHERE run_id IN ({v2_placeholders}) ORDER BY run_id LIMIT ?",
+                    v2_requested,
+                    maximum=len(v2_requested),
+                    label="v2 run contracts",
+                )
+                if (
+                    {str(row["run_id"]) for row in v2_contract_rows}
+                    != set(v2_requested)
+                    or len(v2_contract_rows) != len(v2_requested)
+                ):
+                    raise PerformanceReplayError(
+                        "not every v2 run has one persistence contract"
+                    )
+                for row in v2_contract_rows:
+                    _verify_row_hash(row, table="performance v2 run contract")
+                receipt_ids = tuple(
+                    sorted(
+                        {
+                            str(row["source_bundle_receipt_id"])
+                            for row in v2_contract_rows
+                        }
+                    )
+                )
+                receipt_placeholders = ", ".join("?" for _ in receipt_ids)
+                for column in (
+                    "receipt_id",
+                    "bundle_id",
+                    "persistence_policy_id",
+                    "registry_id",
+                    "contract_id",
+                    "json_parser_version",
+                    "pgn_parser_version",
+                    "trust_contract_version",
+                    "assessor_version",
+                    "source_replay_strategy",
+                    "source_scope",
+                    "source_adapter_version",
+                    "content_hash",
+                ):
+                    _require_max_blob_length(
+                        connection,
+                        table="performance_source_bundle_receipts_v2",
+                        column=column,
+                        where=f"receipt_id IN ({receipt_placeholders})",
+                        parameters=receipt_ids,
+                        maximum=MAX_REPLAY_SMALL_CELL_BYTES,
+                    )
+                v2_receipt_rows = _bounded_rows(
+                    connection,
+                    f"SELECT * FROM performance_source_bundle_receipts_v2 "
+                    f"WHERE receipt_id IN ({receipt_placeholders}) "
+                    f"ORDER BY receipt_id LIMIT ?",
+                    receipt_ids,
+                    maximum=len(receipt_ids),
+                    label="v2 source receipts",
+                )
+                if {
+                    str(row["receipt_id"]) for row in v2_receipt_rows
+                } != set(receipt_ids):
+                    raise PerformanceReplayError("a v2 source receipt is missing")
+                for row in v2_receipt_rows:
+                    _verify_row_hash(row, table="performance v2 source receipt")
+                for column in (
+                    "source_game_id",
+                    "canonical_game_url",
+                    "start_time_utc",
+                    "end_time_utc",
+                    "reason_code",
+                    "content_hash",
+                ):
+                    _require_max_blob_length(
+                        connection,
+                        table="performance_source_exclusions_v2",
+                        column=column,
+                        where=f"receipt_id IN ({receipt_placeholders})",
+                        parameters=receipt_ids,
+                        maximum=MAX_REPLAY_SMALL_CELL_BYTES,
+                    )
+                exclusion_rows = _bounded_rows(
+                    connection,
+                    f"SELECT * FROM performance_source_exclusions_v2 "
+                    f"WHERE receipt_id IN ({receipt_placeholders}) "
+                    f"ORDER BY receipt_id, source_game_id LIMIT ?",
+                    receipt_ids,
+                    maximum=MAX_REPLAY_GAMES,
+                    label="v2 source exclusions",
+                )
+                for row in exclusion_rows:
+                    _verify_row_hash(row, table="performance v2 source exclusion")
 
             config_ids = tuple(sorted({str(row["config_id"]) for row in run_rows}))
             config_placeholders = ", ".join("?" for _ in config_ids)
@@ -1886,7 +2259,7 @@ def read_persisted_performance_runs(
                 connection,
                 f"SELECT * FROM performance_games_v1 "
                 f"WHERE run_id IN ({placeholders}) "
-                f"ORDER BY run_id, end_time_utc, source_game_id LIMIT ?",
+                f"ORDER BY run_id, start_time_utc, end_time_utc, source_game_id LIMIT ?",
                 requested,
                 maximum=bounds.max_games,
                 label="games",
@@ -2016,6 +2389,15 @@ def read_persisted_performance_runs(
                     raise PerformanceReplayError(
                         "run transition_count disagrees with transition rows"
                     )
+                source_receipt = None
+                if run_id.startswith("performance-analysis-run-v2:"):
+                    source_receipt = _verify_v2_source_slice(
+                        connection,
+                        resolved_database_path,
+                        run=run,
+                        engine=engine,
+                        analyses=tuple(analyses),
+                    )
                 try:
                     reconstructed = PersistedPerformanceRun(
                         run_id=run_id,
@@ -2032,6 +2414,7 @@ def read_persisted_performance_runs(
                         ),
                         engine=engine,
                         games=tuple(analyses),
+                        source_receipt=source_receipt,
                     )
                 except (TypeError, ValueError) as exc:
                     if isinstance(exc, PerformanceReplayError):
@@ -2039,9 +2422,10 @@ def read_persisted_performance_runs(
                     raise PerformanceReplayError(
                         "performance run metadata is invalid"
                     ) from exc
-                _verify_strict_source_slice(
-                    connection, resolved_database_path, run, reconstructed
-                )
+                if source_receipt is None:
+                    _verify_strict_source_slice(
+                        connection, resolved_database_path, run, reconstructed
+                    )
                 output_by_run[run_id] = reconstructed
 
             if positions_by_game or transitions_by_game or summaries_by_game or completions_by_game:

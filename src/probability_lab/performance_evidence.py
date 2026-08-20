@@ -11,10 +11,17 @@ import sqlite3
 from typing import Callable, Sequence
 
 from probability_lab.canonical import canonical_json, semantic_id
-from probability_lab.chesscom import CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION
+from probability_lab.chesscom import (
+    CHESSCOM_MONTH_JSON_PARSER_VERSION,
+    CHESSCOM_MONTH_PGN_PARSER_VERSION,
+    CHESSCOM_STRICT_BUNDLE_ASSESSOR_VERSION,
+    CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION,
+)
 from probability_lab.domain import parse_utc_text, require_nonempty, require_utc, utc_text
 from probability_lab.ledger import LedgerConflictError, LedgerNotFoundError
 from probability_lab.performance import (
+    MAX_PERFORMANCE_BATCH_GAMES,
+    MAX_PERFORMANCE_GAME_OFFSET,
     PERFORMANCE_ADAPTER_VERSION,
     PERFORMANCE_CONTRACT_VERSION,
     PerformanceBatchAnalysis,
@@ -23,15 +30,28 @@ from probability_lab.performance import (
     PerformanceGameAnalysis,
     PerformancePositionEngine,
     PerformanceSourceSelector,
+    ValidatedPerformanceSourceBundle,
     ValidatedPerformanceGame,
     analyse_performance_games,
     derive_performance_game,
     performance_game_fingerprint,
     read_validated_performance_games,
+    read_validated_performance_source_bundle,
+)
+from probability_lab.performance_persistence_contracts import (
+    DEFAULT_PERFORMANCE_PERSISTENCE_POLICY_V2,
+    PERFORMANCE_PERSISTENCE_CONTRACT_VERSION,
+    PerformancePersistencePolicyV2,
+    PerformanceSourcePersistenceReceipt,
+    build_performance_source_persistence_receipt,
+    performance_source_run_id,
 )
 
 
 PERFORMANCE_MIGRATION_ID = "2026-08-15-player-performance-evidence-v1"
+PERFORMANCE_SOURCE_PERSISTENCE_MIGRATION_ID = (
+    "2026-08-20-player-performance-source-persistence-v2"
+)
 MAX_PERFORMANCE_DATASET_IDS = 256
 MAX_PERFORMANCE_DATASET_ROWS = 10_000
 
@@ -339,6 +359,211 @@ BEGIN SELECT RAISE(ABORT, 'performance completions are append-only'); END;
 """
 
 
+_SOURCE_PERSISTENCE_MIGRATION = f"""
+CREATE TABLE performance_source_bundle_receipts_v2 (
+    receipt_id TEXT PRIMARY KEY,
+    bundle_id TEXT NOT NULL UNIQUE REFERENCES chesscom_month_bundles_v3(bundle_id),
+    persistence_policy_id TEXT NOT NULL,
+    registry_id TEXT NOT NULL,
+    contract_id TEXT NOT NULL,
+    json_parser_version TEXT NOT NULL,
+    pgn_parser_version TEXT NOT NULL,
+    trust_contract_version TEXT NOT NULL,
+    assessor_version TEXT NOT NULL,
+    source_replay_strategy TEXT NOT NULL,
+    source_scope TEXT NOT NULL CHECK(source_scope IN ('full-month', 'standard-subset')),
+    full_month_completeness_claimed INTEGER NOT NULL CHECK(
+        full_month_completeness_claimed IN (0, 1)
+    ),
+    admitted_standard_game_count INTEGER NOT NULL CHECK(
+        admitted_standard_game_count >= 1
+    ),
+    adapted_game_count INTEGER NOT NULL CHECK(adapted_game_count >= 1),
+    excluded_game_count INTEGER NOT NULL CHECK(excluded_game_count >= 0),
+    json_raw_game_count INTEGER NOT NULL CHECK(json_raw_game_count >= 1),
+    pgn_raw_game_count INTEGER NOT NULL CHECK(pgn_raw_game_count >= 1),
+    json_quarantined_game_count INTEGER NOT NULL CHECK(
+        json_quarantined_game_count >= 0
+    ),
+    pgn_quarantined_game_count INTEGER NOT NULL CHECK(
+        pgn_quarantined_game_count >= 0
+    ),
+    quarantined_source_game_count INTEGER NOT NULL CHECK(
+        quarantined_source_game_count >= 0
+    ),
+    chronology_overlap_pair_count INTEGER NOT NULL CHECK(
+        chronology_overlap_pair_count >= 0
+    ),
+    source_adapter_version TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    CHECK(adapted_game_count + excluded_game_count = admitted_standard_game_count),
+    CHECK(json_raw_game_count = admitted_standard_game_count + json_quarantined_game_count),
+    CHECK(pgn_raw_game_count = admitted_standard_game_count + pgn_quarantined_game_count)
+) STRICT;
+
+CREATE TABLE performance_source_exclusions_v2 (
+    receipt_id TEXT NOT NULL REFERENCES performance_source_bundle_receipts_v2(receipt_id),
+    source_game_id TEXT NOT NULL,
+    canonical_game_url TEXT NOT NULL,
+    start_time_utc TEXT NOT NULL,
+    end_time_utc TEXT NOT NULL,
+    reason_code TEXT NOT NULL CHECK(
+        reason_code = 'unsupported_nonstandard_start_position'
+    ),
+    content_hash TEXT NOT NULL,
+    PRIMARY KEY(receipt_id, source_game_id)
+) STRICT;
+
+CREATE TABLE performance_analysis_run_contracts_v2 (
+    run_id TEXT PRIMARY KEY REFERENCES performance_analysis_runs_v1(run_id),
+    source_bundle_receipt_id TEXT NOT NULL
+        REFERENCES performance_source_bundle_receipts_v2(receipt_id),
+    persistence_contract_version TEXT NOT NULL,
+    persistence_policy_id TEXT NOT NULL,
+    source_registry_id TEXT NOT NULL,
+    source_contract_id TEXT NOT NULL,
+    content_hash TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER performance_source_receipt_requires_exact_bundle_v2
+BEFORE INSERT ON performance_source_bundle_receipts_v2
+WHEN NOT EXISTS (
+    SELECT 1
+      FROM chesscom_month_bundles_v3 AS b
+     WHERE b.bundle_id = NEW.bundle_id
+       AND b.json_parser_version = NEW.json_parser_version
+       AND b.pgn_parser_version = NEW.pgn_parser_version
+       AND b.trust_contract_version = NEW.trust_contract_version
+       AND NEW.admitted_standard_game_count = (
+           SELECT count(*) FROM chesscom_month_bundle_games_v3 AS g
+            WHERE g.bundle_id = b.bundle_id
+       )
+       AND EXISTS (
+           SELECT 1 FROM chesscom_month_bundle_assessments_v3 AS a
+            WHERE a.bundle_id = b.bundle_id
+              AND a.disposition = 'validated'
+              AND a.assessor_version = NEW.assessor_version
+       )
+       AND NOT EXISTS (
+           SELECT 1 FROM chesscom_month_bundle_assessments_v3 AS a
+            WHERE a.bundle_id = b.bundle_id AND a.disposition = 'divergent'
+       )
+       AND EXISTS (
+           SELECT 1 FROM source_observation_assessments_v2 AS a
+            WHERE a.acquisition_id = b.json_acquisition_id
+              AND a.disposition = 'validated'
+       )
+       AND NOT EXISTS (
+           SELECT 1 FROM source_observation_assessments_v2 AS a
+            WHERE a.acquisition_id = b.json_acquisition_id
+              AND a.disposition = 'blocked'
+       )
+       AND EXISTS (
+           SELECT 1 FROM source_observation_assessments_v2 AS a
+            WHERE a.acquisition_id = b.pgn_acquisition_id
+              AND a.disposition = 'validated'
+       )
+       AND NOT EXISTS (
+           SELECT 1 FROM source_observation_assessments_v2 AS a
+            WHERE a.acquisition_id = b.pgn_acquisition_id
+              AND a.disposition = 'blocked'
+       )
+)
+BEGIN SELECT RAISE(ABORT, 'performance source receipt requires exact validated source'); END;
+
+DROP TRIGGER performance_run_requires_exact_v3_source_v1;
+CREATE TRIGGER performance_run_requires_exact_v3_source_v1
+BEFORE INSERT ON performance_analysis_runs_v1
+WHEN NOT EXISTS (
+    SELECT 1
+    FROM chesscom_month_bundles_v3 AS b
+    WHERE b.bundle_id = NEW.bundle_id
+      AND b.username = NEW.username COLLATE NOCASE
+      AND b.json_acquisition_id = NEW.json_acquisition_id
+      AND b.pgn_acquisition_id = NEW.pgn_acquisition_id
+      AND b.json_parser_version = NEW.json_parser_version
+      AND b.pgn_parser_version = NEW.pgn_parser_version
+      AND b.trust_contract_version = NEW.trust_contract_version
+      AND (
+        (
+          b.json_parser_version = '{CHESSCOM_MONTH_JSON_PARSER_VERSION}'
+          AND b.pgn_parser_version = '{CHESSCOM_MONTH_PGN_PARSER_VERSION}'
+          AND b.trust_contract_version = '{CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION}'
+          AND EXISTS (
+              SELECT 1 FROM chesscom_month_bundle_assessments_v3 AS a
+               WHERE a.bundle_id = b.bundle_id
+                 AND a.disposition = 'validated'
+                 AND a.assessor_version = '{CHESSCOM_STRICT_BUNDLE_ASSESSOR_VERSION}'
+          )
+        )
+        OR EXISTS (
+          SELECT 1 FROM performance_source_bundle_receipts_v2 AS r
+           WHERE r.bundle_id = b.bundle_id
+             AND r.json_parser_version = b.json_parser_version
+             AND r.pgn_parser_version = b.pgn_parser_version
+             AND r.trust_contract_version = b.trust_contract_version
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM chesscom_month_bundle_assessments_v3 AS a
+        WHERE a.bundle_id = b.bundle_id AND a.disposition = 'divergent'
+      )
+      AND EXISTS (
+        SELECT 1 FROM source_observation_assessments_v2 AS a
+        WHERE a.acquisition_id = b.json_acquisition_id AND a.disposition = 'validated'
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM source_observation_assessments_v2 AS a
+        WHERE a.acquisition_id = b.json_acquisition_id AND a.disposition = 'blocked'
+      )
+      AND EXISTS (
+        SELECT 1 FROM source_observation_assessments_v2 AS a
+        WHERE a.acquisition_id = b.pgn_acquisition_id AND a.disposition = 'validated'
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM source_observation_assessments_v2 AS a
+        WHERE a.acquisition_id = b.pgn_acquisition_id AND a.disposition = 'blocked'
+      )
+)
+BEGIN SELECT RAISE(ABORT, 'performance run requires exact validated Chess.com source'); END;
+
+CREATE TRIGGER performance_run_contract_requires_exact_receipt_v2
+BEFORE INSERT ON performance_analysis_run_contracts_v2
+WHEN NOT EXISTS (
+    SELECT 1
+      FROM performance_analysis_runs_v1 AS r
+      JOIN performance_source_bundle_receipts_v2 AS s
+        ON s.receipt_id = NEW.source_bundle_receipt_id
+       AND s.bundle_id = r.bundle_id
+     WHERE r.run_id = NEW.run_id
+       AND r.run_id LIKE 'performance-analysis-run-v2:%'
+       AND s.persistence_policy_id = NEW.persistence_policy_id
+       AND s.registry_id = NEW.source_registry_id
+       AND s.contract_id = NEW.source_contract_id
+)
+BEGIN SELECT RAISE(ABORT, 'performance v2 run contract differs from source receipt'); END;
+
+CREATE TRIGGER performance_source_bundle_receipts_v2_append_only_update
+BEFORE UPDATE ON performance_source_bundle_receipts_v2
+BEGIN SELECT RAISE(ABORT, 'performance source receipts are append-only'); END;
+CREATE TRIGGER performance_source_bundle_receipts_v2_append_only_delete
+BEFORE DELETE ON performance_source_bundle_receipts_v2
+BEGIN SELECT RAISE(ABORT, 'performance source receipts are append-only'); END;
+CREATE TRIGGER performance_source_exclusions_v2_append_only_update
+BEFORE UPDATE ON performance_source_exclusions_v2
+BEGIN SELECT RAISE(ABORT, 'performance source exclusions are append-only'); END;
+CREATE TRIGGER performance_source_exclusions_v2_append_only_delete
+BEFORE DELETE ON performance_source_exclusions_v2
+BEGIN SELECT RAISE(ABORT, 'performance source exclusions are append-only'); END;
+CREATE TRIGGER performance_analysis_run_contracts_v2_append_only_update
+BEFORE UPDATE ON performance_analysis_run_contracts_v2
+BEGIN SELECT RAISE(ABORT, 'performance run contracts are append-only'); END;
+CREATE TRIGGER performance_analysis_run_contracts_v2_append_only_delete
+BEFORE DELETE ON performance_analysis_run_contracts_v2
+BEGIN SELECT RAISE(ABORT, 'performance run contracts are append-only'); END;
+"""
+
+
 @dataclass(frozen=True, slots=True)
 class PerformanceBatchPlan:
     username: str
@@ -349,6 +574,62 @@ class PerformanceBatchPlan:
     max_games: int
     selected_games: tuple[ValidatedPerformanceGame, ...]
     pending_games: tuple[ValidatedPerformanceGame, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PerformanceSourceBatchPlan:
+    """One bounded v2 batch selected from a complete typed source replay."""
+
+    username: str
+    bundle_id: str
+    config_id: str
+    game_offset: int
+    max_games: int
+    source_receipt: PerformanceSourcePersistenceReceipt
+    selected_games: tuple[ValidatedPerformanceGame, ...]
+    pending_games: tuple[ValidatedPerformanceGame, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(
+            self.source_receipt, PerformanceSourcePersistenceReceipt
+        ):
+            raise PerformanceEvidenceError(
+                "source batch plan requires a typed persistence receipt"
+            )
+        self.source_receipt.__post_init__()
+        source = self.source_receipt.source_bundle
+        if (
+            self.username != source.username
+            or self.bundle_id != source.bundle_id
+            or not isinstance(self.config_id, str)
+            or not self.config_id
+        ):
+            raise PerformanceEvidenceError("source batch plan lineage is inconsistent")
+        if (
+            isinstance(self.game_offset, bool)
+            or not isinstance(self.game_offset, int)
+            or not 0 <= self.game_offset <= MAX_PERFORMANCE_GAME_OFFSET
+            or isinstance(self.max_games, bool)
+            or not isinstance(self.max_games, int)
+            or not 1 <= self.max_games <= MAX_PERFORMANCE_BATCH_GAMES
+        ):
+            raise PerformanceEvidenceError("source batch plan window is invalid")
+        expected = source.games[
+            self.game_offset : self.game_offset + self.max_games
+        ]
+        if self.selected_games != expected:
+            raise PerformanceEvidenceError(
+                "source batch selection differs from its complete source replay"
+            )
+        if not isinstance(self.pending_games, tuple):
+            raise PerformanceEvidenceError("pending source games must be a tuple")
+        pending_ids = tuple(game.source_game_id for game in self.pending_games)
+        if len(set(pending_ids)) != len(pending_ids) or self.pending_games != tuple(
+            game for game in expected if game.source_game_id in set(pending_ids)
+        ):
+            raise PerformanceEvidenceError(
+                "pending source games are not an ordered selection subset"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,6 +717,57 @@ class PerformanceRecordResult:
     inserted_positions: int
     inserted_transitions: int
     inserted_player_summaries: int
+
+
+@dataclass(frozen=True, slots=True)
+class PerformanceSourceRecordResult:
+    """Immediate v2 writer outcome with source-policy coverage kept explicit."""
+
+    run_id: str | None
+    config_id: str
+    source_bundle_receipt_id: str
+    selected_game_count: int
+    analysed_game_count: int
+    already_completed_count: int
+    excluded_game_count: int
+    chronology_overlap_pair_count: int
+    inserted_run: bool
+    inserted_positions: int
+    inserted_transitions: int
+    inserted_player_summaries: int
+
+    def __post_init__(self) -> None:
+        for value, field_name in (
+            (self.config_id, "config_id"),
+            (self.source_bundle_receipt_id, "source_bundle_receipt_id"),
+        ):
+            require_nonempty(value, field_name)
+        counts = (
+            self.selected_game_count,
+            self.analysed_game_count,
+            self.already_completed_count,
+            self.excluded_game_count,
+            self.chronology_overlap_pair_count,
+            self.inserted_positions,
+            self.inserted_transitions,
+            self.inserted_player_summaries,
+        )
+        if any(type(value) is not int or value < 0 for value in counts):
+            raise PerformanceEvidenceError(
+                "v2 performance writer outcome counts are invalid"
+            )
+        if (
+            self.analysed_game_count + self.already_completed_count
+            != self.selected_game_count
+            or type(self.inserted_run) is not bool
+        ):
+            raise PerformanceEvidenceError(
+                "v2 performance writer outcome is inconsistent"
+            )
+        if self.run_id is not None and not self.run_id.startswith(
+            "performance-analysis-run-v2:"
+        ):
+            raise PerformanceEvidenceError("v2 writer returned a non-v2 run identity")
 
 
 @dataclass(frozen=True, slots=True)
@@ -726,7 +1058,7 @@ def _connect(path: Path, *, read_only: bool) -> sqlite3.Connection:
 
 
 class PerformanceEvidenceStore:
-    """Mutating boundary; construction installs only the additive v1 migration."""
+    """Mutating boundary installing the additive v1 and source-policy v2 schema."""
 
     def __init__(self, database_path: Path) -> None:
         if not database_path.is_file():
@@ -767,8 +1099,57 @@ class PerformanceEvidenceStore:
                     + f"('{PERFORMANCE_MIGRATION_ID}');\nCOMMIT;"
                 )
 
+            source_applied = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE migration_id = ?",
+                (PERFORMANCE_SOURCE_PERSISTENCE_MIGRATION_ID,),
+            ).fetchone()
+            if source_applied is None:
+                connection.executescript(
+                    "BEGIN IMMEDIATE;\n"
+                    + _SOURCE_PERSISTENCE_MIGRATION
+                    + "\nINSERT INTO schema_migrations(migration_id) VALUES "
+                    + f"('{PERFORMANCE_SOURCE_PERSISTENCE_MIGRATION_ID}');\nCOMMIT;"
+                )
+
     def record(
         self, analysis: PerformanceBatchAnalysis, *, recorded_at_utc: datetime
+    ) -> tuple[str, dict[str, int]]:
+        """Persist one exact legacy full-month v1 analysis without ID changes."""
+
+        return self._record(
+            analysis,
+            recorded_at_utc=recorded_at_utc,
+            source_receipt=None,
+        )
+
+    def record_source_replayed(
+        self,
+        analysis: PerformanceBatchAnalysis,
+        *,
+        source_bundle: ValidatedPerformanceSourceBundle,
+        recorded_at_utc: datetime,
+        policy: PerformancePersistencePolicyV2 = (
+            DEFAULT_PERFORMANCE_PERSISTENCE_POLICY_V2
+        ),
+    ) -> tuple[str, dict[str, int]]:
+        """Persist one v2 run only after a complete typed source-bundle replay."""
+
+        receipt = build_performance_source_persistence_receipt(
+            source_bundle,
+            policy=policy,
+        )
+        return self._record(
+            analysis,
+            recorded_at_utc=recorded_at_utc,
+            source_receipt=receipt,
+        )
+
+    def _record(
+        self,
+        analysis: PerformanceBatchAnalysis,
+        *,
+        recorded_at_utc: datetime,
+        source_receipt: PerformanceSourcePersistenceReceipt | None,
     ) -> tuple[str, dict[str, int]]:
         require_utc(recorded_at_utc, "recorded_at_utc")
         if not analysis.games:
@@ -823,38 +1204,95 @@ class PerformanceEvidenceStore:
                 raise PerformanceEvidenceError(
                     "performance transitions or summaries are not deterministic derivations"
                 )
-        trusted_window = read_validated_performance_games(
-            self.database_path,
-            username=first.username,
-            acquisition_id=first.json_acquisition_id,
-            source_selector=PerformanceSourceSelector(
-                bundle_id=first.bundle_id,
-                pgn_acquisition_id=first.pgn_acquisition_id,
-            ),
-            game_offset=analysis.requested_game_offset,
-            max_games=analysis.requested_max_games,
-        )
+        if source_receipt is None:
+            trusted_window = read_validated_performance_games(
+                self.database_path,
+                username=first.username,
+                acquisition_id=first.json_acquisition_id,
+                source_selector=PerformanceSourceSelector(
+                    bundle_id=first.bundle_id,
+                    pgn_acquisition_id=first.pgn_acquisition_id,
+                ),
+                game_offset=analysis.requested_game_offset,
+                max_games=analysis.requested_max_games,
+            )
+            run_trust_contract_version = CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION
+        else:
+            source_receipt.__post_init__()
+            try:
+                replayed_source = read_validated_performance_source_bundle(
+                    self.database_path,
+                    username=source_receipt.source_bundle.username,
+                    bundle_id=source_receipt.source_bundle.bundle_id,
+                )
+                replayed_receipt = build_performance_source_persistence_receipt(
+                    replayed_source,
+                    policy=source_receipt.policy,
+                )
+            except Exception as exc:
+                raise PerformanceEvidenceError(
+                    "v2 source bundle failed immediate pre-persistence replay"
+                ) from exc
+            if replayed_receipt != source_receipt:
+                raise PerformanceEvidenceError(
+                    "v2 source receipt changed before persistence"
+                )
+            source_receipt = replayed_receipt
+            source = source_receipt.source_bundle
+            expected_source = (
+                source.bundle_id,
+                source.json_acquisition_id,
+                source.pgn_acquisition_id,
+                source.contract.json_parser_version,
+                source.contract.pgn_parser_version,
+                source.username,
+            )
+            if source_contract != expected_source:
+                raise PerformanceEvidenceError(
+                    "v2 analysis and source receipt lineages differ"
+                )
+            trusted_window = source.games[
+                analysis.requested_game_offset :
+                analysis.requested_game_offset + analysis.requested_max_games
+            ]
+            selected_ids = {game.source_game_id for game in source_games}
+            if tuple(source_games) != tuple(
+                game for game in trusted_window if game.source_game_id in selected_ids
+            ):
+                raise PerformanceEvidenceError(
+                    "v2 analysis games are not an ordered pending source-window subset"
+                )
+            run_trust_contract_version = source.contract.trust_contract_version
         trusted_by_id = {game.source_game_id: game for game in trusted_window}
         if any(trusted_by_id.get(game.source_game_id) != game for game in source_games):
             raise PerformanceEvidenceError(
                 "performance run games do not exactly match the trusted source window"
             )
-        run_id = semantic_id(
-            "performance-analysis-run-v1",
-            {
-                "bundle_id": first.bundle_id,
-                "config_id": analysis.engine.config_id,
-                "games": [
-                    {
-                        "fingerprint": performance_game_fingerprint(game),
-                        "source_game_id": game.source_game_id,
-                    }
-                    for game in source_games
-                ],
-                "requested_game_offset": analysis.requested_game_offset,
-                "requested_max_games": analysis.requested_max_games,
-            },
-        )
+        if source_receipt is None:
+            run_id = semantic_id(
+                "performance-analysis-run-v1",
+                {
+                    "bundle_id": first.bundle_id,
+                    "config_id": analysis.engine.config_id,
+                    "games": [
+                        {
+                            "fingerprint": performance_game_fingerprint(game),
+                            "source_game_id": game.source_game_id,
+                        }
+                        for game in source_games
+                    ],
+                    "requested_game_offset": analysis.requested_game_offset,
+                    "requested_max_games": analysis.requested_max_games,
+                },
+            )
+        else:
+            run_id = performance_source_run_id(
+                receipt=source_receipt,
+                config_id=analysis.engine.config_id,
+                games=source_games,
+                requested_game_offset=analysis.requested_game_offset,
+                requested_max_games=analysis.requested_max_games,
+            )
         counts = {
             "run": 0,
             "games": 0,
@@ -862,6 +1300,9 @@ class PerformanceEvidenceStore:
             "transitions": 0,
             "summaries": 0,
             "completions": 0,
+            "source_receipt": 0,
+            "source_exclusions": 0,
+            "run_contract": 0,
         }
         with closing(_connect(self.database_path, read_only=False)) as connection:
             with connection:
@@ -892,6 +1333,78 @@ class PerformanceEvidenceStore:
                         },
                     )
                 )
+                if source_receipt is not None:
+                    source = source_receipt.source_bundle
+                    contract = source.contract
+                    counts["source_receipt"] = int(
+                        _insert_idempotent(
+                            connection,
+                            table="performance_source_bundle_receipts_v2",
+                            key_columns=("bundle_id",),
+                            values={
+                                "receipt_id": source_receipt.receipt_id,
+                                "bundle_id": source.bundle_id,
+                                "persistence_policy_id": (
+                                    source_receipt.policy.policy_id
+                                ),
+                                "registry_id": source_receipt.policy.registry_id,
+                                "contract_id": contract.contract_id,
+                                "json_parser_version": contract.json_parser_version,
+                                "pgn_parser_version": contract.pgn_parser_version,
+                                "trust_contract_version": (
+                                    contract.trust_contract_version
+                                ),
+                                "assessor_version": contract.assessor_version,
+                                "source_replay_strategy": (
+                                    contract.source_replay_strategy
+                                ),
+                                "source_scope": contract.source_scope,
+                                "full_month_completeness_claimed": int(
+                                    contract.full_month_completeness_claimed
+                                ),
+                                "admitted_standard_game_count": (
+                                    source.admitted_standard_game_count
+                                ),
+                                "adapted_game_count": len(source.games),
+                                "excluded_game_count": len(source.exclusions),
+                                "json_raw_game_count": source.json_raw_game_count,
+                                "pgn_raw_game_count": source.pgn_raw_game_count,
+                                "json_quarantined_game_count": (
+                                    source.json_quarantined_game_count
+                                ),
+                                "pgn_quarantined_game_count": (
+                                    source.pgn_quarantined_game_count
+                                ),
+                                "quarantined_source_game_count": (
+                                    source.quarantined_source_game_count
+                                ),
+                                "chronology_overlap_pair_count": (
+                                    source.chronology_overlap_pair_count
+                                ),
+                                "source_adapter_version": PERFORMANCE_ADAPTER_VERSION,
+                            },
+                        )
+                    )
+                    for exclusion in source.exclusions:
+                        counts["source_exclusions"] += int(
+                            _insert_idempotent(
+                                connection,
+                                table="performance_source_exclusions_v2",
+                                key_columns=("receipt_id", "source_game_id"),
+                                values={
+                                    "receipt_id": source_receipt.receipt_id,
+                                    "source_game_id": exclusion.source_game_id,
+                                    "canonical_game_url": (
+                                        exclusion.canonical_game_url
+                                    ),
+                                    "start_time_utc": utc_text(
+                                        exclusion.start_time_utc
+                                    ),
+                                    "end_time_utc": utc_text(exclusion.end_time_utc),
+                                    "reason_code": exclusion.reason_code,
+                                },
+                            )
+                        )
                 counts["run"] = int(
                     _insert_idempotent(
                         connection,
@@ -907,9 +1420,7 @@ class PerformanceEvidenceStore:
                             "pgn_acquisition_id": first.pgn_acquisition_id,
                             "json_parser_version": first.json_parser_version,
                             "pgn_parser_version": first.pgn_parser_version,
-                            "trust_contract_version": (
-                                CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION
-                            ),
+                            "trust_contract_version": run_trust_contract_version,
                             "source_adapter_version": PERFORMANCE_ADAPTER_VERSION,
                             "requested_game_offset": analysis.requested_game_offset,
                             "requested_max_games": analysis.requested_max_games,
@@ -924,6 +1435,32 @@ class PerformanceEvidenceStore:
                         },
                     )
                 )
+                if source_receipt is not None:
+                    counts["run_contract"] = int(
+                        _insert_idempotent(
+                            connection,
+                            table="performance_analysis_run_contracts_v2",
+                            key_columns=("run_id",),
+                            values={
+                                "run_id": run_id,
+                                "source_bundle_receipt_id": (
+                                    source_receipt.receipt_id
+                                ),
+                                "persistence_contract_version": (
+                                    PERFORMANCE_PERSISTENCE_CONTRACT_VERSION
+                                ),
+                                "persistence_policy_id": (
+                                    source_receipt.policy.policy_id
+                                ),
+                                "source_registry_id": (
+                                    source_receipt.policy.registry_id
+                                ),
+                                "source_contract_id": (
+                                    source_receipt.source_bundle.contract.contract_id
+                                ),
+                            },
+                        )
+                    )
                 for item in analysis.games:
                     game = item.game
                     counts["games"] += int(
@@ -1189,6 +1726,127 @@ def run_performance_batch(
         selected_game_count=len(plan.selected_games),
         analysed_game_count=len(plan.pending_games),
         already_completed_count=already,
+        inserted_run=bool(counts["run"]),
+        inserted_positions=counts["positions"],
+        inserted_transitions=counts["transitions"],
+        inserted_player_summaries=counts["summaries"],
+    )
+
+
+def plan_performance_source_batch(
+    database_path: Path,
+    *,
+    username: str,
+    bundle_id: str,
+    engine_contract: PerformanceEngineContract,
+    game_offset: int = 0,
+    max_games: int = 20,
+    policy: PerformancePersistencePolicyV2 = (
+        DEFAULT_PERFORMANCE_PERSISTENCE_POLICY_V2
+    ),
+) -> PerformanceSourceBatchPlan:
+    """Plan a v2 batch from a complete source replay without engine or writes."""
+
+    source = read_validated_performance_source_bundle(
+        database_path,
+        username=username,
+        bundle_id=bundle_id,
+    )
+    receipt = build_performance_source_persistence_receipt(source, policy=policy)
+    if (
+        isinstance(game_offset, bool)
+        or not isinstance(game_offset, int)
+        or not 0 <= game_offset <= MAX_PERFORMANCE_GAME_OFFSET
+        or isinstance(max_games, bool)
+        or not isinstance(max_games, int)
+        or not 1 <= max_games <= MAX_PERFORMANCE_BATCH_GAMES
+    ):
+        raise PerformanceEvidenceError("v2 performance batch window is invalid")
+    selected = source.games[game_offset : game_offset + max_games]
+    completed = _completed_ids(
+        database_path,
+        config_id=engine_contract.config_id,
+        bundle_id=source.bundle_id,
+        source_game_ids=[game.source_game_id for game in selected],
+    )
+    return PerformanceSourceBatchPlan(
+        username=source.username,
+        bundle_id=source.bundle_id,
+        config_id=engine_contract.config_id,
+        game_offset=game_offset,
+        max_games=max_games,
+        source_receipt=receipt,
+        selected_games=selected,
+        pending_games=tuple(
+            game for game in selected if game.source_game_id not in completed
+        ),
+    )
+
+
+def run_performance_source_batch(
+    database_path: Path,
+    *,
+    username: str,
+    bundle_id: str,
+    engine: PerformancePositionEngine,
+    clock: Callable[[], datetime] | None = None,
+    game_offset: int = 0,
+    max_games: int = 20,
+    policy: PerformancePersistencePolicyV2 = (
+        DEFAULT_PERFORMANCE_PERSISTENCE_POLICY_V2
+    ),
+) -> PerformanceSourceRecordResult:
+    """Analyse pending v2 games and atomically persist their source receipt."""
+
+    plan = plan_performance_source_batch(
+        database_path,
+        username=username,
+        bundle_id=bundle_id,
+        engine_contract=engine.contract,
+        game_offset=game_offset,
+        max_games=max_games,
+        policy=policy,
+    )
+    source = plan.source_receipt.source_bundle
+    already = len(plan.selected_games) - len(plan.pending_games)
+    if not plan.pending_games:
+        return PerformanceSourceRecordResult(
+            run_id=None,
+            config_id=plan.config_id,
+            source_bundle_receipt_id=plan.source_receipt.receipt_id,
+            selected_game_count=len(plan.selected_games),
+            analysed_game_count=0,
+            already_completed_count=already,
+            excluded_game_count=len(source.exclusions),
+            chronology_overlap_pair_count=source.chronology_overlap_pair_count,
+            inserted_run=False,
+            inserted_positions=0,
+            inserted_transitions=0,
+            inserted_player_summaries=0,
+        )
+    store = PerformanceEvidenceStore(database_path)
+    analysis = analyse_performance_games(
+        plan.pending_games,
+        engine,
+        requested_game_offset=game_offset,
+        requested_max_games=max_games,
+    )
+    final_recorded_at_utc = (clock or (lambda: datetime.now(timezone.utc)))()
+    run_id, counts = store.record_source_replayed(
+        analysis,
+        source_bundle=source,
+        recorded_at_utc=final_recorded_at_utc,
+        policy=policy,
+    )
+    return PerformanceSourceRecordResult(
+        run_id=run_id,
+        config_id=plan.config_id,
+        source_bundle_receipt_id=plan.source_receipt.receipt_id,
+        selected_game_count=len(plan.selected_games),
+        analysed_game_count=len(plan.pending_games),
+        already_completed_count=already,
+        excluded_game_count=len(source.exclusions),
+        chronology_overlap_pair_count=source.chronology_overlap_pair_count,
         inserted_run=bool(counts["run"]),
         inserted_positions=counts["positions"],
         inserted_transitions=counts["transitions"],
@@ -1629,14 +2287,19 @@ def read_chronological_player_performance(
 __all__ = [
     "ChronologicalPlayerPerformanceRow",
     "PERFORMANCE_MIGRATION_ID",
+    "PERFORMANCE_SOURCE_PERSISTENCE_MIGRATION_ID",
     "PerformanceBatchPlan",
     "PerformanceDatasetProvenance",
     "PerformanceDatasetSelection",
     "PerformanceEvidenceStore",
     "PerformanceRecordResult",
+    "PerformanceSourceBatchPlan",
+    "PerformanceSourceRecordResult",
     "plan_performance_batch",
+    "plan_performance_source_batch",
     "read_chronological_player_performance",
     "read_performance_dataset_provenance",
     "read_performance_status",
     "run_performance_batch",
+    "run_performance_source_batch",
 ]

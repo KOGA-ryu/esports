@@ -60,8 +60,12 @@ quality, profitability, or an edge over any market.
   strict `engine_validated` puzzle JSONL, carries the exact source and engine
   evidence forward, and leaves themes and human difficulty labels empty.
 - Resumable, complete-position Stockfish performance evidence for exact
-  Chess.com strict-v3 archive bundles, plus past-only player-history snapshots,
-  a rating baseline, and an enriched walk-forward W/D/L comparison.
+  Chess.com strict-v3 archive bundles. The legacy full-month writer keeps its
+  v1 identities; an additive v2 receipt can persist registry-selected standard
+  subsets, typed custom-start exclusions, and overlap audits without weakening
+  source replay. This feeds past-only player-history snapshots, a rating
+  baseline, and an enriched walk-forward W/D/L comparison only after each
+  downstream adapter explicitly accepts the v2 lineage.
 - A content-addressed June--July development seal and August-only temporal
   holdout replay. Evaluation runs only the rating baseline and one frozen
   feature variant, with a deterministic paired UTC-day bootstrap.

@@ -32,7 +32,9 @@ The legacy full-month strategy preserves the original adapter contract and
 fingerprints: it re-opens both exact content-addressed raw observations and
 requires canonical paths, regular non-symlink files, safe size bounds, and
 matching SHA-256 hashes. Missing, modified, redirected, or path-escaped
-observations fail closed.
+observations fail closed. The common source-bundle boundary also invokes the
+trusted inventory replay, so normalized legacy rows must rederive exactly from
+those retained bytes before a v2 planner can reach an engine.
 
 The additive standard-subset strategy is stricter. Before it emits one game it
 invokes the complete trusted-inventory replay for the selected month: exact raw
@@ -50,9 +52,11 @@ same boundary, but admits only contracts already supported by the append-only
 performance schema before applying its engine-batch offset and 100-game cap.
 
 The complete acquisition is checked before `game_offset` and `max_games` are
-applied. Duplicate IDs, missing bundle members, ambiguous bundles, nonstandard
-positions, failed SAN replay, start-at/after-end timestamps, or overlapping
-player games fail closed.
+applied. Duplicate IDs, missing bundle members, ambiguous bundles, untyped
+nonstandard positions, failed SAN replay, and start-at/after-end timestamps
+fail closed. Overlaps do not invalidate game-independent engine analysis: they
+remain an exact count on the source receipt and cannot be reinterpreted as
+strictly-prior history. The legacy v1 batch reader continues to reject them.
 
 Each immutable `ValidatedPerformanceGame` retains the exact source game ID,
 bundle and acquisition IDs, both source-retrieval times, parser versions,
@@ -76,10 +80,13 @@ replayed from the wrong board. The bundle also audits exact overlapping/equal
 chronology pairs. The legacy bounded engine reader preserves its stricter
 behavior and refuses a bundle with either exclusions or ambiguous overlaps.
 
-The current append-only performance migration and persisted replay support only the
-legacy full-month contract; the registry therefore marks subset persistence
-unsupported. A subset can pass read-only preflight without unlocking
-Stockfish, database writes, fitting, scoring, or holdout use.
+The registry's `performance_persistence_supported` flag continues to describe
+the original v1 batch route, so the accepted registry ID and all legacy source
+fingerprints remain unchanged. The additive v2 persistence policy separately
+admits both registered contracts. It binds the exact registry, contract,
+adapter receipt, typed exclusions, coverage counts, and overlap audit before a
+new run may be recorded. This separation prevents the older reader from
+silently acquiring new semantics.
 
 ## Engine boundary and measurements
 
@@ -127,9 +134,10 @@ across a mate score; it is never fabricated from a mate distance.
 
 ## Append-only and resumable storage
 
-Constructing `PerformanceEvidenceStore` adds only migration
-`2026-08-15-player-performance-evidence-v1` to an existing strict-v3 store. It
-adds these append-only tables:
+Constructing `PerformanceEvidenceStore` applies the original migration
+`2026-08-15-player-performance-evidence-v1` unchanged and then the additive
+`2026-08-20-player-performance-source-persistence-v2` migration. The original
+migration adds these append-only tables:
 
 - `performance_engine_configs_v1`
 - `performance_analysis_runs_v1`
@@ -138,6 +146,16 @@ adds these append-only tables:
 - `performance_move_transitions_v1`
 - `performance_player_game_aggregates_v1`
 - `performance_completed_games_v1`
+
+The v2 migration adds only companion provenance tables:
+
+- `performance_source_bundle_receipts_v2`
+- `performance_source_exclusions_v2`
+- `performance_analysis_run_contracts_v2`
+
+It also replaces the insert-time run trigger with a generalized form that
+preserves the exact legacy clause and permits a second route only when a
+source-replayed v2 receipt exists. It does not rewrite any v1 row or identity.
 
 Database triggers require every run/game to remain linked to its exact trusted
 v3 bundle. The library re-reads the requested source window and requires exact
@@ -148,7 +166,11 @@ recording timestamp must be at or after game end and both exact source retrieval
 times. A single transaction writes the run, every
 position/transition/aggregate, and completion markers.
 
-The original v1 table shape and migration ID remain unchanged. Retrieval-time
+The original v1 table shape, row hashes, migration ID, and
+`performance-analysis-run-v1` identity formula remain unchanged. V2 runs use
+the separate `performance-analysis-run-v2` namespace and additionally bind the
+source registry, source contract, persistence policy, and full bundle receipt.
+Retrieval-time
 provenance is read through the immutable run-to-source acquisition links, so a
 store that already applied v1 remains append-compatible.
 
@@ -160,10 +182,21 @@ Changing executable, engine identity, node budget, hash size, adapter version,
 WDL thresholds, or winning threshold produces a new configuration identity and
 therefore a separate analysis version.
 
+`plan_performance_source_batch` is the read-only v2 planner. It rebuilds the
+entire exact source bundle, excludes only typed custom-start games, retains the
+overlap count, and selects a bounded offset window from the remaining ordinary
+start-position games. `run_performance_source_batch` is the explicit mutating
+counterpart. Before an engine is called it installs/verifies the additive
+schema; after engine work and immediately before persistence it replays the
+complete source bundle again. A changed raw observation, contract, exclusion,
+or coverage receipt therefore prevents any performance run from being written.
+The companion receipt and every performance row are committed atomically.
+
 The planner and readers never create or migrate a database:
 
 ```python
 plan_performance_batch(...)
+plan_performance_source_batch(...)
 read_performance_status(...)
 read_performance_dataset_provenance(...)
 read_chronological_player_performance(...)
@@ -214,8 +247,10 @@ from probability_lab.performance import (
 )
 from probability_lab.performance_evidence import (
     PerformanceDatasetSelection,
+    plan_performance_source_batch,
     read_performance_dataset_provenance,
     run_performance_batch,
+    run_performance_source_batch,
 )
 from probability_lab.stockfish import StockfishConfig
 
@@ -232,7 +267,7 @@ with CompleteStockfishPerformanceEngine(
         acquisition_id="source-observation-v2:...",  # monthly JSON member
         source_selector=PerformanceSourceSelector(bundle_id="chesscom-bundle-v3:..."),
         engine=engine,
-        recorded_at_utc=datetime.now(timezone.utc),
+        clock=lambda: datetime.now(timezone.utc),
         game_offset=0,
         max_games=20,
     )
@@ -243,6 +278,19 @@ provenance = read_performance_dataset_provenance(
     selection=PerformanceDatasetSelection(bundle_ids=("chesscom-bundle-v3:...",)),
 )
 ```
+
+For a registry-selected standard-subset bundle, call
+`plan_performance_source_batch(..., bundle_id=...)` first. An explicitly
+authorized engine run may then use `run_performance_source_batch` with that
+same exact bundle ID. The old `run_performance_batch` remains the legacy
+full-month route and intentionally refuses subset contracts, exclusions, and
+overlaps.
+
+The v2 performance replay boundary is complete, but derived move,
+classification, profile, and candidate adapters still accept only v1 run IDs.
+Those adapters must gain their own exact v2 lineage/replay support before a v2
+run can enter the candidate inventory. This milestone does not claim that
+downstream gate is open.
 
 There is intentionally no network acquisition, model fitting, probability
 forecast, Parquet export, semantic chess vocabulary, clock reconstruction, or
