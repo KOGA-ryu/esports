@@ -223,8 +223,7 @@ class CohortPerformanceRoutingTests(unittest.TestCase):
                 side_effect=AssertionError("subset reached legacy planner"),
             ):
                 plan = build_cohort_performance_plan(manifest)
-            with self.assertRaises(Exception):
-                build_cohort_plan(manifest)
+                cohort_plan = build_cohort_plan(manifest)
 
         source = plan.sources[0]
         self.assertEqual(
@@ -235,6 +234,11 @@ class CohortPerformanceRoutingTests(unittest.TestCase):
         self.assertEqual(1, source.quarantined_source_game_count)
         self.assertEqual(1, plan.selected_game_count)
         self.assertEqual(1, plan.pending_game_count)
+        self.assertEqual(1, cohort_plan.total_games)
+        self.assertEqual(
+            plan.sources[0].windows[0].selected_game_ids,
+            cohort_plan.players[0].windows[0].game_ids,
+        )
 
     def test_mixed_v1_v2_plan_is_deterministic_and_exactly_routed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

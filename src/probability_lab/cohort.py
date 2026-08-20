@@ -28,6 +28,10 @@ from probability_lab.chesscom_inventory import (
     TrustedChessComMonthBundle,
     read_trusted_chesscom_bundle_inventory,
 )
+from probability_lab.chesscom_bundle_contracts import (
+    CHESSCOM_STANDARD_SUBSET_REPLAY_V1,
+    resolve_chesscom_bundle_contract,
+)
 from probability_lab.descriptive_analysis import (
     DescriptiveAnalysisBounds,
     MAX_DESCRIPTIVE_GAMES,
@@ -58,9 +62,14 @@ from probability_lab.performance import (
 from probability_lab.performance_evidence import (
     PerformanceDatasetSelection,
     PerformanceRecordResult,
+    PerformanceSourceRecordResult,
     plan_performance_batch,
     read_performance_dataset_provenance,
     run_performance_batch,
+)
+from probability_lab.performance_run_contracts import (
+    PERFORMANCE_RUN_V1_NAMESPACE,
+    performance_run_version,
 )
 from probability_lab.performance_replay import (
     MAX_REPLAY_GAMES,
@@ -1325,6 +1334,35 @@ def _require_source_inventory(
     return row
 
 
+def _manifest_uses_source_replayed_persistence(manifest: CohortManifest) -> bool:
+    """Return whether any exact source requires the additive v2 route."""
+
+    for player in manifest.players:
+        for source in player.sources:
+            row = _require_source_inventory(player, source)
+            if not isinstance(row, TrustedChessComMonthBundle):
+                # Preserve legacy test seams that replace the trusted inventory
+                # reader while exercising only deterministic window packing.
+                continue
+            try:
+                contract = resolve_chesscom_bundle_contract(
+                    json_parser_version=row.json_parser_version,
+                    pgn_parser_version=row.pgn_parser_version,
+                    trust_contract_version=row.trust_contract_version,
+                    assessor_version=row.assessor_version,
+                )
+            except DomainValidationError as exc:
+                raise CohortError(
+                    "resolved cohort source contract is unsupported"
+                ) from exc
+            if (
+                contract.source_replay_strategy
+                == CHESSCOM_STANDARD_SUBSET_REPLAY_V1
+            ):
+                return True
+    return False
+
+
 def _read_source_games(
     player: CohortPlayer, source: CohortSource
 ) -> tuple[ValidatedPerformanceGame, ...]:
@@ -1392,6 +1430,14 @@ def _pack_source_windows(
 def build_cohort_plan(manifest: CohortManifest) -> CohortPlan:
     if not isinstance(manifest, CohortManifest):
         raise CohortError("manifest must be CohortManifest")
+    if _manifest_uses_source_replayed_persistence(manifest):
+        from probability_lab.cohort_performance_routing import (
+            _cohort_plan_view_from_validated,
+            build_cohort_performance_plan,
+        )
+
+        routed = build_cohort_performance_plan(manifest)
+        return _cohort_plan_view_from_validated(routed)
     player_plans: list[CohortPlayerPlan] = []
     total_games = 0
     total_positions = 0
@@ -1447,6 +1493,40 @@ def build_cohort_plan(manifest: CohortManifest) -> CohortPlan:
         total_games=total_games,
         total_positions=total_positions,
     )
+
+
+def _source_replayed_plan_context(
+    manifest: CohortManifest,
+) -> tuple[object, CohortPlan, dict[tuple[object, ...], object], dict[str, int]]:
+    """Build one lexical routed snapshot and its derived-API compatibility view."""
+
+    from probability_lab.cohort_performance_routing import (
+        _cohort_plan_view_from_validated,
+        build_cohort_performance_plan,
+    )
+
+    performance_plan = build_cohort_performance_plan(manifest)
+    plan = _cohort_plan_view_from_validated(performance_plan)
+    routed_windows: dict[tuple[object, ...], object] = {}
+    expected_run_versions: dict[str, int] = {}
+    for source_plan in performance_plan.sources:
+        expected_run_versions[source_plan.bundle_id] = (
+            1
+            if source_plan.route.run_namespace == PERFORMANCE_RUN_V1_NAMESPACE
+            else 2
+        )
+        for window in source_plan.windows:
+            key = (
+                window.username,
+                window.bundle_id,
+                window.game_offset,
+                window.max_games,
+                window.selected_game_ids,
+            )
+            if key in routed_windows:
+                raise CohortError("routed cohort plan repeats a window lineage")
+            routed_windows[key] = window
+    return performance_plan, plan, routed_windows, expected_run_versions
 
 
 @dataclass(frozen=True, slots=True)
@@ -1638,7 +1718,10 @@ class CohortStatus:
 
 
 def _provenance_run_ids(
-    manifest: CohortManifest, player: CohortPlayer
+    manifest: CohortManifest,
+    player: CohortPlayer,
+    *,
+    expected_run_versions: Mapping[str, int] | None = None,
 ) -> tuple[str, ...]:
     provenance = []
     for source in player.sources:
@@ -1661,6 +1744,17 @@ def _provenance_run_ids(
             for row in rows
         ):
             raise CohortError("authoritative performance lineage changed")
+        if expected_run_versions is not None:
+            expected_version = expected_run_versions.get(source.bundle_id)
+            if expected_version not in {1, 2}:
+                raise CohortError(
+                    "cohort performance route has no run-version decision"
+                )
+            rows = tuple(
+                row
+                for row in rows
+                if performance_run_version(row.run_id) == expected_version
+            )
         provenance.extend(rows)
     run_ids = tuple(sorted(item.run_id for item in provenance))
     if len(set(run_ids)) != len(run_ids):
@@ -1853,29 +1947,65 @@ def build_cohort_player_profile_evidence(
     if player is None:
         raise CohortError("profile username is not present in the cohort manifest")
 
-    plan = build_cohort_plan(manifest)
+    uses_source_replayed = _manifest_uses_source_replayed_persistence(manifest)
+    routed_windows: dict[tuple[object, ...], object] = {}
+    expected_run_versions: dict[str, int] | None = None
+    if uses_source_replayed:
+        _, plan, routed_windows, expected_run_versions = (
+            _source_replayed_plan_context(manifest)
+        )
+    else:
+        plan = build_cohort_plan(manifest)
     player_plan = next(
         item for item in plan.players if item.username == clean_username
     )
     for window in player_plan.windows:
-        batch = plan_performance_batch(
-            player.store_path,
-            username=player.username,
-            acquisition_id=window.source.json_acquisition_id,
-            engine_contract=manifest.engine.contract,
-            source_selector=PerformanceSourceSelector(
-                bundle_id=window.source.bundle_id,
-                pgn_acquisition_id=window.source.pgn_acquisition_id,
-            ),
-            game_offset=window.game_offset,
-            max_games=window.max_games,
-        )
-        if tuple(item.source_game_id for item in batch.selected_games) != window.game_ids:
-            raise CohortError("performance plan changed after cohort planning")
-        if batch.pending_games:
-            raise CohortError("complete performance coverage is required for a profile")
+        if uses_source_replayed:
+            key = (
+                player.username,
+                window.source.bundle_id,
+                window.game_offset,
+                window.max_games,
+                window.game_ids,
+            )
+            routed_window = routed_windows.get(key)
+            if routed_window is None:
+                raise CohortError("routed profile window differs from cohort planning")
+            pending_game_ids = getattr(routed_window, "pending_game_ids", None)
+            if not isinstance(pending_game_ids, tuple):
+                raise CohortError("routed profile pending evidence is malformed")
+            if pending_game_ids:
+                raise CohortError(
+                    "complete performance coverage is required for a profile"
+                )
+        else:
+            batch = plan_performance_batch(
+                player.store_path,
+                username=player.username,
+                acquisition_id=window.source.json_acquisition_id,
+                engine_contract=manifest.engine.contract,
+                source_selector=PerformanceSourceSelector(
+                    bundle_id=window.source.bundle_id,
+                    pgn_acquisition_id=window.source.pgn_acquisition_id,
+                ),
+                game_offset=window.game_offset,
+                max_games=window.max_games,
+            )
+            if (
+                tuple(item.source_game_id for item in batch.selected_games)
+                != window.game_ids
+            ):
+                raise CohortError("performance plan changed after cohort planning")
+            if batch.pending_games:
+                raise CohortError(
+                    "complete performance coverage is required for a profile"
+                )
 
-    run_ids = _provenance_run_ids(manifest, player)
+    run_ids = _provenance_run_ids(
+        manifest,
+        player,
+        expected_run_versions=expected_run_versions,
+    )
     if not run_ids:
         raise CohortError("complete performance coverage has no authoritative run IDs")
     move_count, classification_count = _derived_row_counts(
@@ -2137,7 +2267,20 @@ def inspect_cohort_status(
     *,
     opening_book: OpeningBook | None = None,
 ) -> CohortStatus:
-    plan = plan or build_cohort_plan(manifest)
+    uses_source_replayed = _manifest_uses_source_replayed_persistence(manifest)
+    routed_windows: dict[tuple[object, ...], object] = {}
+    expected_run_versions: dict[str, int] | None = None
+    if uses_source_replayed:
+        _, routed_plan, routed_windows, expected_run_versions = (
+            _source_replayed_plan_context(manifest)
+        )
+        if plan is not None and plan != routed_plan:
+            raise CohortError(
+                "cohort plan differs from the source-replayed performance plan"
+            )
+        plan = routed_plan
+    else:
+        plan = plan or build_cohort_plan(manifest)
     if plan.manifest_id != manifest.manifest_id:
         raise CohortError("cohort plan does not belong to the manifest")
     statuses: list[CohortPlayerStatus] = []
@@ -2147,32 +2290,67 @@ def inspect_cohort_status(
         player = player_by_username[player_plan.username]
         windows: list[CohortWindowStatus] = []
         for window in player_plan.windows:
-            batch = plan_performance_batch(
-                player.store_path,
-                username=player.username,
-                acquisition_id=window.source.json_acquisition_id,
-                engine_contract=manifest.engine.contract,
-                source_selector=PerformanceSourceSelector(
-                    bundle_id=window.source.bundle_id,
-                    pgn_acquisition_id=window.source.pgn_acquisition_id,
-                ),
-                game_offset=window.game_offset,
-                max_games=window.max_games,
-            )
-            if tuple(item.source_game_id for item in batch.selected_games) != window.game_ids:
-                raise CohortError("performance plan changed after cohort planning")
-            pending = len(batch.pending_games)
+            if uses_source_replayed:
+                key = (
+                    player.username,
+                    window.source.bundle_id,
+                    window.game_offset,
+                    window.max_games,
+                    window.game_ids,
+                )
+                routed_window = routed_windows.get(key)
+                if routed_window is None:
+                    raise CohortError(
+                        "routed status window differs from cohort planning"
+                    )
+                pending_game_ids = getattr(
+                    routed_window, "pending_game_ids", None
+                )
+                selected_game_ids = getattr(
+                    routed_window, "selected_game_ids", None
+                )
+                if (
+                    not isinstance(pending_game_ids, tuple)
+                    or selected_game_ids != window.game_ids
+                ):
+                    raise CohortError("routed status window evidence is malformed")
+                selected_count = len(selected_game_ids)
+                pending = len(pending_game_ids)
+            else:
+                batch = plan_performance_batch(
+                    player.store_path,
+                    username=player.username,
+                    acquisition_id=window.source.json_acquisition_id,
+                    engine_contract=manifest.engine.contract,
+                    source_selector=PerformanceSourceSelector(
+                        bundle_id=window.source.bundle_id,
+                        pgn_acquisition_id=window.source.pgn_acquisition_id,
+                    ),
+                    game_offset=window.game_offset,
+                    max_games=window.max_games,
+                )
+                if (
+                    tuple(item.source_game_id for item in batch.selected_games)
+                    != window.game_ids
+                ):
+                    raise CohortError("performance plan changed after cohort planning")
+                selected_count = len(batch.selected_games)
+                pending = len(batch.pending_games)
             windows.append(
                 CohortWindowStatus(
                     window_id=window.window_id,
                     state="complete" if pending == 0 else "ready",
-                    selected_games=len(batch.selected_games),
-                    completed_games=len(batch.selected_games) - pending,
+                    selected_games=selected_count,
+                    completed_games=selected_count - pending,
                     pending_games=pending,
                 )
             )
         all_complete = all(item.state == "complete" for item in windows)
-        run_ids = _provenance_run_ids(manifest, player)
+        run_ids = _provenance_run_ids(
+            manifest,
+            player,
+            expected_run_versions=expected_run_versions,
+        )
         derived_state = "blocked"
         report_state = "blocked"
         report_id: str | None = None
@@ -2368,7 +2546,9 @@ class PerformanceEngineContextFactory(Protocol):
 @dataclass(frozen=True, slots=True)
 class CohortPlayerExecution:
     username: str
-    performance_results: tuple[PerformanceRecordResult, ...]
+    performance_results: tuple[
+        PerformanceRecordResult | PerformanceSourceRecordResult, ...
+    ]
     run_ids: tuple[str, ...]
     derived_inserted_games: int
     derived_existing_games: int
@@ -2381,19 +2561,32 @@ class CohortPlayerExecution:
     profile_counts: CohortProfileCounts | None
 
     def to_mapping(self) -> dict[str, object]:
+        performance_batches: list[dict[str, object]] = []
+        for item in self.performance_results:
+            row: dict[str, object] = {
+                "already_completed_count": item.already_completed_count,
+                "analysed_game_count": item.analysed_game_count,
+                "config_id": item.config_id,
+                "run_id": item.run_id,
+                "selected_game_count": item.selected_game_count,
+            }
+            if isinstance(item, PerformanceSourceRecordResult):
+                row.update(
+                    {
+                        "chronology_overlap_pair_count": (
+                            item.chronology_overlap_pair_count
+                        ),
+                        "excluded_game_count": item.excluded_game_count,
+                        "source_bundle_receipt_id": (
+                            item.source_bundle_receipt_id
+                        ),
+                    }
+                )
+            performance_batches.append(row)
         return {
             "derived_existing_games": self.derived_existing_games,
             "derived_inserted_games": self.derived_inserted_games,
-            "performance_batches": [
-                {
-                    "already_completed_count": item.already_completed_count,
-                    "analysed_game_count": item.analysed_game_count,
-                    "config_id": item.config_id,
-                    "run_id": item.run_id,
-                    "selected_game_count": item.selected_game_count,
-                }
-                for item in self.performance_results
-            ],
+            "performance_batches": performance_batches,
             "report_id": self.report_id,
             "report_path": str(self.report_path) if self.report_path else None,
             "profile": {
@@ -2425,9 +2618,39 @@ class CohortExecutionResult:
     final_report_id: str | None
     final_report_path: Path | None
     status: CohortStatus
+    performance_routing_plan: object | None = None
+
+    def __post_init__(self) -> None:
+        if self.performance_routing_plan is None:
+            return
+        from probability_lab.cohort_performance_routing import (
+            CohortPerformancePlan,
+            _cohort_plan_view_from_validated,
+            validate_cohort_performance_plan,
+        )
+
+        if not isinstance(self.performance_routing_plan, CohortPerformancePlan):
+            raise CohortError("cohort execution routing plan is not typed")
+        validate_cohort_performance_plan(self.performance_routing_plan)
+        view = _cohort_plan_view_from_validated(self.performance_routing_plan)
+        replayed_status = inspect_cohort_status(
+            self.performance_routing_plan.manifest,
+            view,
+        )
+        if (
+            self.performance_routing_plan.manifest.manifest_id != self.manifest_id
+            or view.plan_id != self.plan_id
+            or self.status.manifest_id != self.manifest_id
+            or self.status.plan_id != self.plan_id
+            or self.status != replayed_status
+        ):
+            raise CohortError(
+                "cohort execution routing plan differs from its public result"
+            )
 
     def to_mapping(self) -> dict[str, object]:
-        return {
+        self.__post_init__()
+        mapping: dict[str, object] = {
             "final_report_id": self.final_report_id,
             "final_report_path": (
                 str(self.final_report_path) if self.final_report_path else None
@@ -2438,6 +2661,14 @@ class CohortExecutionResult:
             "players": [item.to_mapping() for item in self.players],
             "status": self.status.to_mapping(),
         }
+        if self.performance_routing_plan is not None:
+            mapping["performance_routing"] = {
+                "current_source_and_status_replay_validated": True,
+                "execution_history_claimed": False,
+                "plan_id": self.performance_routing_plan._unchecked_plan_id,
+                "policy_id": self.performance_routing_plan.policy.policy_id,
+            }
+        return mapping
 
 
 def _verify_frozen_manifest(path: Path, manifest: CohortManifest) -> None:
@@ -2499,7 +2730,12 @@ def execute_cohort(
     """Resume the exact cohort; dry-run is the default and performs no writes."""
 
     _verify_frozen_manifest(frozen_manifest_path, manifest)
-    plan = build_cohort_plan(manifest)
+    uses_source_replayed = _manifest_uses_source_replayed_persistence(manifest)
+    performance_plan: object | None = None
+    if uses_source_replayed:
+        performance_plan, plan, _, _ = _source_replayed_plan_context(manifest)
+    else:
+        plan = build_cohort_plan(manifest)
     initial_status = inspect_cohort_status(
         manifest, plan, opening_book=opening_book
     )
@@ -2537,6 +2773,7 @@ def execute_cohort(
             final_report_id=initial_status.report_id,
             final_report_path=initial_status.report_path,
             status=initial_status,
+            performance_routing_plan=performance_plan,
         )
 
     book = opening_book or load_bundled_lichess_openings()
@@ -2550,7 +2787,9 @@ def execute_cohort(
         )
 
     player_by_username = {item.username: item for item in manifest.players}
-    performance_results: dict[str, list[PerformanceRecordResult]] = {
+    performance_results: dict[
+        str, list[PerformanceRecordResult | PerformanceSourceRecordResult]
+    ] = {
         item.username: [] for item in manifest.players
     }
     has_pending_performance = any(
@@ -2559,45 +2798,127 @@ def execute_cohort(
         for window in player_status.windows
     )
     if permissions.allow_engine_writes and has_pending_performance:
-        config = StockfishConfig(
-            engine_path=Path(manifest.engine.contract.engine_resolved_path),
-            node_limit=manifest.engine.contract.node_limit,
-            hash_mebibytes=manifest.engine.contract.hash_mebibytes,
-            timeout_seconds=manifest.engine.timeout_seconds,
-        )
-        engine_context = (
-            _default_engine_factory(
-                config,
-                wdl_loss_thresholds=(
-                    manifest.engine.contract.wdl_loss_thresholds
-                ),
-                winning_expectation_millionths=(
-                    manifest.engine.contract.winning_expectation_millionths
-                ),
+        if uses_source_replayed:
+            from probability_lab.cohort_performance_routing import (
+                LEGACY_PERFORMANCE_PERSISTENCE_V1,
+                CohortPerformanceExecutionPermissions,
+                execute_cohort_performance,
             )
-            if engine_factory is _default_engine_factory
-            else engine_factory(config)
-        )
-        with engine_context as engine:
-            if engine.contract != manifest.engine.contract:
-                raise CohortError("runtime engine contract differs from frozen manifest")
-            for player_plan in plan.players:
-                player = player_by_username[player_plan.username]
-                for window in player_plan.windows:
-                    result = run_performance_batch(
-                        player.store_path,
-                        username=player.username,
-                        acquisition_id=window.source.json_acquisition_id,
-                        source_selector=PerformanceSourceSelector(
-                            bundle_id=window.source.bundle_id,
-                            pgn_acquisition_id=window.source.pgn_acquisition_id,
+
+            def routed_engine_factory(
+                config: StockfishConfig,
+            ) -> AbstractContextManager[CompleteStockfishPerformanceEngine]:
+                if engine_factory is _default_engine_factory:
+                    return _default_engine_factory(
+                        config,
+                        wdl_loss_thresholds=(
+                            manifest.engine.contract.wdl_loss_thresholds
                         ),
-                        engine=engine,
-                        clock=clock,
-                        game_offset=window.game_offset,
-                        max_games=window.max_games,
+                        winning_expectation_millionths=(
+                            manifest.engine.contract.winning_expectation_millionths
+                        ),
                     )
-                    performance_results[player.username].append(result)
+                return engine_factory(config)
+
+            routed_execution = execute_cohort_performance(
+                manifest,
+                frozen_manifest_path=frozen_manifest_path,
+                permissions=CohortPerformanceExecutionPermissions(
+                    allow_engine_writes=True
+                ),
+                engine_factory=routed_engine_factory,
+                clock=clock,
+            )
+            performance_plan = routed_execution.plan
+            for outcome in routed_execution.executions:
+                if outcome.persistence_route == LEGACY_PERFORMANCE_PERSISTENCE_V1:
+                    result: PerformanceRecordResult | PerformanceSourceRecordResult = (
+                        PerformanceRecordResult(
+                            run_id=outcome.run_id,
+                            config_id=outcome.config_id,
+                            selected_game_count=outcome.selected_game_count,
+                            analysed_game_count=outcome.analysed_game_count,
+                            already_completed_count=(
+                                outcome.already_completed_count
+                            ),
+                            inserted_run=outcome.inserted_run,
+                            inserted_positions=outcome.inserted_positions,
+                            inserted_transitions=outcome.inserted_transitions,
+                            inserted_player_summaries=(
+                                outcome.inserted_player_summaries
+                            ),
+                        )
+                    )
+                else:
+                    if outcome.source_bundle_receipt_id is None:
+                        raise CohortError(
+                            "v2 cohort execution omitted its source receipt"
+                        )
+                    result = PerformanceSourceRecordResult(
+                        run_id=outcome.run_id,
+                        config_id=outcome.config_id,
+                        source_bundle_receipt_id=(
+                            outcome.source_bundle_receipt_id
+                        ),
+                        selected_game_count=outcome.selected_game_count,
+                        analysed_game_count=outcome.analysed_game_count,
+                        already_completed_count=outcome.already_completed_count,
+                        excluded_game_count=outcome.excluded_game_count,
+                        chronology_overlap_pair_count=(
+                            outcome.chronology_overlap_pair_count
+                        ),
+                        inserted_run=outcome.inserted_run,
+                        inserted_positions=outcome.inserted_positions,
+                        inserted_transitions=outcome.inserted_transitions,
+                        inserted_player_summaries=(
+                            outcome.inserted_player_summaries
+                        ),
+                    )
+                performance_results[outcome.username].append(result)
+        else:
+            config = StockfishConfig(
+                engine_path=Path(manifest.engine.contract.engine_resolved_path),
+                node_limit=manifest.engine.contract.node_limit,
+                hash_mebibytes=manifest.engine.contract.hash_mebibytes,
+                timeout_seconds=manifest.engine.timeout_seconds,
+            )
+            engine_context = (
+                _default_engine_factory(
+                    config,
+                    wdl_loss_thresholds=(
+                        manifest.engine.contract.wdl_loss_thresholds
+                    ),
+                    winning_expectation_millionths=(
+                        manifest.engine.contract.winning_expectation_millionths
+                    ),
+                )
+                if engine_factory is _default_engine_factory
+                else engine_factory(config)
+            )
+            with engine_context as engine:
+                if engine.contract != manifest.engine.contract:
+                    raise CohortError(
+                        "runtime engine contract differs from frozen manifest"
+                    )
+                for player_plan in plan.players:
+                    player = player_by_username[player_plan.username]
+                    for window in player_plan.windows:
+                        result = run_performance_batch(
+                            player.store_path,
+                            username=player.username,
+                            acquisition_id=window.source.json_acquisition_id,
+                            source_selector=PerformanceSourceSelector(
+                                bundle_id=window.source.bundle_id,
+                                pgn_acquisition_id=(
+                                    window.source.pgn_acquisition_id
+                                ),
+                            ),
+                            engine=engine,
+                            clock=clock,
+                            game_offset=window.game_offset,
+                            max_games=window.max_games,
+                        )
+                        performance_results[player.username].append(result)
 
     after_performance = inspect_cohort_status(
         manifest, plan, opening_book=book
@@ -2636,6 +2957,7 @@ def execute_cohort(
             final_report_id=None,
             final_report_path=None,
             status=after_performance,
+            performance_routing_plan=performance_plan,
         )
 
     executions: list[CohortPlayerExecution] = []
@@ -2789,6 +3111,7 @@ def execute_cohort(
         final_report_id=final_report_id,
         final_report_path=final_report_path,
         status=final_status,
+        performance_routing_plan=performance_plan,
     )
 
 

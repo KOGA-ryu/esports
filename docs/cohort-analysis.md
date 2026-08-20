@@ -23,6 +23,15 @@ then fsyncs one verified month checkpoint before advancing to the next month.
 After the archive-selection checkpoint exists, a retry never asks which
 corrected month is now “latest” and never refetches a completed month.
 
+The performance phase resolves each exact source through the frozen,
+content-addressed routing policy. Legacy full-month bundles use only the v1
+performance writer; standard-subset quarantine bundles use only the
+source-replayed v2 writer. Mixed manifests retain that route per bundle and
+downstream move, opening, profile, and candidate-inventory readers select only
+the corresponding run namespace. This routing does not weaken the independent
+engine-write permission or trigger acquisition during a local exact-bundle
+resume.
+
 ## Automation spec
 
 The editable spec has exact top-level keys:

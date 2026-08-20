@@ -95,17 +95,31 @@ exact routed window. It reports only the proved current state
 not make a durable claim that a freely constructible result object invoked the
 engine or created a row in a particular historical call.
 
-## Claim boundary and remaining integration
+## Cohort automation integration
 
-This module does not acquire Chess.com data, select a correction, run derived
-evidence, create training rows, consume a holdout, fit coefficients, calibrate,
-or score a matchup. It also does not modify the existing
-`automate-chess-cohort` state machine in this increment. That command remains
-on the legacy cohort execution path until a later integration replaces its
-performance phase with this routed API while preserving its derived/report
-gates.
+`build_cohort_plan`, `inspect_cohort_status`, `execute_cohort`, profile evidence,
+and `automate-chess-cohort` now enter this router whenever a frozen manifest
+contains a standard-subset source. The router's deterministic compatibility
+view preserves the established `CohortPlan` contract while the retained typed
+routing plan fixes the exact persistence namespace for every source and window.
 
-After a v2 run exists, the move, classification, descriptive, profile, and
-candidate-inventory readers already require and replay its complete v2 source
-receipt. Mixed v1/v2 persisted evidence therefore remains usable downstream
-without changing legacy v1 identities.
+The integrated execution result replays the current typed manifest, retained
+stores, routed runs, and cohort status before it can emit a public mapping. Its
+`performance_routing` receipt therefore claims current source and status replay
+only. It explicitly does not claim that a freely constructible result proves a
+historical engine invocation or database write. An all-legacy manifest stays on
+the original cohort path and does not add a routing field to its public result.
+
+After routed performance completes, the existing move, opening, descriptive,
+profile, and dual-perspective candidate-inventory phases consume the exact v1
+or v2 run namespace selected for each bundle. A synthetic end-to-end regression
+proves the standard-subset route reaches all of those boundaries without using
+network collection or a real engine process.
+
+## Claim boundary
+
+This module does not acquire Chess.com data, select a correction, create
+training rows, consume a holdout, fit coefficients, calibrate, or score a
+matchup. Automation can invoke the routed writer only under its existing
+explicit engine-write permission. Mixed v1/v2 persisted evidence remains
+usable downstream without changing legacy v1 identities.

@@ -26,7 +26,10 @@ from probability_lab.chesscom_inventory import (
     read_trusted_chesscom_bundle_inventory,
 )
 from probability_lab.cohort import (
+    CohortBatchWindow,
     CohortManifest,
+    CohortPlan,
+    CohortPlayerPlan,
     CohortSource,
     load_cohort_manifest,
 )
@@ -1048,17 +1051,28 @@ class CohortPerformanceWindowExecution:
     username: str
     window_id: str
     persistence_route: str
+    config_id: str
     run_id: str | None
     source_bundle_receipt_id: str | None
     selected_game_count: int
     analysed_game_count: int
     already_completed_count: int
     inserted_run: bool
+    excluded_game_count: int
+    chronology_overlap_pair_count: int
+    inserted_positions: int
+    inserted_transitions: int
+    inserted_player_summaries: int
 
     def __post_init__(self) -> None:
         if not all(
             isinstance(item, str) and item
-            for item in (self.username, self.window_id, self.persistence_route)
+            for item in (
+                self.username,
+                self.window_id,
+                self.persistence_route,
+                self.config_id,
+            )
         ):
             raise CohortPerformanceRoutingError(
                 "cohort performance execution lineage is malformed"
@@ -1067,6 +1081,11 @@ class CohortPerformanceWindowExecution:
             self.selected_game_count,
             self.analysed_game_count,
             self.already_completed_count,
+            self.excluded_game_count,
+            self.chronology_overlap_pair_count,
+            self.inserted_positions,
+            self.inserted_transitions,
+            self.inserted_player_summaries,
         )
         if any(type(item) is not int or item < 0 for item in counts):
             raise CohortPerformanceRoutingError(
@@ -1122,6 +1141,12 @@ class CohortPerformanceWindowExecution:
             "claim_boundary": (
                 "persisted_run_replay_verified_without_creation_or_engine_claim"
             ),
+            "chronology_overlap_pair_count": self.chronology_overlap_pair_count,
+            "config_id": self.config_id,
+            "excluded_game_count": self.excluded_game_count,
+            "inserted_player_summaries": self.inserted_player_summaries,
+            "inserted_positions": self.inserted_positions,
+            "inserted_transitions": self.inserted_transitions,
             "persistence_route": self.persistence_route,
             "run_id": self.run_id,
             "selected_game_count": self.selected_game_count,
@@ -1246,6 +1271,7 @@ class CohortPerformanceExecutionResult:
             if (
                 persisted.username != item.username
                 or persisted.bundle_id != window.bundle_id
+                or persisted.engine.config_id != item.config_id
                 or persisted.engine != self.manifest.engine.contract
                 or persisted.requested_game_offset != window.game_offset
                 or persisted.requested_max_games != window.max_games
@@ -1312,13 +1338,86 @@ def _execution(
         username=window.username,
         window_id=window._unchecked_window_id,
         persistence_route=window.persistence_route,
+        config_id=result.config_id,
         run_id=result.run_id,
         source_bundle_receipt_id=source_receipt_id,
         selected_game_count=result.selected_game_count,
         analysed_game_count=result.analysed_game_count,
         already_completed_count=result.already_completed_count,
         inserted_run=result.inserted_run,
+        excluded_game_count=(
+            result.excluded_game_count
+            if isinstance(result, PerformanceSourceRecordResult)
+            else 0
+        ),
+        chronology_overlap_pair_count=(
+            result.chronology_overlap_pair_count
+            if isinstance(result, PerformanceSourceRecordResult)
+            else 0
+        ),
+        inserted_positions=result.inserted_positions,
+        inserted_transitions=result.inserted_transitions,
+        inserted_player_summaries=result.inserted_player_summaries,
     )
+
+
+def _cohort_plan_view_from_validated(
+    performance_plan: CohortPerformancePlan,
+) -> CohortPlan:
+    """Project a freshly validated routed plan into legacy cohort plan shapes."""
+
+    source_by_lineage = {
+        (player.username, source.bundle_id): source
+        for player in performance_plan.manifest.players
+        for source in player.sources
+    }
+    routed_by_player: dict[str, list[CohortPerformanceSourcePlan]] = {}
+    for source_plan in performance_plan.sources:
+        routed_by_player.setdefault(source_plan.username, []).append(source_plan)
+    players: list[CohortPlayerPlan] = []
+    for player in performance_plan.manifest.players:
+        windows: list[CohortBatchWindow] = []
+        game_count = 0
+        position_count = 0
+        for source_plan in routed_by_player.get(player.username, []):
+            source = source_by_lineage[(player.username, source_plan.bundle_id)]
+            for window in source_plan.windows:
+                windows.append(
+                    CohortBatchWindow(
+                        username=player.username,
+                        source=source,
+                        game_offset=window.game_offset,
+                        max_games=window.max_games,
+                        game_ids=window.selected_game_ids,
+                        requested_positions=window.requested_positions,
+                    )
+                )
+                game_count += window.max_games
+                position_count += window.requested_positions
+        players.append(
+            CohortPlayerPlan(
+                username=player.username,
+                store_path=player.store_path,
+                windows=tuple(windows),
+                game_count=game_count,
+                position_count=position_count,
+            )
+        )
+    return CohortPlan(
+        manifest_id=performance_plan.manifest.manifest_id,
+        players=tuple(players),
+        total_games=sum(item.game_count for item in players),
+        total_positions=sum(item.position_count for item in players),
+    )
+
+
+def build_cohort_plan_view(
+    performance_plan: CohortPerformancePlan,
+) -> CohortPlan:
+    """Return a source-replayed structural view for existing derived APIs."""
+
+    validate_cohort_performance_plan(performance_plan)
+    return _cohort_plan_view_from_validated(performance_plan)
 
 
 def execute_cohort_performance(
@@ -1476,6 +1575,7 @@ __all__ = [
     "CohortPerformanceWindowExecution",
     "CohortPerformanceWindowPlan",
     "build_cohort_performance_plan",
+    "build_cohort_plan_view",
     "execute_cohort_performance",
     "render_cohort_performance_plan_bytes",
     "validate_cohort_performance_plan",

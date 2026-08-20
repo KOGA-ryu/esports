@@ -341,6 +341,7 @@ class CohortTests(unittest.TestCase):
                 result.status.comparison_reason,
             )
             self.assertEqual("performance_ready", result.status.players[0].state)
+            self.assertNotIn("performance_routing", result.to_mapping())
 
     def test_runtime_engine_mismatch_fails_before_store_write(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
