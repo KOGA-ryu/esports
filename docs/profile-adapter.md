@@ -38,10 +38,10 @@ batch = read_player_profile_observations(
 )
 ```
 
-The result contains the exact selection, versioned metric vocabulary,
-chronological observations, and one operationally complete lineage per game.
-It is directly consumable by `compile_player_profile` with a matching
-`PlayerProfileConfig`.
+The result contains the exact selection, versioned metric vocabulary, a v2
+game-level rated partition, the complete verified lineage, the admitted
+lineage, and chronological observations. It is directly consumable by
+`compile_player_profile` with a matching `PlayerProfileConfig`.
 
 The compact command-line seam is:
 
@@ -53,8 +53,10 @@ probability-lab profile-chess-analysis player-name \
   --rated
 ```
 
-Use `--unrated` instead of `--rated` for an explicitly unrated selection.
-Both are deliberate and mutually exclusive; the command never mixes them.
+Use `--unrated` instead of `--rated` to admit explicitly unrated games. Both
+are deliberate and mutually exclusive. A source run may contain both statuses;
+the output observations contain only the requested status while the partition
+retains every verified include/exclude decision.
 
 ## Admission contract
 
@@ -65,7 +67,8 @@ Admission proceeds fail-closed:
 2. The performance migration and both move/classification v1 schemas and v2
    insert-guard migrations must be recorded.
 3. All selected games must use the caller-pinned single engine, move
-   vocabulary, opening corpus, rated status, and tracked player.
+   vocabulary, opening corpus, and tracked player. Rated status is evaluated
+   per game only after complete verification.
 4. Every performance game must resolve to exactly one move-evidence row and one
    classification-evidence row. Duplicate games across selected runs fail.
 5. The exact opening book must reproduce the stored positions, classification,
@@ -74,9 +77,38 @@ Admission proceeds fail-closed:
    positions, source identities, fingerprints, and semantic IDs must agree.
 7. Move and classification derivation must be at or after both complete source
    retrieval and the selected performance run's recording timestamp.
+8. Only after steps 1-7 succeed for every game does
+   `fully-verified-game-rated-partition-v2` include games whose exact `rated`
+   value matches `expected_rated` and exclude the rest.
 
 The adapter uses SQLite read-only/query-only transactions. It creates no
 database, migration, journal, report, or work artifact.
+
+## Exact rated partition
+
+`ProfileObservationBatch.rated_partition` is an immutable
+`ProfileGameRatedPartition`. It records:
+
+- the exact selection and whole-run descriptive `verification_report_id`;
+- every selected run ID;
+- exact verified, included, and excluded counts;
+- exact included and excluded game IDs; and
+- one canonical entry per verified game with run ID, game ID and fingerprint,
+  complete verified-lineage ID, actual/expected rated booleans, and the closed
+  decision status `included-rated-status-match` or
+  `excluded-rated-status-mismatch`.
+
+`verified_lineage` contains every partition game, including excluded games.
+The backwards-facing `lineage` and `observations` contain only included games.
+The batch validator requires the partition to cover the complete verified
+lineage and the admitted lineage to equal its inclusion set, so dropping an
+excluded entry or substituting a forged lineage fails closed. A run with zero
+matching games can therefore return an honest empty observation tuple while
+retaining its full verified exclusion ledger.
+
+`partition_id` and each `entry_id` bind all of these decisions. Public
+`to_mapping()` methods return complete deterministic JSON-compatible records;
+artifact writers do not need to inspect private fields or reconstruct IDs.
 
 ## Operational availability and leakage
 
@@ -203,18 +235,21 @@ record lookup is linear in corpus size plus the selected evidence rather than
 rebuilding the full corpus index for every game.
 
 `ProfileObservationBatch.batch_id` binds the selection, bounds, metric
-vocabulary, exact operational lineage IDs, and resulting observation IDs.
+vocabulary, v2 rated-partition ID, complete verified operational lineage IDs,
+admitted lineage IDs, and resulting observation IDs. The established
+`profile-observation-batch-v1` prefix remains for consumer compatibility; its
+identity payload now also binds the explicit v2 sub-contract.
 
 ## Local acceptance
 
 On 2026-08-16, a disposable copy of the existing Hikaru evidence store derived
 and adapted the first exact 50-game performance run. The result contained
 2,600 metric cells, 40 wins, 6 draws, 4 losses, 24 White games, and 26 Black
-games under batch ID
-`profile-observation-batch-v1:ea9085fda84c15e0d265ab041ad42583027ce91c8da72fab9b2a54d5f0bd3fa6`.
-Repeating the profile command left the copied SQLite bytes, size, and mtime
-unchanged. The authoritative store remained byte-identical at SHA-256
+games. Repeating the profile command left the copied SQLite bytes, size, and
+mtime unchanged. The authoritative store remained byte-identical at SHA-256
 `e53308c734eb31313ef5b18bd2bbde894464e231b68463015302c4ab90ee5b69`.
+That acceptance predates the v2 rated-partition identity addition, so its old
+batch ID is intentionally not presented as the current partition-bound ID.
 
 The operational availability window began in August when the derived evidence
 was actually recorded, not at the June game dates. This acceptance therefore

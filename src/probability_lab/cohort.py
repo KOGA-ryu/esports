@@ -31,6 +31,7 @@ from probability_lab.chesscom_inventory import (
 from probability_lab.descriptive_analysis import (
     DescriptiveAnalysisBounds,
     MAX_DESCRIPTIVE_GAMES,
+    MAX_DESCRIPTIVE_GROUPS,
     MAX_DESCRIPTIVE_MOVES,
     MAX_DESCRIPTIVE_OPENING_ROWS,
     MAX_DESCRIPTIVE_POSITIONS,
@@ -67,6 +68,18 @@ from probability_lab.performance_replay import (
     MAX_REPLAY_TRANSITIONS,
     PerformanceReplayBounds,
 )
+from probability_lab.profile_adapter import (
+    MAX_PROFILE_ADAPTER_MOVES,
+    MAX_PROFILE_ADAPTER_POSITIONS,
+    ProfileAdapterBounds,
+    ProfileAdapterSelection,
+)
+from probability_lab.profile_evidence import (
+    MAX_PROFILE_EVIDENCE_MAPPING_BYTES,
+    PlayerProfileEvidenceArtifact,
+    build_player_profile_evidence,
+    render_player_profile_evidence_bytes,
+)
 from probability_lab.stockfish import StockfishConfig
 
 
@@ -79,6 +92,9 @@ MAX_COHORT_TOTAL_GAMES: Final = 20_000
 MAX_COHORT_TOTAL_POSITIONS: Final = 1_000_000
 MAX_COHORT_RUNS_PER_PLAYER: Final = 64
 MAX_COHORT_OUTPUT_BYTES: Final = 32 * 1024 * 1024
+MAX_COHORT_PROFILE_OUTPUT_BYTES: Final = (
+    MAX_PROFILE_EVIDENCE_MAPPING_BYTES + MAX_COHORT_MANIFEST_BYTES
+)
 MAX_COHORT_ENGINE_THRESHOLD_BYTES: Final = 64 * 1024
 
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -920,13 +936,96 @@ def build_cohort_manifest_from_resolved_sources(
     )
 
 
+def _open_direct_manifest_parent(path: Path) -> int:
+    if not isinstance(path, Path) or not path.is_absolute():
+        raise CohortError("cohort manifest path must be absolute")
+    if path != path.resolve(strict=False) or not path.name:
+        raise CohortError("cohort manifest path must be canonical and direct")
+    try:
+        expected_parent = os.lstat(path.parent)
+    except OSError as exc:
+        raise CohortError("cohort manifest parent is unavailable") from exc
+    if stat.S_ISLNK(expected_parent.st_mode) or not stat.S_ISDIR(
+        expected_parent.st_mode
+    ):
+        raise CohortError("cohort manifest parent must be a direct directory")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        descriptor = os.open(path.anchor, flags)
+        for component in path.parent.parts[1:]:
+            try:
+                child = os.open(component, flags, dir_fd=descriptor)
+            except BaseException:
+                os.close(descriptor)
+                raise
+            os.close(descriptor)
+            descriptor = child
+        actual_parent = os.fstat(descriptor)
+        if (
+            actual_parent.st_dev != expected_parent.st_dev
+            or actual_parent.st_ino != expected_parent.st_ino
+        ):
+            os.close(descriptor)
+            raise CohortError(
+                "cohort manifest parent was rebound while being opened"
+            )
+        return descriptor
+    except CohortError:
+        raise
+    except OSError as exc:
+        raise CohortError(
+            "cohort manifest parent cannot be opened directly"
+        ) from exc
+
+
+def _manifest_path_binding_matches(
+    path: Path,
+    parent_descriptor: int,
+    file_metadata: os.stat_result,
+) -> bool:
+    rebound_parent = _open_direct_manifest_parent(path)
+    try:
+        original_parent = os.fstat(parent_descriptor)
+        current_parent = os.fstat(rebound_parent)
+        if (
+            original_parent.st_dev != current_parent.st_dev
+            or original_parent.st_ino != current_parent.st_ino
+        ):
+            return False
+        try:
+            rebound = os.stat(
+                path.name,
+                dir_fd=rebound_parent,
+                follow_symlinks=False,
+            )
+        except OSError:
+            return False
+        return (
+            stat.S_ISREG(rebound.st_mode)
+            and rebound.st_dev == file_metadata.st_dev
+            and rebound.st_ino == file_metadata.st_ino
+            and rebound.st_mode == file_metadata.st_mode
+            and rebound.st_size == file_metadata.st_size
+            and rebound.st_mtime_ns == file_metadata.st_mtime_ns
+        )
+    finally:
+        os.close(rebound_parent)
+
+
 def load_cohort_manifest(path: Path) -> CohortManifest:
     if not isinstance(path, Path) or not path.is_absolute():
         raise CohortError("cohort manifest path must be absolute")
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    parent_descriptor = _open_direct_manifest_parent(path)
     try:
-        descriptor = os.open(path, flags)
+        descriptor = os.open(path.name, flags, dir_fd=parent_descriptor)
     except OSError as exc:
+        os.close(parent_descriptor)
         raise CohortError(f"cohort manifest is unavailable: {path}") from exc
     try:
         metadata = os.fstat(descriptor)
@@ -948,12 +1047,24 @@ def load_cohort_manifest(path: Path) -> CohortManifest:
         final_metadata = os.fstat(descriptor)
         if (
             len(raw) != metadata.st_size
+            or final_metadata.st_dev != metadata.st_dev
+            or final_metadata.st_ino != metadata.st_ino
+            or final_metadata.st_mode != metadata.st_mode
             or final_metadata.st_size != metadata.st_size
             or final_metadata.st_mtime_ns != metadata.st_mtime_ns
         ):
             raise CohortError("cohort manifest changed while being read")
+        if not _manifest_path_binding_matches(
+            path,
+            parent_descriptor,
+            final_metadata,
+        ):
+            raise CohortError(
+                "cohort manifest parent or pathname was rebound while being read"
+            )
     finally:
         os.close(descriptor)
+        os.close(parent_descriptor)
     try:
         value = json.loads(
             raw.decode("utf-8"),
@@ -1357,6 +1468,71 @@ class CohortWindowStatus:
 
 
 @dataclass(frozen=True, slots=True)
+class CohortProfileCounts:
+    verified_games: int
+    included_games: int
+    excluded_games: int
+    retrospective_selected_ratings: int
+    retrospective_missing_ratings: int
+    operational_selected_ratings: int
+    operational_missing_ratings: int
+    indexed_rating_work: int
+
+    def __post_init__(self) -> None:
+        values = (
+            self.verified_games,
+            self.included_games,
+            self.excluded_games,
+            self.retrospective_selected_ratings,
+            self.retrospective_missing_ratings,
+            self.operational_selected_ratings,
+            self.operational_missing_ratings,
+            self.indexed_rating_work,
+        )
+        if any(isinstance(item, bool) or not isinstance(item, int) or item < 0 for item in values):
+            raise CohortError("profile counts must be nonnegative integers")
+        if self.verified_games != self.included_games + self.excluded_games:
+            raise CohortError("profile rated partition counts are inconsistent")
+        target_count = self.included_games * 2
+        if (
+            self.retrospective_selected_ratings
+            + self.retrospective_missing_ratings
+            != target_count
+            or self.operational_selected_ratings
+            + self.operational_missing_ratings
+            != target_count
+        ):
+            raise CohortError("profile rating resolution counts are inconsistent")
+
+    @classmethod
+    def from_artifact(
+        cls, artifact: PlayerProfileEvidenceArtifact
+    ) -> CohortProfileCounts:
+        return cls(
+            verified_games=artifact.verified_game_count,
+            included_games=artifact.included_game_count,
+            excluded_games=artifact.excluded_game_count,
+            retrospective_selected_ratings=artifact.retrospective_selected_count,
+            retrospective_missing_ratings=artifact.retrospective_missing_count,
+            operational_selected_ratings=artifact.operational_selected_count,
+            operational_missing_ratings=artifact.operational_missing_count,
+            indexed_rating_work=artifact.indexed_rating_work,
+        )
+
+    def to_mapping(self) -> dict[str, int]:
+        return {
+            "excluded_games": self.excluded_games,
+            "included_games": self.included_games,
+            "indexed_rating_work": self.indexed_rating_work,
+            "operational_missing_ratings": self.operational_missing_ratings,
+            "operational_selected_ratings": self.operational_selected_ratings,
+            "retrospective_missing_ratings": self.retrospective_missing_ratings,
+            "retrospective_selected_ratings": self.retrospective_selected_ratings,
+            "verified_games": self.verified_games,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class CohortPlayerStatus:
     username: str
     state: str
@@ -1368,6 +1544,11 @@ class CohortPlayerStatus:
     reason_codes: tuple[str, ...]
     report_id: str | None = None
     report_path: Path | None = None
+    profile_state: str = "blocked"
+    profile_reason: str = "derived_evidence_required_for_profile"
+    profile_artifact_id: str | None = None
+    profile_artifact_path: Path | None = None
+    profile_counts: CohortProfileCounts | None = None
 
     def to_mapping(self) -> dict[str, object]:
         return {
@@ -1377,6 +1558,21 @@ class CohortPlayerStatus:
             "report_id": self.report_id,
             "report_path": str(self.report_path) if self.report_path else None,
             "report_state": self.report_state,
+            "profile": {
+                "artifact_id": self.profile_artifact_id,
+                "artifact_path": (
+                    str(self.profile_artifact_path)
+                    if self.profile_artifact_path
+                    else None
+                ),
+                "counts": (
+                    self.profile_counts.to_mapping()
+                    if self.profile_counts is not None
+                    else None
+                ),
+                "reason_code": self.profile_reason,
+                "state": self.profile_state,
+            },
             "run_ids": list(self.run_ids),
             "state": self.state,
             "username": self.username,
@@ -1393,10 +1589,11 @@ class CohortStatus:
     report_reason: str = "player_reports_required"
     report_id: str | None = None
     report_path: Path | None = None
-    profile_state: str = "unsupported"
-    profile_reason: str = "complete_rated_game_partition_not_implemented_v1"
+    profile_state: str = "blocked"
+    profile_reason: str = "player_derived_evidence_required_for_profiles"
+    profile_counts: CohortProfileCounts | None = None
     comparison_state: str = "unsupported"
-    comparison_reason: str = "pregame_ratings_and_fitted_calibration_required_v1"
+    comparison_reason: str = "target_event_identity_and_fitted_calibration_required_v1"
 
     def to_mapping(self) -> dict[str, object]:
         return {
@@ -1416,6 +1613,24 @@ class CohortStatus:
                 "state": self.report_state,
             },
             "profile": {
+                "artifacts": [
+                    {
+                        "artifact_id": item.profile_artifact_id,
+                        "artifact_path": (
+                            str(item.profile_artifact_path)
+                            if item.profile_artifact_path
+                            else None
+                        ),
+                        "state": item.profile_state,
+                        "username": item.username,
+                    }
+                    for item in self.players
+                ],
+                "counts": (
+                    self.profile_counts.to_mapping()
+                    if self.profile_counts is not None
+                    else None
+                ),
                 "reason_code": self.profile_reason,
                 "state": self.profile_state,
             },
@@ -1469,6 +1684,19 @@ def _report_bounds(
         max_groups=50_000,
         minimum_group_games=manifest.analysis.minimum_group_games,
         minimum_group_moves=manifest.analysis.minimum_group_moves,
+    )
+
+
+def _profile_bounds(
+    manifest: CohortManifest, player_plan: CohortPlayerPlan
+) -> ProfileAdapterBounds:
+    return ProfileAdapterBounds(
+        max_runs=manifest.analysis.max_runs_per_player,
+        max_games=max(1, player_plan.game_count),
+        max_moves=MAX_PROFILE_ADAPTER_MOVES,
+        max_positions=MAX_PROFILE_ADAPTER_POSITIONS,
+        max_opening_rows=MAX_DESCRIPTIVE_OPENING_ROWS,
+        max_groups=MAX_DESCRIPTIVE_GROUPS,
     )
 
 
@@ -1548,17 +1776,209 @@ def _player_report_artifact(
     return report.report_id, report_path, mapping
 
 
-def _artifact_bytes(mapping: Mapping[str, object]) -> bytes:
+def _player_profile_artifact(
+    manifest: CohortManifest,
+    player: CohortPlayer,
+    player_plan: CohortPlayerPlan,
+    run_ids: tuple[str, ...],
+    opening_book: OpeningBook,
+) -> tuple[str, Path, bytes, CohortProfileCounts]:
+    selection = ProfileAdapterSelection(
+        source_run_ids=run_ids,
+        tracked_username=player.username,
+        expected_engine_config_id=manifest.engine.contract.config_id,
+        move_vocabulary_id=manifest.analysis.move_vocabulary_id,
+        opening_corpus_id=manifest.analysis.opening_corpus_id,
+        expected_rated=True,
+    )
+    try:
+        artifact = build_player_profile_evidence(
+            player.store_path,
+            selection=selection,
+            opening_book=opening_book,
+            profile_bounds=_profile_bounds(manifest, player_plan),
+        )
+    except Exception as exc:
+        raise CohortError(
+            f"profile evidence failed exact verification for {player.username}"
+        ) from exc
+    profile_path = (
+        manifest.output_directory
+        / (
+            f"{player.username}-{manifest.manifest_id.split(':', 1)[1]}"
+            "-profile-evidence.json"
+        )
+    )
+    render_player_profile_evidence_bytes(artifact)
+    mapping = {
+        **artifact.to_mapping(),
+        "cohort_manifest_id": manifest.manifest_id,
+    }
+    rendered = (canonical_json(mapping) + "\n").encode("utf-8")
+    if len(rendered) > MAX_COHORT_PROFILE_OUTPUT_BYTES:
+        raise CohortError("cohort profile artifact exceeds its byte bound")
+    return (
+        artifact.artifact_id,
+        profile_path,
+        rendered,
+        CohortProfileCounts.from_artifact(artifact),
+    )
+
+
+def build_cohort_player_profile_evidence(
+    manifest: CohortManifest,
+    username: str,
+    *,
+    opening_book: OpeningBook | None = None,
+) -> PlayerProfileEvidenceArtifact:
+    """Rebuild one exact player profile from a frozen, fully derived cohort.
+
+    This is the read-only bridge for downstream target preparation. Callers do
+    not supply run IDs or trust a previously serialized profile: authoritative
+    runs are recovered from the manifest-bound performance provenance, complete
+    performance and derived coverage are checked, and the existing strict
+    profile builder replays the selected evidence.
+    """
+
+    if not isinstance(manifest, CohortManifest):
+        raise CohortError("manifest must be CohortManifest")
+    try:
+        clean_username = ChessComRequest.archives(username).canonical_username
+    except (DomainValidationError, TypeError) as exc:
+        raise CohortError("profile username is invalid") from exc
+    if username != clean_username:
+        raise CohortError("profile username must be canonical")
+    player_by_username = {item.username: item for item in manifest.players}
+    player = player_by_username.get(clean_username)
+    if player is None:
+        raise CohortError("profile username is not present in the cohort manifest")
+
+    plan = build_cohort_plan(manifest)
+    player_plan = next(
+        item for item in plan.players if item.username == clean_username
+    )
+    for window in player_plan.windows:
+        batch = plan_performance_batch(
+            player.store_path,
+            username=player.username,
+            acquisition_id=window.source.json_acquisition_id,
+            engine_contract=manifest.engine.contract,
+            source_selector=PerformanceSourceSelector(
+                bundle_id=window.source.bundle_id,
+                pgn_acquisition_id=window.source.pgn_acquisition_id,
+            ),
+            game_offset=window.game_offset,
+            max_games=window.max_games,
+        )
+        if tuple(item.source_game_id for item in batch.selected_games) != window.game_ids:
+            raise CohortError("performance plan changed after cohort planning")
+        if batch.pending_games:
+            raise CohortError("complete performance coverage is required for a profile")
+
+    run_ids = _provenance_run_ids(manifest, player)
+    if not run_ids:
+        raise CohortError("complete performance coverage has no authoritative run IDs")
+    move_count, classification_count = _derived_row_counts(
+        manifest, player, run_ids
+    )
+    if (move_count, classification_count) != (
+        player_plan.game_count,
+        player_plan.game_count,
+    ):
+        raise CohortError("complete derived evidence is required for a profile")
+
+    book = opening_book or load_bundled_lichess_openings()
+    if book.corpus_id != manifest.analysis.opening_corpus_id:
+        raise CohortError("opening corpus differs from frozen manifest")
+    if DEFAULT_MOVE_VOCABULARY.vocabulary_id != manifest.analysis.move_vocabulary_id:
+        raise CohortError("move vocabulary differs from frozen manifest")
+    selection = ProfileAdapterSelection(
+        source_run_ids=run_ids,
+        tracked_username=player.username,
+        expected_engine_config_id=manifest.engine.contract.config_id,
+        move_vocabulary_id=manifest.analysis.move_vocabulary_id,
+        opening_corpus_id=manifest.analysis.opening_corpus_id,
+        expected_rated=True,
+    )
+    try:
+        return build_player_profile_evidence(
+            player.store_path,
+            selection=selection,
+            opening_book=book,
+            profile_bounds=_profile_bounds(manifest, player_plan),
+        )
+    except Exception as exc:
+        raise CohortError(
+            f"profile evidence failed exact verification for {player.username}"
+        ) from exc
+
+
+def _aggregate_profile_counts(
+    statuses: Sequence[CohortPlayerStatus],
+) -> CohortProfileCounts | None:
+    if not statuses or any(item.profile_counts is None for item in statuses):
+        return None
+    counts = tuple(item.profile_counts for item in statuses)
+    assert all(item is not None for item in counts)
+    return CohortProfileCounts(
+        verified_games=sum(item.verified_games for item in counts if item is not None),
+        included_games=sum(item.included_games for item in counts if item is not None),
+        excluded_games=sum(item.excluded_games for item in counts if item is not None),
+        retrospective_selected_ratings=sum(
+            item.retrospective_selected_ratings
+            for item in counts
+            if item is not None
+        ),
+        retrospective_missing_ratings=sum(
+            item.retrospective_missing_ratings
+            for item in counts
+            if item is not None
+        ),
+        operational_selected_ratings=sum(
+            item.operational_selected_ratings
+            for item in counts
+            if item is not None
+        ),
+        operational_missing_ratings=sum(
+            item.operational_missing_ratings
+            for item in counts
+            if item is not None
+        ),
+        indexed_rating_work=sum(
+            item.indexed_rating_work for item in counts if item is not None
+        ),
+    )
+
+
+def _artifact_bytes(
+    mapping: Mapping[str, object],
+    *,
+    maximum: int = MAX_COHORT_OUTPUT_BYTES,
+) -> bytes:
     raw = (canonical_json(mapping) + "\n").encode("utf-8")
-    if len(raw) > MAX_COHORT_OUTPUT_BYTES:
+    if len(raw) > maximum:
         raise CohortError("cohort JSON artifact exceeds its byte bound")
     return raw
 
 
 def _existing_artifact_is_exact(
-    path: Path, mapping: Mapping[str, object]
+    path: Path,
+    mapping: Mapping[str, object],
+    *,
+    maximum: int = MAX_COHORT_OUTPUT_BYTES,
 ) -> bool:
-    raw = _artifact_bytes(mapping)
+    raw = _artifact_bytes(mapping, maximum=maximum)
+    return _existing_artifact_bytes_are_exact(path, raw, maximum=maximum)
+
+
+def _existing_artifact_bytes_are_exact(
+    path: Path,
+    raw: bytes,
+    *,
+    maximum: int,
+) -> bool:
+    if not isinstance(raw, bytes) or not 1 <= len(raw) <= maximum:
+        raise CohortError("cohort JSON artifact exceeds its byte bound")
     current = path.parent
     missing_parent = False
     while True:
@@ -1589,7 +2009,7 @@ def _existing_artifact_is_exact(
             raise CohortError("existing output must be a direct regular file")
         if stat.S_IMODE(before.st_mode) != 0o600:
             raise CohortError("existing output must have exact mode 0600")
-        if not 1 <= before.st_size <= MAX_COHORT_OUTPUT_BYTES:
+        if not 1 <= before.st_size <= maximum:
             raise CohortError("existing output size is outside its bound")
         if before.st_size != len(raw):
             raise CohortError(f"existing output conflicts: {path}")
@@ -1621,6 +2041,45 @@ def _existing_artifact_is_exact(
             raise CohortError("existing output changed while being verified")
         if body != raw:
             raise CohortError(f"existing output conflicts: {path}")
+        try:
+            rebound_descriptor = os.open(path, flags)
+        except OSError as exc:
+            raise CohortError(
+                "existing output pathname changed while being verified"
+            ) from exc
+        try:
+            rebound = os.fstat(rebound_descriptor)
+            try:
+                pathname = os.lstat(path)
+            except OSError as exc:
+                raise CohortError(
+                    "existing output pathname changed while being verified"
+                ) from exc
+            rebound_identity = (
+                rebound.st_dev,
+                rebound.st_ino,
+                rebound.st_mode,
+                rebound.st_size,
+                rebound.st_mtime_ns,
+            )
+            pathname_identity = (
+                pathname.st_dev,
+                pathname.st_ino,
+                pathname.st_mode,
+                pathname.st_size,
+                pathname.st_mtime_ns,
+            )
+            if (
+                not stat.S_ISREG(pathname.st_mode)
+                or stat.S_ISLNK(pathname.st_mode)
+                or rebound_identity != stable_after
+                or pathname_identity != stable_after
+            ):
+                raise CohortError(
+                    "existing output pathname changed while being verified"
+                )
+        finally:
+            os.close(rebound_descriptor)
         return True
     finally:
         os.close(descriptor)
@@ -1673,13 +2132,17 @@ def _cohort_report_artifact(
 
 
 def inspect_cohort_status(
-    manifest: CohortManifest, plan: CohortPlan | None = None
+    manifest: CohortManifest,
+    plan: CohortPlan | None = None,
+    *,
+    opening_book: OpeningBook | None = None,
 ) -> CohortStatus:
     plan = plan or build_cohort_plan(manifest)
     if plan.manifest_id != manifest.manifest_id:
         raise CohortError("cohort plan does not belong to the manifest")
     statuses: list[CohortPlayerStatus] = []
     player_by_username = {item.username: item for item in manifest.players}
+    profile_book = opening_book
     for player_plan in plan.players:
         player = player_by_username[player_plan.username]
         windows: list[CohortWindowStatus] = []
@@ -1714,6 +2177,11 @@ def inspect_cohort_status(
         report_state = "blocked"
         report_id: str | None = None
         report_path: Path | None = None
+        profile_state = "blocked"
+        profile_reason = "derived_evidence_required_for_profile"
+        profile_artifact_id: str | None = None
+        profile_artifact_path: Path | None = None
+        profile_counts: CohortProfileCounts | None = None
         if not all_complete:
             state = "performance_ready"
             reason_codes = ("performance_resume_required",)
@@ -1746,6 +2214,37 @@ def inspect_cohort_status(
                 report_id, report_path, report_mapping = _player_report_artifact(
                     manifest, player, player_plan, run_ids
                 )
+                try:
+                    if profile_book is None:
+                        profile_book = load_bundled_lichess_openings()
+                    if profile_book.corpus_id != manifest.analysis.opening_corpus_id:
+                        raise CohortError("opening corpus differs from frozen manifest")
+                    (
+                        profile_artifact_id,
+                        profile_artifact_path,
+                        profile_rendered,
+                        profile_counts,
+                    ) = _player_profile_artifact(
+                        manifest,
+                        player,
+                        player_plan,
+                        run_ids,
+                        profile_book,
+                    )
+                except Exception:
+                    profile_state = "error"
+                    profile_reason = "profile_evidence_verification_failed"
+                else:
+                    if _existing_artifact_bytes_are_exact(
+                        profile_artifact_path,
+                        profile_rendered,
+                        maximum=MAX_COHORT_PROFILE_OUTPUT_BYTES,
+                    ):
+                        profile_state = "complete"
+                        profile_reason = "profile_evidence_complete"
+                    else:
+                        profile_state = "ready"
+                        profile_reason = "profile_evidence_output_required"
                 report_complete = _existing_artifact_is_exact(
                     report_path, report_mapping
                 )
@@ -1777,6 +2276,11 @@ def inspect_cohort_status(
                 reason_codes=reason_codes,
                 report_id=report_id,
                 report_path=report_path,
+                profile_state=profile_state,
+                profile_reason=profile_reason,
+                profile_artifact_id=profile_artifact_id,
+                profile_artifact_path=profile_artifact_path,
+                profile_counts=profile_counts,
             )
         )
     report_state = "blocked"
@@ -1793,6 +2297,21 @@ def inspect_cohort_status(
         else:
             report_state = "ready"
             report_reason = "cohort_report_output_required"
+    profile_counts = _aggregate_profile_counts(statuses)
+    if any(item.profile_state == "error" for item in statuses):
+        profile_state = "error"
+        profile_reason = "player_profile_evidence_verification_failed"
+    elif statuses and all(item.profile_state == "complete" for item in statuses):
+        profile_state = "complete"
+        profile_reason = "player_profile_evidence_complete"
+    elif statuses and all(
+        item.profile_state in {"ready", "complete"} for item in statuses
+    ):
+        profile_state = "ready"
+        profile_reason = "player_profile_evidence_outputs_required"
+    else:
+        profile_state = "blocked"
+        profile_reason = "player_derived_evidence_required_for_profiles"
     return CohortStatus(
         manifest_id=manifest.manifest_id,
         plan_id=plan.plan_id,
@@ -1801,6 +2320,9 @@ def inspect_cohort_status(
         report_reason=report_reason,
         report_id=report_id,
         report_path=report_path,
+        profile_state=profile_state,
+        profile_reason=profile_reason,
+        profile_counts=profile_counts,
     )
 
 
@@ -1822,6 +2344,7 @@ class CohortExecutionPermissions:
     allow_engine_writes: bool = False
     allow_derived_writes: bool = False
     allow_output_writes: bool = False
+    allow_profile_writes: bool = False
 
     def __post_init__(self) -> None:
         if any(
@@ -1830,6 +2353,7 @@ class CohortExecutionPermissions:
                 self.allow_engine_writes,
                 self.allow_derived_writes,
                 self.allow_output_writes,
+                self.allow_profile_writes,
             )
         ):
             raise CohortError("cohort permissions must be booleans")
@@ -1850,6 +2374,11 @@ class CohortPlayerExecution:
     derived_existing_games: int
     report_id: str | None
     report_path: Path | None
+    profile_state: str
+    profile_reason: str
+    profile_artifact_id: str | None
+    profile_artifact_path: Path | None
+    profile_counts: CohortProfileCounts | None
 
     def to_mapping(self) -> dict[str, object]:
         return {
@@ -1867,6 +2396,21 @@ class CohortPlayerExecution:
             ],
             "report_id": self.report_id,
             "report_path": str(self.report_path) if self.report_path else None,
+            "profile": {
+                "artifact_id": self.profile_artifact_id,
+                "artifact_path": (
+                    str(self.profile_artifact_path)
+                    if self.profile_artifact_path
+                    else None
+                ),
+                "counts": (
+                    self.profile_counts.to_mapping()
+                    if self.profile_counts is not None
+                    else None
+                ),
+                "reason_code": self.profile_reason,
+                "state": self.profile_state,
+            },
             "run_ids": list(self.run_ids),
             "username": self.username,
         }
@@ -1915,12 +2459,32 @@ def _default_engine_factory(
     )
 
 
-def _write_json_artifact(path: Path, mapping: Mapping[str, object]) -> int:
-    raw = _artifact_bytes(mapping)
-    if _existing_artifact_is_exact(path, mapping):
+def _write_json_artifact(
+    path: Path,
+    mapping: Mapping[str, object],
+    *,
+    maximum: int = MAX_COHORT_OUTPUT_BYTES,
+) -> int:
+    raw = _artifact_bytes(mapping, maximum=maximum)
+    if _existing_artifact_is_exact(path, mapping, maximum=maximum):
         return 0
-    _write_exclusive(path, raw, maximum=MAX_COHORT_OUTPUT_BYTES)
+    _write_exclusive(path, raw, maximum=maximum)
     return len(raw)
+
+
+def _write_profile_artifact(path: Path, rendered: bytes) -> int:
+    if _existing_artifact_bytes_are_exact(
+        path,
+        rendered,
+        maximum=MAX_COHORT_PROFILE_OUTPUT_BYTES,
+    ):
+        return 0
+    _write_exclusive(
+        path,
+        rendered,
+        maximum=MAX_COHORT_PROFILE_OUTPUT_BYTES,
+    )
+    return len(rendered)
 
 
 def execute_cohort(
@@ -1936,13 +2500,16 @@ def execute_cohort(
 
     _verify_frozen_manifest(frozen_manifest_path, manifest)
     plan = build_cohort_plan(manifest)
-    initial_status = inspect_cohort_status(manifest, plan)
+    initial_status = inspect_cohort_status(
+        manifest, plan, opening_book=opening_book
+    )
     _require_projected_run_capacity(manifest, initial_status)
     has_write_permission = any(
         (
             permissions.allow_engine_writes,
             permissions.allow_derived_writes,
             permissions.allow_output_writes,
+            permissions.allow_profile_writes,
         )
     )
     if not has_write_permission:
@@ -1959,6 +2526,11 @@ def execute_cohort(
                     derived_existing_games=0,
                     report_id=item.report_id,
                     report_path=item.report_path,
+                    profile_state=item.profile_state,
+                    profile_reason=item.profile_reason,
+                    profile_artifact_id=item.profile_artifact_id,
+                    profile_artifact_path=item.profile_artifact_path,
+                    profile_counts=item.profile_counts,
                 )
                 for item in initial_status.players
             ),
@@ -1972,7 +2544,7 @@ def execute_cohort(
         raise CohortError("opening corpus differs from frozen manifest")
     if DEFAULT_MOVE_VOCABULARY.vocabulary_id != manifest.analysis.move_vocabulary_id:
         raise CohortError("move vocabulary differs from frozen manifest")
-    if permissions.allow_output_writes:
+    if permissions.allow_output_writes or permissions.allow_profile_writes:
         _require_direct_parents(
             manifest.output_directory / ".cohort-output-preflight"
         )
@@ -2027,11 +2599,19 @@ def execute_cohort(
                     )
                     performance_results[player.username].append(result)
 
-    after_performance = inspect_cohort_status(manifest, plan)
+    after_performance = inspect_cohort_status(
+        manifest, plan, opening_book=book
+    )
     _require_projected_run_capacity(manifest, after_performance)
     if any(item.performance_state != "complete" for item in after_performance.players):
-        if permissions.allow_derived_writes or permissions.allow_output_writes:
-            raise CohortError("derived/output writes require complete performance coverage")
+        if (
+            permissions.allow_derived_writes
+            or permissions.allow_output_writes
+            or permissions.allow_profile_writes
+        ):
+            raise CohortError(
+                "derived/output/profile writes require complete performance coverage"
+            )
         return CohortExecutionResult(
             manifest_id=manifest.manifest_id,
             plan_id=plan.plan_id,
@@ -2045,6 +2625,11 @@ def execute_cohort(
                     derived_existing_games=0,
                     report_id=None,
                     report_path=None,
+                    profile_state=item.profile_state,
+                    profile_reason=item.profile_reason,
+                    profile_artifact_id=item.profile_artifact_id,
+                    profile_artifact_path=item.profile_artifact_path,
+                    profile_counts=item.profile_counts,
                 )
                 for item in after_performance.players
             ),
@@ -2098,6 +2683,8 @@ def execute_cohort(
         )
         report_id: str | None = None
         report_path: Path | None = None
+        profile_artifact_id: str | None = None
+        profile_artifact_path: Path | None = None
         if permissions.allow_output_writes and derived_available:
             player_plan = next(
                 item for item in plan.players if item.username == player.username
@@ -2109,6 +2696,26 @@ def execute_cohort(
                 run_ids,
             )
             _write_json_artifact(report_path, report_mapping)
+        if permissions.allow_profile_writes and derived_available:
+            player_plan = next(
+                item for item in plan.players if item.username == player.username
+            )
+            (
+                profile_artifact_id,
+                profile_artifact_path,
+                profile_rendered,
+                _profile_counts,
+            ) = _player_profile_artifact(
+                manifest,
+                player,
+                player_plan,
+                run_ids,
+                book,
+            )
+            _write_profile_artifact(
+                profile_artifact_path,
+                profile_rendered,
+            )
         executions.append(
             CohortPlayerExecution(
                 username=player.username,
@@ -2118,13 +2725,20 @@ def execute_cohort(
                 derived_existing_games=existing_games,
                 report_id=report_id,
                 report_path=report_path,
+                profile_state=player_status.profile_state,
+                profile_reason=player_status.profile_reason,
+                profile_artifact_id=profile_artifact_id,
+                profile_artifact_path=profile_artifact_path,
+                profile_counts=player_status.profile_counts,
             )
         )
 
     final_report_id: str | None = None
     final_report_path: Path | None = None
     if permissions.allow_output_writes:
-        player_report_status = inspect_cohort_status(manifest, plan)
+        player_report_status = inspect_cohort_status(
+            manifest, plan, opening_book=book
+        )
         if all(
             item.report_state == "complete"
             for item in player_report_status.players
@@ -2139,7 +2753,9 @@ def execute_cohort(
                 player_report_status.players,
             )
             _write_json_artifact(final_report_path, final_report_mapping)
-    final_status = inspect_cohort_status(manifest, plan)
+    final_status = inspect_cohort_status(
+        manifest, plan, opening_book=book
+    )
     if final_status.report_state == "complete":
         final_report_id = final_status.report_id
         final_report_path = final_status.report_path
@@ -2153,6 +2769,15 @@ def execute_cohort(
             derived_existing_games=item.derived_existing_games,
             report_id=final_player_status[item.username].report_id,
             report_path=final_player_status[item.username].report_path,
+            profile_state=final_player_status[item.username].profile_state,
+            profile_reason=final_player_status[item.username].profile_reason,
+            profile_artifact_id=(
+                final_player_status[item.username].profile_artifact_id
+            ),
+            profile_artifact_path=(
+                final_player_status[item.username].profile_artifact_path
+            ),
+            profile_counts=final_player_status[item.username].profile_counts,
         )
         for item in executions
     ]
@@ -2170,6 +2795,7 @@ def execute_cohort(
 __all__ = [
     "COHORT_MANIFEST_VERSION",
     "COHORT_REPORT_VERSION",
+    "MAX_COHORT_PROFILE_OUTPUT_BYTES",
     "CohortAnalysis",
     "CohortBatchWindow",
     "CohortEngine",
@@ -2182,6 +2808,7 @@ __all__ = [
     "CohortPlayerPlan",
     "CohortSource",
     "CohortStatus",
+    "build_cohort_player_profile_evidence",
     "build_cohort_plan",
     "build_cohort_manifest_from_resolved_sources",
     "execute_cohort",

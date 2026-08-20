@@ -96,6 +96,9 @@ PROFILE_ADAPTER_CONTRACT_VERSION = "persisted-evidence-player-profile-adapter-v1
 PROFILE_METRIC_DEFINITION_VERSION = "stockfish-player-profile-metric-v1"
 PROFILE_OPENING_PATH_POLICY_VERSION = "exact-classified-position-record-path-v1"
 PROFILE_AVAILABILITY_POLICY_VERSION = "all-postgame-inputs-observed-v1"
+PROFILE_RATED_PARTITION_CONTRACT_VERSION = "fully-verified-game-rated-partition-v2"
+PROFILE_RATED_INCLUDED_STATUS = "included-rated-status-match"
+PROFILE_RATED_EXCLUDED_STATUS = "excluded-rated-status-mismatch"
 PROFILE_SOURCE_AUTHORITY_ID = semantic_id(
     "profile-source-authority-v1",
     {
@@ -119,6 +122,8 @@ _ENGINE_ID_RE = re.compile(r"^performance-engine-config-v1:[0-9a-f]{64}$")
 _MOVE_VOCABULARY_ID_RE = re.compile(r"^move-vocabulary-v1:[0-9a-f]{64}$")
 _OPENING_CORPUS_ID_RE = re.compile(r"^opening-corpus-v1:[0-9a-f]{64}$")
 _GAME_ID_RE = re.compile(r"^chesscom-game-v1:[0-9a-f]{64}$")
+_SELECTION_ID_RE = re.compile(r"^profile-adapter-selection-v1:[0-9a-f]{64}$")
+_REPORT_ID_RE = re.compile(r"^descriptive-analysis-report-v1:[0-9a-f]{64}$")
 
 _BUCKETS = (
     "board-opening",
@@ -167,6 +172,12 @@ def _positive_int(value: object, field_name: str, maximum: int) -> int:
 def _exact_id(value: object, field_name: str, pattern: re.Pattern[str]) -> str:
     if not isinstance(value, str) or pattern.fullmatch(value) is None:
         raise ProfileAdapterError(f"{field_name} is malformed")
+    return value
+
+
+def _nonnegative_int(value: object, field_name: str, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= maximum:
+        raise ProfileAdapterError(f"{field_name} must be an integer from 0 to {maximum}")
     return value
 
 
@@ -264,6 +275,210 @@ class ProfileAdapterSelection:
                 "tracked_username": self.tracked_username,
             },
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileGameRatedPartitionEntry:
+    """One verified game and its deterministic rated-context admission decision."""
+
+    source_run_id: str
+    source_game_id: str
+    source_game_fingerprint: str
+    verified_lineage_id: str
+    rated: bool
+    expected_rated: bool
+    decision_status: str
+
+    def __post_init__(self) -> None:
+        _exact_id(self.source_run_id, "source_run_id", _RUN_ID_RE)
+        _exact_id(self.source_game_id, "source_game_id", _GAME_ID_RE)
+        if not isinstance(self.source_game_fingerprint, str) or re.fullmatch(
+            r"[0-9a-f]{64}", self.source_game_fingerprint
+        ) is None:
+            raise ProfileAdapterError("source_game_fingerprint is malformed")
+        if not isinstance(self.verified_lineage_id, str) or re.fullmatch(
+            r"profile-evidence-lineage-v1:[0-9a-f]{64}", self.verified_lineage_id
+        ) is None:
+            raise ProfileAdapterError("verified_lineage_id is malformed")
+        if type(self.rated) is not bool or type(self.expected_rated) is not bool:
+            raise ProfileAdapterError("rated partition statuses must be boolean")
+        expected_status = (
+            PROFILE_RATED_INCLUDED_STATUS
+            if self.rated is self.expected_rated
+            else PROFILE_RATED_EXCLUDED_STATUS
+        )
+        if self.decision_status != expected_status:
+            raise ProfileAdapterError(
+                "rated partition decision disagrees with the verified game status"
+            )
+
+    @property
+    def included(self) -> bool:
+        return self.decision_status == PROFILE_RATED_INCLUDED_STATUS
+
+    @property
+    def entry_id(self) -> str:
+        return semantic_id(
+            "profile-rated-partition-entry-v2",
+            {
+                "contract_version": PROFILE_RATED_PARTITION_CONTRACT_VERSION,
+                "decision_status": self.decision_status,
+                "expected_rated": self.expected_rated,
+                "rated": self.rated,
+                "source_game_fingerprint": self.source_game_fingerprint,
+                "source_game_id": self.source_game_id,
+                "source_run_id": self.source_run_id,
+                "verified_lineage_id": self.verified_lineage_id,
+            },
+        )
+
+    def to_mapping(self) -> dict[str, object]:
+        """Return the complete deterministic JSON-compatible public record."""
+
+        return {
+            "contract_version": PROFILE_RATED_PARTITION_CONTRACT_VERSION,
+            "decision_status": self.decision_status,
+            "entry_id": self.entry_id,
+            "expected_rated": self.expected_rated,
+            "included": self.included,
+            "rated": self.rated,
+            "source_game_fingerprint": self.source_game_fingerprint,
+            "source_game_id": self.source_game_id,
+            "source_run_id": self.source_run_id,
+            "verified_lineage_id": self.verified_lineage_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileGameRatedPartition:
+    """Complete immutable include/exclude ledger for one verified run selection."""
+
+    contract_version: str
+    selection_id: str
+    verification_report_id: str
+    source_run_ids: tuple[str, ...]
+    expected_rated: bool
+    verified_game_count: int
+    included_game_count: int
+    excluded_game_count: int
+    entries: tuple[ProfileGameRatedPartitionEntry, ...]
+
+    def __post_init__(self) -> None:
+        if self.contract_version != PROFILE_RATED_PARTITION_CONTRACT_VERSION:
+            raise ProfileAdapterError("rated partition contract is unsupported")
+        _exact_id(self.selection_id, "selection_id", _SELECTION_ID_RE)
+        _exact_id(
+            self.verification_report_id,
+            "verification_report_id",
+            _REPORT_ID_RE,
+        )
+        if type(self.source_run_ids) is not tuple or not self.source_run_ids:
+            raise ProfileAdapterError("rated partition source_run_ids must be non-empty")
+        if (
+            any(
+                not isinstance(item, str) or _RUN_ID_RE.fullmatch(item) is None
+                for item in self.source_run_ids
+            )
+            or tuple(sorted(self.source_run_ids)) != self.source_run_ids
+            or len(set(self.source_run_ids)) != len(self.source_run_ids)
+        ):
+            raise ProfileAdapterError(
+                "rated partition source_run_ids must be canonical, unique, and exact"
+            )
+        if type(self.expected_rated) is not bool:
+            raise ProfileAdapterError("rated partition expected_rated must be boolean")
+        _positive_int(
+            self.verified_game_count,
+            "verified_game_count",
+            MAX_PROFILE_ADAPTER_GAMES,
+        )
+        _nonnegative_int(
+            self.included_game_count,
+            "included_game_count",
+            MAX_PROFILE_ADAPTER_GAMES,
+        )
+        _nonnegative_int(
+            self.excluded_game_count,
+            "excluded_game_count",
+            MAX_PROFILE_ADAPTER_GAMES,
+        )
+        if type(self.entries) is not tuple or any(
+            not isinstance(item, ProfileGameRatedPartitionEntry) for item in self.entries
+        ):
+            raise ProfileAdapterError("rated partition entries must be an immutable tuple")
+        expected_order = tuple(
+            sorted(self.entries, key=lambda item: (item.source_run_id, item.source_game_id))
+        )
+        if not self.entries or self.entries != expected_order:
+            raise ProfileAdapterError("rated partition entries are not in canonical order")
+        keys = tuple((item.source_run_id, item.source_game_id) for item in self.entries)
+        game_ids = tuple(item.source_game_id for item in self.entries)
+        if len(set(keys)) != len(keys) or len(set(game_ids)) != len(game_ids):
+            raise ProfileAdapterError("rated partition repeats a verified game")
+        if (
+            any(
+                item.source_run_id not in self.source_run_ids
+                or item.expected_rated is not self.expected_rated
+                for item in self.entries
+            )
+            or {item.source_run_id for item in self.entries} != set(self.source_run_ids)
+        ):
+            raise ProfileAdapterError("rated partition differs from its exact run selection")
+        included = sum(item.included for item in self.entries)
+        excluded = len(self.entries) - included
+        if (
+            self.verified_game_count != len(self.entries)
+            or self.included_game_count != included
+            or self.excluded_game_count != excluded
+            or self.verified_game_count
+            != self.included_game_count + self.excluded_game_count
+        ):
+            raise ProfileAdapterError("rated partition counts differ from its exact entries")
+
+    @property
+    def included_game_ids(self) -> tuple[str, ...]:
+        return tuple(item.source_game_id for item in self.entries if item.included)
+
+    @property
+    def excluded_game_ids(self) -> tuple[str, ...]:
+        return tuple(item.source_game_id for item in self.entries if not item.included)
+
+    @property
+    def partition_id(self) -> str:
+        return semantic_id(
+            "profile-game-rated-partition-v2",
+            {
+                "contract_version": self.contract_version,
+                "entry_ids": [item.entry_id for item in self.entries],
+                "excluded_game_count": self.excluded_game_count,
+                "excluded_game_ids": list(self.excluded_game_ids),
+                "expected_rated": self.expected_rated,
+                "included_game_count": self.included_game_count,
+                "included_game_ids": list(self.included_game_ids),
+                "selection_id": self.selection_id,
+                "source_run_ids": list(self.source_run_ids),
+                "verification_report_id": self.verification_report_id,
+                "verified_game_count": self.verified_game_count,
+            },
+        )
+
+    def to_mapping(self) -> dict[str, object]:
+        """Return the exact partition as a deterministic artifact payload."""
+
+        return {
+            "contract_version": self.contract_version,
+            "entries": [item.to_mapping() for item in self.entries],
+            "excluded_game_count": self.excluded_game_count,
+            "excluded_game_ids": list(self.excluded_game_ids),
+            "expected_rated": self.expected_rated,
+            "included_game_count": self.included_game_count,
+            "included_game_ids": list(self.included_game_ids),
+            "partition_id": self.partition_id,
+            "selection_id": self.selection_id,
+            "source_run_ids": list(self.source_run_ids),
+            "verification_report_id": self.verification_report_id,
+            "verified_game_count": self.verified_game_count,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -649,6 +864,8 @@ class ProfileObservationBatch:
     selection: ProfileAdapterSelection
     bounds: ProfileAdapterBounds
     vocabulary: ProfileMetricVocabulary
+    rated_partition: ProfileGameRatedPartition
+    verified_lineage: tuple[ProfileEvidenceLineage, ...]
     lineage: tuple[ProfileEvidenceLineage, ...]
     observations: tuple[PlayerProfileObservation, ...]
 
@@ -659,18 +876,41 @@ class ProfileObservationBatch:
             raise ProfileAdapterError("batch bounds are invalid")
         if not isinstance(self.vocabulary, ProfileMetricVocabulary):
             raise ProfileAdapterError("batch vocabulary is invalid")
+        if not isinstance(self.rated_partition, ProfileGameRatedPartition):
+            raise ProfileAdapterError("batch rated partition is invalid")
         if self.vocabulary.engine_config_id != self.selection.expected_engine_config_id or (
             self.vocabulary.move_vocabulary_id != self.selection.move_vocabulary_id
             or self.vocabulary.opening_corpus_id != self.selection.opening_corpus_id
         ):
             raise ProfileAdapterError("batch vocabulary differs from its exact selection")
-        if type(self.lineage) is not tuple or type(self.observations) is not tuple:
+        if (
+            self.rated_partition.selection_id != self.selection.selection_id
+            or self.rated_partition.source_run_ids != self.selection.source_run_ids
+            or self.rated_partition.expected_rated is not self.selection.expected_rated
+        ):
+            raise ProfileAdapterError("batch rated partition differs from its selection")
+        if (
+            type(self.verified_lineage) is not tuple
+            or type(self.lineage) is not tuple
+            or type(self.observations) is not tuple
+        ):
             raise ProfileAdapterError("batch rows must be immutable tuples")
-        if not self.lineage or len(self.lineage) != len(self.observations):
+        if len(self.verified_lineage) != self.rated_partition.verified_game_count:
+            raise ProfileAdapterError(
+                "batch verified lineage count differs from its rated partition"
+            )
+        if len(self.lineage) != len(self.observations):
             raise ProfileAdapterError("batch must contain one lineage per observation")
+        if len(self.lineage) != self.rated_partition.included_game_count:
+            raise ProfileAdapterError(
+                "batch admitted lineage count differs from its rated partition"
+            )
         if len(self.observations) > self.bounds.max_games:
             raise ProfileAdapterError("batch observations exceed the embedded bound")
-        if any(not isinstance(item, ProfileEvidenceLineage) for item in self.lineage):
+        if any(
+            not isinstance(item, ProfileEvidenceLineage)
+            for item in (*self.verified_lineage, *self.lineage)
+        ):
             raise ProfileAdapterError("batch lineage contains an invalid row")
         if any(not isinstance(item, PlayerProfileObservation) for item in self.observations):
             raise ProfileAdapterError("batch observations contain an invalid row")
@@ -682,20 +922,67 @@ class ProfileObservationBatch:
         )
         if self.observations != expected_order:
             raise ProfileAdapterError("batch observations are not chronological")
+        verified_by_game = {
+            item.source_game_id: item for item in self.verified_lineage
+        }
+        if (
+            len(verified_by_game) != len(self.verified_lineage)
+            or tuple(
+                sorted(self.verified_lineage, key=lambda item: item.source_game_id)
+            )
+            != self.verified_lineage
+            or {item.source_run_id for item in self.verified_lineage}
+            != set(self.selection.source_run_ids)
+        ):
+            raise ProfileAdapterError(
+                "batch verified lineage is not the exact canonical run selection"
+            )
         lineage_by_game = {item.source_game_id: item for item in self.lineage}
         if len(lineage_by_game) != len(self.lineage):
             raise ProfileAdapterError("batch lineage repeats a source game")
         if tuple(sorted(self.lineage, key=lambda item: item.source_game_id)) != self.lineage:
             raise ProfileAdapterError("batch lineage is not in canonical game order")
+        partition_by_game = {
+            item.source_game_id: item for item in self.rated_partition.entries
+        }
+        if set(verified_by_game) != set(partition_by_game) or any(
+            partition_by_game[game_id].source_run_id != row.source_run_id
+            or partition_by_game[game_id].source_game_fingerprint
+            != row.source_game_fingerprint
+            or partition_by_game[game_id].verified_lineage_id != row.lineage_id
+            for game_id, row in verified_by_game.items()
+        ):
+            raise ProfileAdapterError(
+                "batch rated partition does not cover its complete verified lineage"
+            )
+        included_game_ids = {
+            item.source_game_id
+            for item in self.rated_partition.entries
+            if item.included
+        }
+        if set(lineage_by_game) != included_game_ids:
+            raise ProfileAdapterError(
+                "batch lineage does not equal the rated partition inclusion set"
+            )
+        if any(
+            verified_by_game[game_id] != row
+            for game_id, row in lineage_by_game.items()
+        ):
+            raise ProfileAdapterError(
+                "batch admitted lineage differs from its verified lineage"
+            )
         if any(
             item.source_run_id not in self.selection.source_run_ids
             or item.engine_config_id != self.selection.expected_engine_config_id
             or item.move_vocabulary_id != self.selection.move_vocabulary_id
             or item.opening_corpus_id != self.selection.opening_corpus_id
             or item.metric_vocabulary_id != self.vocabulary.metric_vocabulary_id
+            or partition_by_game[item.source_game_id].source_run_id != item.source_run_id
+            or partition_by_game[item.source_game_id].source_game_fingerprint
+            != item.source_game_fingerprint
+            or partition_by_game[item.source_game_id].verified_lineage_id
+            != item.lineage_id
             for item in self.lineage
-        ) or {item.source_run_id for item in self.lineage} != set(
-            self.selection.source_run_ids
         ):
             raise ProfileAdapterError("batch lineage differs from its exact selection")
         lineage_by_event = {
@@ -758,7 +1045,11 @@ class ProfileObservationBatch:
                 },
                 "lineage_ids": [item.lineage_id for item in self.lineage],
                 "observation_ids": [item.observation_id for item in self.observations],
+                "rated_partition_id": self.rated_partition.partition_id,
                 "selection_id": self.selection.selection_id,
+                "verified_lineage_ids": [
+                    item.lineage_id for item in self.verified_lineage
+                ],
                 "vocabulary_id": self.vocabulary.metric_vocabulary_id,
             },
         )
@@ -1548,8 +1839,22 @@ def read_player_profile_observations(
         move_vocabulary_id=selection.move_vocabulary_id,
         opening_corpus_id=selection.opening_corpus_id,
     )
-    lineages: list[ProfileEvidenceLineage] = []
-    observations: list[PlayerProfileObservation] = []
+
+    # Verify the entire selected evidence set before applying the rated-context
+    # partition.  In particular, an excluded game is never allowed to bypass
+    # cross-layer replay, exact-book, digest, or semantic-identity checks.
+    verified: list[
+        tuple[
+            tuple[str, str],
+            datetime,
+            PerformanceGameAnalysis,
+            MoveGameEvidence,
+            GameClassificationEvidence,
+            ProfileEvidenceLineage,
+            ProfileGameRatedPartitionEntry,
+        ]
+    ] = []
+    seen_game_ids: set[str] = set()
     for key in sorted(performance):
         recorded_at, analysis = performance[key]
         move, classification = derived[key]
@@ -1562,8 +1867,11 @@ def read_player_profile_observations(
             report_lineage=admitted,
             selection=selection,
         )
-        if analysis.game.rated is not selection.expected_rated:
-            raise ProfileAdapterError("selected game rated status differs from selection")
+        if key[1] in seen_game_ids:
+            raise ProfileAdapterError(
+                "performance selection repeats a source game across runs"
+            )
+        seen_game_ids.add(key[1])
         lineage = ProfileEvidenceLineage(
             source_run_id=key[0],
             engine_config_id=selection.expected_engine_config_id,
@@ -1593,6 +1901,42 @@ def read_player_profile_observations(
                 classification.derived_at_utc,
             ),
         )
+        entry = ProfileGameRatedPartitionEntry(
+            source_run_id=key[0],
+            source_game_id=key[1],
+            source_game_fingerprint=move.source_game_fingerprint,
+            verified_lineage_id=lineage.lineage_id,
+            rated=analysis.game.rated,
+            expected_rated=selection.expected_rated,
+            decision_status=(
+                PROFILE_RATED_INCLUDED_STATUS
+                if analysis.game.rated is selection.expected_rated
+                else PROFILE_RATED_EXCLUDED_STATUS
+            ),
+        )
+        verified.append(
+            (key, recorded_at, analysis, move, classification, lineage, entry)
+        )
+
+    partition_entries = tuple(item[6] for item in verified)
+    included_count = sum(item.included for item in partition_entries)
+    rated_partition = ProfileGameRatedPartition(
+        contract_version=PROFILE_RATED_PARTITION_CONTRACT_VERSION,
+        selection_id=selection.selection_id,
+        verification_report_id=report.report_id,
+        source_run_ids=selection.source_run_ids,
+        expected_rated=selection.expected_rated,
+        verified_game_count=len(partition_entries),
+        included_game_count=included_count,
+        excluded_game_count=len(partition_entries) - included_count,
+        entries=partition_entries,
+    )
+
+    lineages: list[ProfileEvidenceLineage] = []
+    observations: list[PlayerProfileObservation] = []
+    for key, recorded_at, analysis, move, classification, lineage, entry in verified:
+        if not entry.included:
+            continue
         lineages.append(lineage)
         observations.append(
             _observation(
@@ -1609,6 +1953,10 @@ def read_player_profile_observations(
         selection=selection,
         bounds=bounds,
         vocabulary=vocabulary,
+        rated_partition=rated_partition,
+        verified_lineage=tuple(
+            sorted((item[5] for item in verified), key=lambda item: item.source_game_id)
+        ),
         lineage=tuple(sorted(lineages, key=lambda item: item.source_game_id)),
         observations=tuple(
             sorted(
@@ -1626,11 +1974,16 @@ __all__ = [
     "PROFILE_COMPETITION_CONTEXT_ID",
     "PROFILE_METRIC_DEFINITION_VERSION",
     "PROFILE_OPENING_PATH_POLICY_VERSION",
+    "PROFILE_RATED_EXCLUDED_STATUS",
+    "PROFILE_RATED_INCLUDED_STATUS",
+    "PROFILE_RATED_PARTITION_CONTRACT_VERSION",
     "PROFILE_SOURCE_AUTHORITY_ID",
     "ProfileAdapterBounds",
     "ProfileAdapterError",
     "ProfileAdapterSelection",
     "ProfileEvidenceLineage",
+    "ProfileGameRatedPartition",
+    "ProfileGameRatedPartitionEntry",
     "ProfileMetricVocabulary",
     "ProfileObservationBatch",
     "build_profile_metric_vocabulary",

@@ -31,6 +31,7 @@ from probability_lab.player_profiles import (
     RatingEvidence,
     compile_player_profile,
 )
+from test_matchup_calibration import _synthetic_fit
 
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -62,7 +63,14 @@ def _opening(
     )
 
 
-def _rating(subject: str, evidence_scope: str, at: datetime, value: float = 1500.0) -> RatingEvidence:
+def _rating(
+    subject: str,
+    evidence_scope: str,
+    at: datetime,
+    value: float = 1500.0,
+    *,
+    normalized_control_id: str = "blitz",
+) -> RatingEvidence:
     return RatingEvidence(
         subject_player_id=subject,
         value=value,
@@ -70,6 +78,8 @@ def _rating(subject: str, evidence_scope: str, at: datetime, value: float = 1500
         source_authority_id=RATING_AUTHORITY,
         rating_pool_id=RATING_POOL,
         competition_context_id=RATING_CONTEXT,
+        normalized_control_policy_id=NORMALIZED_CONTROL_POLICY,
+        normalized_control_id=normalized_control_id,
         as_of_utc=at - timedelta(minutes=1),
     )
 
@@ -116,29 +126,18 @@ def _score_config(
     cap: float = 1.5,
     profile_config: PlayerProfileConfig | None = None,
     max_work: int = 250_000,
+    normalized_control_id: str = "blitz",
 ) -> MatchupScoringConfig:
     profile = profile_config or _profile_config()
-    return MatchupScoringConfig(
-        calibration_id="frozen-development-fit-2026-01",
-        expected_profile_config_id=profile.config_id,
-        expected_metric_vocabulary_id=profile.metric_vocabulary_id,
-        expected_source_authority_id=profile.source_authority_id,
-        expected_environment=profile.environment,
-        expected_competition_context_id=profile.competition_context_id,
-        expected_rated=profile.rated,
-        expected_normalized_control_policy_id=profile.normalized_control_policy_id,
-        expected_rating_authority_id=profile.rating_authority_id,
-        expected_rating_pool_id=profile.rating_pool_id,
-        expected_rating_context_id=profile.rating_context_id,
-        expected_opening_vocabulary_id=profile.opening_vocabulary_id,
-        expected_opening_corpus_id=profile.opening_corpus_id,
-        expected_opening_classifier_id=profile.opening_classifier_id,
-        metric_logit_scales=scales or {"rating_residual": 2.0},
-        opening_match_policy=EXACT_TERMINAL_POLICY,
+    _, calibration = _synthetic_fit(
+        profile,
+        scales=scales or {"rating_residual": 2.0},
         opening_prior_strength=opening_prior,
         max_abs_logit_adjustment=cap,
         max_scoring_work=max_work,
+        normalized_control_id=normalized_control_id,
     )
+    return MatchupScoringConfig(calibration=calibration)
 
 
 def _history(
@@ -194,8 +193,18 @@ def _history(
                     if opening_status is not OpeningStatus.CLASSIFIED
                     else None,
                 ),
-                player_rating_evidence=_rating(player, event_id, start),
-                opponent_rating_evidence=_rating(opponent, event_id, start),
+                player_rating_evidence=_rating(
+                    player,
+                    event_id,
+                    start,
+                    normalized_control_id=normalized_control_id,
+                ),
+                opponent_rating_evidence=_rating(
+                    opponent,
+                    event_id,
+                    start,
+                    normalized_control_id=normalized_control_id,
+                ),
                 measurements=measurements,
             )
         )
@@ -211,8 +220,18 @@ def _profiles(
 ):
     profile_config = config or _profile_config()
     target_opening = _opening(status=OpeningStatus.MISSING, reason="pregame-unavailable")
-    rating_a = _rating("player-a", "target-event:match-1", TARGET_TIME)
-    rating_b = _rating("player-b", "target-event:match-1", TARGET_TIME)
+    rating_a = _rating(
+        "player-a",
+        "target-event:match-1",
+        TARGET_TIME,
+        normalized_control_id=normalized_control_id,
+    )
+    rating_b = _rating(
+        "player-b",
+        "target-event:match-1",
+        TARGET_TIME,
+        normalized_control_id=normalized_control_id,
+    )
     target_a = PlayerProfileTarget(
         target_id="match-1:a",
         event_id="target-event:match-1",
@@ -267,7 +286,14 @@ class MatchupScoringTests(unittest.TestCase):
             {"max_scoring_work": 0},
         ):
             with self.assertRaises(DomainValidationError):
-                replace(config, **forged)
+                replace(config.calibration.context, **forged)
+        with self.assertRaisesRegex(DomainValidationError, "fitted calibration artifact"):
+            MatchupScoringConfig(calibration=object())  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            MatchupScoringConfig(  # type: ignore[call-arg]
+                calibration_id="opaque-development-label",
+                metric_logit_scales={"rating_residual": 2.0},
+            )
         with self.assertRaises(DomainValidationError):
             rating_only_probabilities(1500.0, 1500.0, object())  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
@@ -281,7 +307,11 @@ class MatchupScoringTests(unittest.TestCase):
             history_b,
             normalized_control_id="rapid",
         )
-        score = score_player_matchup(profile_a, profile_b, _score_config())
+        score = score_player_matchup(
+            profile_a,
+            profile_b,
+            _score_config(normalized_control_id="rapid"),
+        )
         self.assertIsNot(score.baseline_probabilities, score.adjusted_probabilities)
         self.assertEqual(score.baseline_probabilities, score.adjusted_probabilities)
         self.assertEqual((), score.opening_paths)
@@ -317,7 +347,10 @@ class MatchupScoringTests(unittest.TestCase):
             set(contribution.side_a_observation_ids + contribution.side_b_observation_ids),
             set(score.audit.used_observation_ids),
         )
-        self.assertEqual("frozen-development-fit-2026-01", score.config.calibration_id)
+        self.assertEqual(
+            score.config.calibration.artifact_id,
+            score.config.calibration_id,
+        )
         self.assertEqual(EXACT_TERMINAL_POLICY, score.audit.opening_match_policy)
         self.assertEqual("target-event:match-1", score.event_id)
         self.assertEqual(
@@ -453,7 +486,7 @@ class MatchupScoringTests(unittest.TestCase):
             _history("player-b", 5, color=ProfileColor.BLACK, outcome=ProfileOutcome.LOSS),
         )
         disabled = score_player_matchup(winning_a, losing_b, _score_config(cap=0.0))
-        self.assertGreater(disabled.raw_logit_adjustment, 0.0)
+        self.assertEqual(0.0, disabled.raw_logit_adjustment)
         self.assertEqual(0.0, disabled.applied_logit_adjustment)
         self.assertEqual(disabled.baseline_probabilities, disabled.adjusted_probabilities)
         self.assertIsNot(disabled.baseline_probabilities, disabled.adjusted_probabilities)
@@ -467,7 +500,7 @@ class MatchupScoringTests(unittest.TestCase):
         score = score_player_matchup(
             profile_a,
             profile_b,
-            _score_config(scales={"rating_residual": 100.0}, cap=0.05),
+            _score_config(scales={"rating_residual": 2.0}, cap=0.05),
         )
         self.assertGreater(score.raw_logit_adjustment, 0.05)
         self.assertEqual(0.05, score.applied_logit_adjustment)
@@ -480,24 +513,16 @@ class MatchupScoringTests(unittest.TestCase):
             _history("player-a", 2, color=ProfileColor.WHITE, outcome=ProfileOutcome.WIN),
             _history("player-b", 2, color=ProfileColor.BLACK, outcome=ProfileOutcome.LOSS),
         )
-        with self.assertRaisesRegex(DomainValidationError, "not declared"):
-            score_player_matchup(
-                profile_a,
-                profile_b,
-                _score_config(scales={"invented_metric": 1.0}),
-            )
+        with self.assertRaisesRegex(DomainValidationError, "does not declare"):
+            _score_config(scales={"invented_metric": 1.0})
         wrong_target = replace(profile_b.target, event_id="target-event:other")
         wrong_profile = replace(profile_b, target=wrong_target)
         with self.assertRaisesRegex(DomainValidationError, "reciprocal"):
             score_player_matchup(profile_a, wrong_profile, _score_config())
-        with self.assertRaisesRegex(DomainValidationError, "opening corpus"):
-            score_player_matchup(
-                profile_a,
-                profile_b,
-                replace(
-                    _score_config(),
-                    expected_opening_corpus_id="opening-corpus:wrong-v1",
-                ),
+        with self.assertRaisesRegex(DomainValidationError, "opening_corpus_id"):
+            replace(
+                _score_config().calibration.context,
+                opening_corpus_id="opening corpus with spaces",
             )
         with self.assertRaisesRegex(DomainValidationError, "work"):
             score_player_matchup(
@@ -514,6 +539,30 @@ class MatchupScoringTests(unittest.TestCase):
                     as_of_utc=TARGET_TIME + timedelta(seconds=1),
                 ),
             )
+
+    def test_same_instant_rating_evidence_cannot_reach_a_score_or_audit(self) -> None:
+        profile_a, profile_b = _profiles(
+            _history("player-a", 2, color=ProfileColor.WHITE, outcome=ProfileOutcome.WIN),
+            _history("player-b", 2, color=ProfileColor.BLACK, outcome=ProfileOutcome.LOSS),
+        )
+        score = score_player_matchup(profile_a, profile_b, _score_config())
+        rating_a = score.audit.baseline_rating_evidence[0]
+        equal_rating_a = replace(rating_a, as_of_utc=TARGET_TIME)
+
+        with self.assertRaisesRegex(DomainValidationError, "pregame"):
+            replace(
+                score.audit,
+                baseline_rating_evidence=(
+                    equal_rating_a,
+                    score.audit.baseline_rating_evidence[1],
+                ),
+            )
+
+        # Simulate a corrupted in-memory graph that bypassed the public target
+        # constructor.  The scorer remains an independent strict-time guard.
+        object.__setattr__(rating_a, "as_of_utc", TARGET_TIME)
+        with self.assertRaisesRegex(DomainValidationError, "post-event provenance"):
+            score_player_matchup(profile_a, profile_b, _score_config())
 
     def test_deterministic_score_and_semantic_identity(self) -> None:
         history_a = _history("player-a", 6, color=ProfileColor.WHITE, outcome=ProfileOutcome.WIN)

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -10,9 +11,12 @@ import unittest
 from unittest.mock import patch
 
 from analysis_integration_support import opening_book_for_moves, tree_snapshot
+from probability_lab.analysis_pipeline import run_analysis_pipeline
 from probability_lab.canonical import semantic_id
 from probability_lab.descriptive_analysis import DescriptiveAnalysisError
 from probability_lab.move_evidence import MOVE_EVIDENCE_INSERT_GUARD_MIGRATION_ID
+from probability_lab.move_vocabulary import MoveVocabularyParameters
+from probability_lab.performance_evidence import run_performance_batch
 from probability_lab.performance_replay import read_persisted_performance_runs
 from probability_lab.domain import parse_utc_text, utc_text
 from probability_lab.player_profiles import (
@@ -31,6 +35,9 @@ from probability_lab import profile_adapter as profile_adapter_module
 from probability_lab.profile_adapter import (
     PROFILE_AVAILABILITY_POLICY_VERSION,
     PROFILE_COMPETITION_CONTEXT_ID,
+    PROFILE_RATED_EXCLUDED_STATUS,
+    PROFILE_RATED_INCLUDED_STATUS,
+    PROFILE_RATED_PARTITION_CONTRACT_VERSION,
     PROFILE_SOURCE_AUTHORITY_ID,
     ProfileAdapterBounds,
     ProfileAdapterError,
@@ -38,7 +45,14 @@ from probability_lab.profile_adapter import (
     build_profile_metric_vocabulary,
     read_player_profile_observations,
 )
-from test_descriptive_analysis import _create_derived_store
+from test_descriptive_analysis import _VariedLegalEngine, _create_derived_store
+from test_performance_evidence import (
+    MONTH_JSON,
+    MONTH_PGN,
+    RETRIEVED,
+    USERNAME,
+    _create_source_store,
+)
 
 
 def _bounds(**overrides: int) -> ProfileAdapterBounds:
@@ -78,6 +92,45 @@ def _read(path: Path):
         bounds=_bounds(),
     )
     return run, book, selection, batch
+
+
+def _mixed_rated_fixture(path: Path):
+    payload = json.loads(MONTH_JSON.read_text())
+    payload["games"][1]["rated"] = False
+    json_id, _, _ = _create_source_store(
+        path,
+        json_body=json.dumps(payload, separators=(",", ":")).encode(),
+        pgn_body=MONTH_PGN.read_bytes(),
+    )
+    result = run_performance_batch(
+        path,
+        username=USERNAME,
+        acquisition_id=json_id,
+        engine=_VariedLegalEngine(),
+        clock=lambda: RETRIEVED,
+        max_games=2,
+    )
+    assert result.run_id is not None
+    run = read_persisted_performance_runs(path, run_ids=(result.run_id,))[0]
+    book = opening_book_for_moves(run.games[0].game.uci_game.moves)
+    vocabulary = MoveVocabularyParameters()
+    pipeline = run_analysis_pipeline(
+        path,
+        run_ids=(run.run_id,),
+        opening_book=book,
+        move_vocabulary=vocabulary,
+        clock=lambda: datetime(2025, 2, 2, tzinfo=timezone.utc),
+    )
+    assert pipeline.error_games == 0
+    selection = ProfileAdapterSelection(
+        source_run_ids=(run.run_id,),
+        tracked_username=run.username.casefold(),
+        expected_engine_config_id=run.engine.config_id,
+        move_vocabulary_id=vocabulary.vocabulary_id,
+        opening_corpus_id=book.corpus_id,
+        expected_rated=True,
+    )
+    return run, book, selection
 
 
 def _config(batch) -> PlayerProfileConfig:
@@ -209,6 +262,210 @@ class ProfileAdapterTests(unittest.TestCase):
                     run.recorded_at_utc,
                 ),
             )
+
+    def test_mixed_run_is_fully_verified_then_partitioned_per_game(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "lab.sqlite3"
+            run, book, selection = _mixed_rated_fixture(path)
+            before = tree_snapshot(root)
+            rated = read_player_profile_observations(
+                path,
+                selection=selection,
+                opening_book=book,
+                bounds=_bounds(),
+            )
+            repeated = read_player_profile_observations(
+                path,
+                selection=selection,
+                opening_book=book,
+                bounds=_bounds(),
+            )
+            unrated = read_player_profile_observations(
+                path,
+                selection=replace(selection, expected_rated=False),
+                opening_book=book,
+                bounds=_bounds(),
+            )
+            after = tree_snapshot(root)
+
+        self.assertEqual(before, after)
+        self.assertEqual(rated, repeated)
+        self.assertEqual(rated.batch_id, repeated.batch_id)
+        self.assertEqual(
+            PROFILE_RATED_PARTITION_CONTRACT_VERSION,
+            rated.rated_partition.contract_version,
+        )
+        self.assertEqual(
+            (2, 1, 1),
+            (
+                rated.rated_partition.verified_game_count,
+                rated.rated_partition.included_game_count,
+                rated.rated_partition.excluded_game_count,
+            ),
+        )
+        rated_games = {
+            item.game.source_game_id: item.game.rated for item in run.games
+        }
+        self.assertEqual(
+            {
+                game_id for game_id, is_rated in rated_games.items() if is_rated
+            },
+            set(rated.rated_partition.included_game_ids),
+        )
+        self.assertEqual(
+            {
+                game_id for game_id, is_rated in rated_games.items() if not is_rated
+            },
+            set(rated.rated_partition.excluded_game_ids),
+        )
+        self.assertEqual(
+            {PROFILE_RATED_INCLUDED_STATUS, PROFILE_RATED_EXCLUDED_STATUS},
+            {item.decision_status for item in rated.rated_partition.entries},
+        )
+        self.assertEqual(1, len(rated.observations))
+        self.assertTrue(rated.observations[0].rated)
+        self.assertEqual(
+            set(rated.rated_partition.included_game_ids),
+            {item.source_game_id for item in rated.lineage},
+        )
+        self.assertEqual(
+            set(rated.rated_partition.included_game_ids),
+            set(unrated.rated_partition.excluded_game_ids),
+        )
+        self.assertEqual(
+            set(rated.rated_partition.excluded_game_ids),
+            set(unrated.rated_partition.included_game_ids),
+        )
+        self.assertEqual(1, len(unrated.observations))
+        self.assertFalse(unrated.observations[0].rated)
+        self.assertNotEqual(
+            rated.rated_partition.partition_id,
+            unrated.rated_partition.partition_id,
+        )
+        self.assertNotEqual(rated.batch_id, unrated.batch_id)
+        mapping = rated.rated_partition.to_mapping()
+        self.assertEqual(
+            rated.rated_partition.partition_id,
+            mapping["partition_id"],
+        )
+        self.assertEqual(
+            [item.entry_id for item in rated.rated_partition.entries],
+            [item["entry_id"] for item in mapping["entries"]],
+        )
+        self.assertEqual(
+            json.dumps(mapping, sort_keys=True, separators=(",", ":")),
+            json.dumps(
+                rated.rated_partition.to_mapping(),
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        )
+
+    def test_excluded_game_still_passes_full_lineage_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lab.sqlite3"
+            _, book, selection = _mixed_rated_fixture(path)
+            original = profile_adapter_module._require_exact_lineage
+            verified_rated_statuses: list[bool] = []
+
+            def verify(**kwargs):
+                verified_rated_statuses.append(kwargs["analysis"].game.rated)
+                return original(**kwargs)
+
+            with patch.object(
+                profile_adapter_module,
+                "_require_exact_lineage",
+                side_effect=verify,
+            ):
+                batch = read_player_profile_observations(
+                    path,
+                    selection=selection,
+                    opening_book=book,
+                    bounds=_bounds(),
+                )
+
+        self.assertEqual([True, False], sorted(verified_rated_statuses, reverse=True))
+        self.assertEqual(2, batch.rated_partition.verified_game_count)
+        self.assertEqual(1, len(batch.observations))
+
+    def test_all_excluded_selection_retains_complete_verified_lineage(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lab.sqlite3"
+            run, book, selection = _fixture(path)
+            batch = read_player_profile_observations(
+                path,
+                selection=replace(selection, expected_rated=False),
+                opening_book=book,
+                bounds=_bounds(),
+            )
+
+        self.assertTrue(all(item.game.rated for item in run.games))
+        self.assertEqual(
+            (2, 0, 2),
+            (
+                batch.rated_partition.verified_game_count,
+                batch.rated_partition.included_game_count,
+                batch.rated_partition.excluded_game_count,
+            ),
+        )
+        self.assertEqual(2, len(batch.verified_lineage))
+        self.assertEqual((), batch.lineage)
+        self.assertEqual((), batch.observations)
+        self.assertEqual(
+            {item.game.source_game_id for item in run.games},
+            set(batch.rated_partition.excluded_game_ids),
+        )
+
+    def test_forged_or_partial_rated_partitions_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lab.sqlite3"
+            _, book, selection = _mixed_rated_fixture(path)
+            batch = read_player_profile_observations(
+                path,
+                selection=selection,
+                opening_book=book,
+                bounds=_bounds(),
+            )
+
+        included = next(
+            item for item in batch.rated_partition.entries if item.included
+        )
+        excluded = next(
+            item for item in batch.rated_partition.entries if not item.included
+        )
+        with self.assertRaisesRegex(ProfileAdapterError, "decision disagrees"):
+            replace(excluded, decision_status=PROFILE_RATED_INCLUDED_STATUS)
+        with self.assertRaisesRegex(ProfileAdapterError, "counts differ"):
+            replace(
+                batch.rated_partition,
+                entries=(included,),
+            )
+
+        partial = replace(
+            batch.rated_partition,
+            verified_game_count=1,
+            excluded_game_count=0,
+            entries=(included,),
+        )
+        with self.assertRaisesRegex(ProfileAdapterError, "verified lineage count"):
+            replace(batch, rated_partition=partial)
+
+        forged_entry = replace(
+            excluded,
+            verified_lineage_id="profile-evidence-lineage-v1:" + "0" * 64,
+        )
+        forged_partition = replace(
+            batch.rated_partition,
+            entries=tuple(
+                sorted(
+                    (included, forged_entry),
+                    key=lambda item: (item.source_run_id, item.source_game_id),
+                )
+            ),
+        )
+        with self.assertRaisesRegex(ProfileAdapterError, "complete verified lineage"):
+            replace(batch, rated_partition=forged_partition)
 
     def test_metric_formulas_denominators_and_closed_nulls_are_exact(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -372,7 +629,9 @@ class ProfileAdapterTests(unittest.TestCase):
                     opening_book=book,
                     bounds=_bounds(),
                 )
-            with self.assertRaisesRegex(ProfileAdapterError, "rated status"):
+            # Even when every game would be excluded by the rated filter, the
+            # complete selected run must still pass operational-lineage checks.
+            with self.assertRaisesRegex(ProfileAdapterError, "predates.*performance run"):
                 read_player_profile_observations(
                     path,
                     selection=replace(selection, expected_rated=False),
@@ -456,53 +715,38 @@ class ProfileAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ProfileAdapterError, "canonical event exactly once"):
             replace(batch, observations=(first, repeated_event))
 
-    def test_duplicate_source_game_revision_is_rejected_at_batch_boundary(self) -> None:
+    def test_duplicate_source_game_revision_is_rejected_at_partition_boundary(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "lab.sqlite3"
             _, _, _, batch = _read(path)
 
         lineage = batch.lineage[0]
-        observation = next(
-            item
-            for item in batch.observations
-            if item.event_id
-            == semantic_id(
-                "chess-game-event-v1",
-                {"source_game_id": lineage.source_game_id},
-            )
-        )
         revised_lineage = replace(
             lineage,
             source_run_id="performance-analysis-run-v1:" + "f" * 64,
         )
-        revised_observation = replace(
-            observation,
-            source_record_id=revised_lineage.source_record_id(observation.player_id),
+        entry = next(
+            item
+            for item in batch.rated_partition.entries
+            if item.source_game_id == lineage.source_game_id
         )
-        expanded_selection = replace(
-            batch.selection,
-            source_run_ids=tuple(
-                sorted(
-                    (
-                        lineage.source_run_id,
-                        revised_lineage.source_run_id,
-                    )
-                )
-            ),
+        revised_entry = replace(
+            entry,
+            source_run_id=revised_lineage.source_run_id,
+            verified_lineage_id=revised_lineage.lineage_id,
         )
-        with self.assertRaisesRegex(ProfileAdapterError, "repeats a source game"):
+        with self.assertRaisesRegex(ProfileAdapterError, "repeats a verified game"):
             replace(
-                batch,
-                selection=expanded_selection,
-                lineage=(lineage, revised_lineage),
-                observations=tuple(
+                batch.rated_partition,
+                source_run_ids=tuple(
+                    sorted((lineage.source_run_id, revised_lineage.source_run_id))
+                ),
+                verified_game_count=batch.rated_partition.verified_game_count + 1,
+                included_game_count=batch.rated_partition.included_game_count + 1,
+                entries=tuple(
                     sorted(
-                        (observation, revised_observation),
-                        key=lambda item: (
-                            item.event_start_utc,
-                            item.event_id,
-                            item.source_record_id,
-                        ),
+                        (*batch.rated_partition.entries, revised_entry),
+                        key=lambda item: (item.source_run_id, item.source_game_id),
                     )
                 ),
             )
@@ -610,8 +854,29 @@ class ProfileAdapterTests(unittest.TestCase):
                         ),
                     )
                 )
+                changed_partition_entries = tuple(
+                    replace(
+                        item,
+                        verified_lineage_id=changed_lineage.lineage_id,
+                    )
+                    if item.source_game_id == base_lineage.source_game_id
+                    else item
+                    for item in batch.rated_partition.entries
+                )
+                changed_partition = replace(
+                    batch.rated_partition,
+                    entries=changed_partition_entries,
+                )
+                changed_verified_lineage = tuple(
+                    changed_lineage
+                    if item.source_game_id == base_lineage.source_game_id
+                    else item
+                    for item in batch.verified_lineage
+                )
                 changed_batch = replace(
                     batch,
+                    rated_partition=changed_partition,
+                    verified_lineage=changed_verified_lineage,
                     lineage=changed_lineages,
                     observations=changed_observations,
                 )

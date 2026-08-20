@@ -51,6 +51,27 @@ from probability_lab.cohort_automation import (
     automate_chess_cohort,
     load_cohort_automation_spec,
 )
+from probability_lab.cohort_candidate_inventory import (
+    build_cohort_game_candidate_inventory_from_file,
+)
+from probability_lab.cohort_candidate_expansion import (
+    build_cohort_candidate_expansion_from_file,
+)
+from probability_lab.candidate_expansion_source_binding import (
+    load_candidate_expansion_operator_store_bindings,
+    load_candidate_expansion_source_binding_policy,
+)
+from probability_lab.cohort_candidate_expansion_source_binding import (
+    build_cohort_candidate_expansion_source_binding_from_file,
+)
+from probability_lab.cohort_candidate_partition import (
+    build_cohort_candidate_partition_from_file,
+)
+from probability_lab.cohort_matchup import prepare_cohort_matchup_from_files
+from probability_lab.cohort_training import (
+    CohortTrainingChronologyMode,
+    build_cohort_matchup_training_dataset_from_file,
+)
 from probability_lab.performance import (
     MAX_PERFORMANCE_BATCH_POSITIONS,
     CompleteStockfishPerformanceEngine,
@@ -167,6 +188,14 @@ def _utc_argument(value: str) -> datetime:
     if parsed.tzinfo is None or parsed.utcoffset() != timezone.utc.utcoffset(parsed):
         raise argparse.ArgumentTypeError("timestamp must use UTC offset Z or +00:00")
     return parsed.astimezone(timezone.utc)
+
+
+def _absolute_path(value: Path, label: str) -> Path:
+    """Require absolute CLI input; loaders enforce direct-file semantics."""
+
+    if not isinstance(value, Path) or not value.is_absolute():
+        raise DomainValidationError(f"{label} must be an absolute path")
+    return value
 
 
 def _csv_text(value: str) -> tuple[str, ...]:
@@ -522,6 +551,7 @@ def _automate_chess_cohort(args: argparse.Namespace) -> int:
         allow_engine_writes=args.run_engine,
         allow_derived_writes=args.write_derived,
         allow_output_writes=args.write_reports,
+        allow_profile_writes=args.write_profiles,
     )
 
     def collector_factory(player: object) -> ChessComCollector:
@@ -552,9 +582,107 @@ def _automate_chess_cohort(args: argparse.Namespace) -> int:
             "source_write_permission": args.freeze_sources,
             "derived_write_permission": args.write_derived,
             "output_write_permission": args.write_reports,
+            "profile_write_permission": args.write_profiles,
         }
     )
     _print_json(payload)
+    return 0
+
+
+def _prepare_chess_cohort_matchup(args: argparse.Namespace) -> int:
+    """Prepare exactly two frozen profiles; never fit or score a matchup."""
+
+    result = prepare_cohort_matchup_from_files(
+        args.manifest.absolute(),
+        args.target_event.absolute(),
+        write_outputs=args.write,
+    )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _audit_chess_candidate_inventory(args: argparse.Namespace) -> int:
+    """Rebuild the public game inventory; never fit, score, or use a holdout."""
+
+    result = build_cohort_game_candidate_inventory_from_file(
+        args.manifest.absolute(),
+        write_output=args.write,
+    )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _plan_chess_candidate_expansion(args: argparse.Namespace) -> int:
+    """Plan player-month expansion; never acquire, analyze, fit, or score."""
+
+    result = build_cohort_candidate_expansion_from_file(
+        args.manifest.absolute(),
+        policy_path=(None if args.policy is None else args.policy.absolute()),
+        write_output=args.write,
+    )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _audit_chess_candidate_expansion_sources(args: argparse.Namespace) -> int:
+    """Audit exact local bundles; never collect, resolve, fit, or score."""
+
+    manifest_path = _absolute_path(args.manifest, "--manifest")
+    policy_path = (
+        None if args.policy is None else _absolute_path(args.policy, "--policy")
+    )
+    store_bindings_path = (
+        None
+        if args.store_bindings is None
+        else _absolute_path(args.store_bindings, "--store-bindings")
+    )
+    kwargs: dict[str, object] = {
+        "operator_store_bindings": (
+            None
+            if store_bindings_path is None
+            else load_candidate_expansion_operator_store_bindings(
+                store_bindings_path
+            )
+        ),
+        "write_output": args.write,
+    }
+    if policy_path is not None:
+        kwargs["binding_policy"] = load_candidate_expansion_source_binding_policy(
+            policy_path
+        )
+    result = build_cohort_candidate_expansion_source_binding_from_file(
+        manifest_path,
+        **kwargs,
+    )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _audit_chess_candidate_partition(args: argparse.Namespace) -> int:
+    """Bind outcome-blind chronology/dependence receipts; never fit or score."""
+
+    result = build_cohort_candidate_partition_from_file(
+        _absolute_path(args.manifest, "--manifest"),
+        spec_path=_absolute_path(args.spec, "--spec"),
+        write_output=args.write,
+    )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _build_chess_matchup_training_dataset(args: argparse.Namespace) -> int:
+    """Construct frozen chronological rows; never fit or score a model."""
+
+    result = build_cohort_matchup_training_dataset_from_file(
+        args.manifest.absolute(),
+        chronology_mode=CohortTrainingChronologyMode(args.chronology_mode),
+        time_class=args.time_class,
+        time_control=args.time_control,
+        window_start_utc=args.window_start,
+        window_end_utc=args.window_end,
+        write_output=args.write,
+    )
+    _print_json(result.to_mapping())
     return 0
 
 
@@ -1389,10 +1517,20 @@ def _profile_chess_analysis(args: argparse.Namespace) -> int:
             "engine_config_id": batch.vocabulary.engine_config_id,
             "engine_process_started": False,
             "expected_rated": batch.selection.expected_rated,
-            "first_event_start_utc": utc_text(min(event_starts)),
-            "first_observed_at_utc": utc_text(min(availability_times)),
-            "last_event_start_utc": utc_text(max(event_starts)),
-            "last_observed_at_utc": utc_text(max(availability_times)),
+            "excluded_game_count": batch.rated_partition.excluded_game_count,
+            "first_event_start_utc": (
+                utc_text(min(event_starts)) if event_starts else None
+            ),
+            "first_observed_at_utc": (
+                utc_text(min(availability_times)) if availability_times else None
+            ),
+            "included_game_count": batch.rated_partition.included_game_count,
+            "last_event_start_utc": (
+                utc_text(max(event_starts)) if event_starts else None
+            ),
+            "last_observed_at_utc": (
+                utc_text(max(availability_times)) if availability_times else None
+            ),
             "measurement_cell_count": sum(
                 len(item.measurements) for item in batch.observations
             ),
@@ -1409,10 +1547,13 @@ def _profile_chess_analysis(args: argparse.Namespace) -> int:
             "opening_status_counts": opening_status_counts,
             "outcome_counts": outcome_counts,
             "rating_evidence": "deliberately-absent-postgame-source-only",
+            "rated_partition": batch.rated_partition.to_mapping(),
+            "rated_partition_id": batch.rated_partition.partition_id,
             "requested_run_ids": batch.selection.source_run_ids,
             "selection_id": batch.selection.selection_id,
             "source_network_requests": 0,
             "tracked_username": batch.selection.tracked_username,
+            "verified_game_count": batch.rated_partition.verified_game_count,
         }
     )
     return 0
@@ -1776,7 +1917,206 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="create or verify exact per-player and cohort report artifacts",
     )
+    cohort_parser.add_argument(
+        "--write-profiles",
+        action="store_true",
+        help=(
+            "create or verify exact rated profile and pregame-rating evidence; "
+            "does not score a matchup"
+        ),
+    )
     cohort_parser.set_defaults(handler=_automate_chess_cohort)
+
+    cohort_matchup_parser = subparsers.add_parser(
+        "prepare-chess-cohort-matchup",
+        help=(
+            "rebuild exactly two frozen profiles and report target/calibration "
+            "readiness without fitting or scoring"
+        ),
+    )
+    cohort_matchup_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="direct mode-0600 canonical frozen cohort manifest",
+    )
+    cohort_matchup_parser.add_argument(
+        "--target-event",
+        type=Path,
+        required=True,
+        help="direct mode-0600 canonical Chess.com target-event artifact",
+    )
+    cohort_matchup_parser.add_argument(
+        "--write",
+        action="store_true",
+        help=(
+            "publish only the prepared-matchup and calibration-readiness "
+            "artifacts without overwriting"
+        ),
+    )
+    cohort_matchup_parser.set_defaults(handler=_prepare_chess_cohort_matchup)
+
+    candidate_inventory_parser = subparsers.add_parser(
+        "audit-chess-candidate-inventory",
+        help=(
+            "rebuild a dual-perspective canonical game inventory and coverage "
+            "audit without fitting or scoring"
+        ),
+    )
+    candidate_inventory_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="direct mode-0600 canonical frozen cohort manifest",
+    )
+    candidate_inventory_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create or exactly reuse only the canonical candidate inventory",
+    )
+    candidate_inventory_parser.set_defaults(
+        handler=_audit_chess_candidate_inventory
+    )
+
+    candidate_expansion_parser = subparsers.add_parser(
+        "plan-chess-candidate-expansion",
+        help=(
+            "rank outcome-blind player-month expansion units without source "
+            "acquisition, engine work, fitting, or scoring"
+        ),
+    )
+    candidate_expansion_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="direct mode-0600 canonical frozen cohort manifest",
+    )
+    candidate_expansion_parser.add_argument(
+        "--policy",
+        type=Path,
+        help="optional strict candidate-expansion policy JSON",
+    )
+    candidate_expansion_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create or exactly reuse only the canonical expansion plan",
+    )
+    candidate_expansion_parser.set_defaults(
+        handler=_plan_chess_candidate_expansion
+    )
+
+    source_binding_parser = subparsers.add_parser(
+        "audit-chess-candidate-expansion-sources",
+        help=(
+            "audit exact already-frozen player-month bundles without source "
+            "acquisition, resolution, fitting, or scoring"
+        ),
+    )
+    source_binding_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 frozen cohort manifest",
+    )
+    source_binding_parser.add_argument(
+        "--policy",
+        type=Path,
+        help="optional absolute canonical direct mode-0600 source-binding policy JSON",
+    )
+    source_binding_parser.add_argument(
+        "--store-bindings",
+        type=Path,
+        help=(
+            "optional absolute canonical private player-to-store binding JSON; "
+            "omitting it reports unbound statuses"
+        ),
+    )
+    source_binding_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create or exactly reuse only the canonical source-binding plan",
+    )
+    source_binding_parser.set_defaults(
+        handler=_audit_chess_candidate_expansion_sources
+    )
+
+    candidate_partition_parser = subparsers.add_parser(
+        "audit-chess-candidate-partition",
+        help=(
+            "bind an outcome-blind chronological partition and dyadic "
+            "dependence audit without fitting or scoring"
+        ),
+    )
+    candidate_partition_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 frozen cohort manifest",
+    )
+    candidate_partition_parser.add_argument(
+        "--spec",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 partition spec JSON",
+    )
+    candidate_partition_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create or exactly reuse only the canonical partition planning artifact",
+    )
+    candidate_partition_parser.set_defaults(handler=_audit_chess_candidate_partition)
+
+    cohort_training_parser = subparsers.add_parser(
+        "build-chess-matchup-training-dataset",
+        help=(
+            "rebuild frozen cohort profiles into past-only matchup feature rows "
+            "without fitting or scoring"
+        ),
+    )
+    cohort_training_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="direct mode-0600 canonical frozen cohort manifest",
+    )
+    cohort_training_parser.add_argument(
+        "--mode",
+        "--chronology-mode",
+        dest="chronology_mode",
+        choices=tuple(item.value for item in CohortTrainingChronologyMode),
+        required=True,
+        help="retrospective reconstruction or actual source-availability replay",
+    )
+    cohort_training_parser.add_argument(
+        "--time-class",
+        required=True,
+        help="exact casefolded Chess.com rating pool, for example blitz",
+    )
+    cohort_training_parser.add_argument(
+        "--time-control",
+        required=True,
+        help="exact Chess.com control text, for example 300",
+    )
+    cohort_training_parser.add_argument(
+        "--window-start",
+        type=_utc_argument,
+        required=True,
+        help="inclusive UTC development-window start",
+    )
+    cohort_training_parser.add_argument(
+        "--window-end",
+        type=_utc_argument,
+        required=True,
+        help="exclusive UTC development-window end",
+    )
+    cohort_training_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create or exactly reuse only the canonical dataset artifact",
+    )
+    cohort_training_parser.set_defaults(
+        handler=_build_chess_matchup_training_dataset
+    )
 
     chesscom_export_parser = subparsers.add_parser(
         "export-chesscom-pgn",
@@ -2073,13 +2413,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--rated",
         action="store_true",
         dest="expected_rated",
-        help="require every selected game to be rated",
+        help=(
+            "include rated games after full verification; retain unrated games "
+            "in excluded lineage"
+        ),
     )
     rated_group.add_argument(
         "--unrated",
         action="store_false",
         dest="expected_rated",
-        help="require every selected game to be unrated",
+        help=(
+            "include unrated games after full verification; retain rated games "
+            "in excluded lineage"
+        ),
     )
     profile_analysis_parser.add_argument("--max-runs", type=int, default=64)
     profile_analysis_parser.add_argument("--max-games", type=int, default=2_000)

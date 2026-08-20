@@ -1,9 +1,10 @@
 """Evidence-weighted, auditable player-matchup probabilities.
 
 The rating-only forecast is always computed first and preserved separately.
-Opening/profile evidence can move its logits only through coefficients carrying
-an explicit external ``calibration_id``.  This module does not fit those
-coefficients and does not call descriptive associations causal effects.
+Opening/profile evidence can move its logits only through a complete fitted
+development artifact whose coefficients replay from retained chronological
+rows.  An opaque identifier or caller-supplied coefficient mapping is never a
+scoring capability.  A development fit remains explicitly unvalidated.
 """
 
 from __future__ import annotations
@@ -11,10 +12,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import re
-from types import MappingProxyType
 from typing import Mapping
 
 from probability_lab.canonical import semantic_id
+from probability_lab.matchup_calibration import (
+    FittedMatchupCalibrationArtifact,
+    rating_only_probabilities_for_context,
+)
+from probability_lab.matchup_features import (
+    MatchupFeatureComponent,
+    MatchupFeatureKernel,
+    MatchupKernelOpeningPathAudit,
+    build_matchup_feature_kernel,
+)
 from probability_lab.domain import (
     DomainValidationError,
     WdlProbabilities,
@@ -41,7 +51,6 @@ MATCHUP_ADJUSTMENT_FORMULA_ID = "baseline-symmetric-logit-adjustment-v1"
 MATCHUP_ADJUSTMENT_FORMULA = "softmax(log(baseline)+[adjustment,0,-adjustment])"
 MATCHUP_FALLBACK_POLICY_ID = "explicit-matchup-fallback-reasons-v1"
 MAX_MATCHUP_SCORING_WORK = 250_000
-_METRIC = re.compile(r"[a-z][a-z0-9_.-]{0,95}")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,255}")
 
 
@@ -196,116 +205,113 @@ def _rating_evidence_pair(
     return (result[0], result[1])
 
 
-def _freeze_scales(value: Mapping[str, float]) -> Mapping[str, float]:
-    if not isinstance(value, Mapping):
-        raise DomainValidationError("metric_logit_scales must be an object")
-    frozen: dict[str, float] = {}
-    try:
-        iterator = iter(value.items())
-    except (AttributeError, TypeError) as exc:
-        raise DomainValidationError("metric_logit_scales must expose bounded items") from exc
-    for entry in iterator:
-        if len(frozen) >= 256:
-            raise DomainValidationError("metric_logit_scales exceeds its 256-item bound")
-        if not isinstance(entry, tuple) or len(entry) != 2:
-            raise DomainValidationError("metric_logit_scales contains a malformed item")
-        raw_name, raw_scale = entry
-        name = _text(raw_name, "metric_logit_scales key", maximum=96)
-        if _METRIC.fullmatch(name) is None:
-            raise DomainValidationError("metric_logit_scales keys must be metric identifiers")
-        if name == "score":
-            raise DomainValidationError(
-                "raw score is not accepted as a matchup adjustment; use rating_residual"
-            )
-        scale = _finite(raw_scale, f"metric_logit_scales[{name!r}]")
-        if abs(scale) > 100.0:
-            raise DomainValidationError("metric logit scales must have absolute value at most 100")
-        if name in frozen:
-            raise DomainValidationError(f"metric_logit_scales contains duplicate normalized key {name}")
-        frozen[name] = scale
-    if not frozen:
-        raise DomainValidationError("at least one calibrated metric logit scale is required")
-    return MappingProxyType(dict(sorted(frozen.items())))
-
-
 @dataclass(frozen=True, slots=True)
 class MatchupScoringConfig:
-    """Frozen parameters selected outside the matches being evaluated."""
+    """Read-only scoring view derived from one replayable fitted artifact."""
 
-    calibration_id: str
-    expected_profile_config_id: str
-    expected_metric_vocabulary_id: str
-    expected_source_authority_id: str
-    expected_environment: PlayEnvironment
-    expected_competition_context_id: str
-    expected_rated: bool
-    expected_normalized_control_policy_id: str
-    expected_rating_authority_id: str
-    expected_rating_pool_id: str
-    expected_rating_context_id: str
-    expected_opening_vocabulary_id: str
-    expected_opening_corpus_id: str
-    expected_opening_classifier_id: str
-    metric_logit_scales: Mapping[str, float]
-    opening_match_policy: str = EXACT_TERMINAL_POLICY
-    rating_scale: float = 400.0
-    base_draw_probability: float = 0.25
-    draw_rating_decay: float = 400.0
-    opening_prior_strength: float = 20.0
-    max_abs_logit_adjustment: float = 1.5
-    minimum_probability: float = 1e-12
-    max_scoring_work: int = MAX_MATCHUP_SCORING_WORK
+    calibration: FittedMatchupCalibrationArtifact
 
     def __post_init__(self) -> None:
-        for field_name in (
-            "calibration_id",
-            "expected_profile_config_id",
-            "expected_metric_vocabulary_id",
-            "expected_source_authority_id",
-            "expected_competition_context_id",
-            "expected_normalized_control_policy_id",
-            "expected_rating_authority_id",
-            "expected_rating_pool_id",
-            "expected_rating_context_id",
-            "expected_opening_vocabulary_id",
-            "expected_opening_corpus_id",
-            "expected_opening_classifier_id",
-            "opening_match_policy",
-        ):
-            object.__setattr__(self, field_name, _identifier(getattr(self, field_name), field_name))
-        if not isinstance(self.expected_environment, PlayEnvironment):
-            raise DomainValidationError("expected_environment must be PlayEnvironment")
-        if not isinstance(self.expected_rated, bool):
-            raise DomainValidationError("expected_rated must be bool")
-        if self.expected_normalized_control_policy_id != NORMALIZED_CONTROL_POLICY:
+        if not isinstance(self.calibration, FittedMatchupCalibrationArtifact):
             raise DomainValidationError(
-                f"expected_normalized_control_policy_id must be {NORMALIZED_CONTROL_POLICY}"
+                "MatchupScoringConfig requires a replayable fitted calibration artifact"
             )
-        if self.opening_match_policy != EXACT_TERMINAL_POLICY:
-            raise DomainValidationError("opening_match_policy must be exact-terminal-v1")
-        object.__setattr__(self, "metric_logit_scales", _freeze_scales(self.metric_logit_scales))
-        for field_name, lower, upper in (
-            ("rating_scale", 1.0, 100_000.0),
-            ("draw_rating_decay", 1.0, 100_000.0),
-            ("opening_prior_strength", 1e-12, 1_000_000.0),
-            ("max_abs_logit_adjustment", 0.0, 100.0),
-        ):
-            converted = _finite(getattr(self, field_name), field_name)
-            if not lower <= converted <= upper:
-                raise DomainValidationError(f"{field_name} must be from {lower} to {upper}")
-            object.__setattr__(self, field_name, converted)
-        draw = _finite(self.base_draw_probability, "base_draw_probability")
-        if not 0.0 <= draw < 1.0:
-            raise DomainValidationError("base_draw_probability must be from zero up to one")
-        minimum = _finite(self.minimum_probability, "minimum_probability")
-        if not 0.0 < minimum < 1.0 / 3.0:
-            raise DomainValidationError("minimum_probability must be between zero and one third")
-        object.__setattr__(self, "base_draw_probability", draw)
-        object.__setattr__(self, "minimum_probability", minimum)
-        work = _integer(self.max_scoring_work, "max_scoring_work")
-        if work == 0:
-            raise DomainValidationError("max_scoring_work must be positive")
-        object.__setattr__(self, "max_scoring_work", work)
+
+    @property
+    def calibration_id(self) -> str:
+        return self.calibration.artifact_id
+
+    @property
+    def expected_profile_config_id(self) -> str:
+        return self.calibration.context.profile_config_id
+
+    @property
+    def expected_metric_vocabulary_id(self) -> str:
+        return self.calibration.context.metric_vocabulary_id
+
+    @property
+    def expected_source_authority_id(self) -> str:
+        return self.calibration.context.source_authority_id
+
+    @property
+    def expected_environment(self) -> PlayEnvironment:
+        return self.calibration.context.environment
+
+    @property
+    def expected_competition_context_id(self) -> str:
+        return self.calibration.context.competition_context_id
+
+    @property
+    def expected_rated(self) -> bool:
+        return self.calibration.context.rated
+
+    @property
+    def expected_normalized_control_policy_id(self) -> str:
+        return self.calibration.context.normalized_control_policy_id
+
+    @property
+    def expected_normalized_control_id(self) -> str:
+        return self.calibration.context.normalized_control_id
+
+    @property
+    def expected_rating_authority_id(self) -> str:
+        return self.calibration.context.rating_authority_id
+
+    @property
+    def expected_rating_pool_id(self) -> str:
+        return self.calibration.context.rating_pool_id
+
+    @property
+    def expected_rating_context_id(self) -> str:
+        return self.calibration.context.rating_context_id
+
+    @property
+    def expected_opening_vocabulary_id(self) -> str:
+        return self.calibration.context.opening_vocabulary_id
+
+    @property
+    def expected_opening_corpus_id(self) -> str:
+        return self.calibration.context.opening_corpus_id
+
+    @property
+    def expected_opening_classifier_id(self) -> str:
+        return self.calibration.context.opening_classifier_id
+
+    @property
+    def metric_logit_scales(self) -> Mapping[str, float]:
+        return self.calibration.coefficients
+
+    @property
+    def opening_match_policy(self) -> str:
+        return self.calibration.context.opening_match_policy
+
+    @property
+    def rating_scale(self) -> float:
+        return self.calibration.context.rating_scale
+
+    @property
+    def base_draw_probability(self) -> float:
+        return self.calibration.context.base_draw_probability
+
+    @property
+    def draw_rating_decay(self) -> float:
+        return self.calibration.context.draw_rating_decay
+
+    @property
+    def opening_prior_strength(self) -> float:
+        return self.calibration.context.opening_prior_strength
+
+    @property
+    def max_abs_logit_adjustment(self) -> float:
+        return self.calibration.context.max_abs_logit_adjustment
+
+    @property
+    def minimum_probability(self) -> float:
+        return self.calibration.context.minimum_probability
+
+    @property
+    def max_scoring_work(self) -> int:
+        return self.calibration.context.max_scoring_work
 
     @property
     def config_id(self) -> str:
@@ -315,11 +321,14 @@ class MatchupScoringConfig:
         return {
             "base_draw_probability": self.base_draw_probability,
             "calibration_id": self.calibration_id,
+            "calibration_dataset_id": self.calibration.dataset.dataset_id,
+            "calibration_fit_status": self.calibration.fit_status.value,
             "draw_rating_decay": self.draw_rating_decay,
             "expected_competition_context_id": self.expected_competition_context_id,
             "expected_environment": self.expected_environment.value,
             "expected_metric_vocabulary_id": self.expected_metric_vocabulary_id,
             "expected_normalized_control_policy_id": self.expected_normalized_control_policy_id,
+            "expected_normalized_control_id": self.expected_normalized_control_id,
             "expected_opening_classifier_id": self.expected_opening_classifier_id,
             "expected_opening_corpus_id": self.expected_opening_corpus_id,
             "expected_opening_vocabulary_id": self.expected_opening_vocabulary_id,
@@ -955,7 +964,7 @@ class MatchupAudit:
             or rating_evidence[1].subject_player_id != self.side_b_player_id
         ):
             raise DomainValidationError("baseline rating evidence has the wrong player subjects")
-        if any(item.as_of_utc > event_start for item in rating_evidence):
+        if any(item.as_of_utc >= event_start for item in rating_evidence):
             raise DomainValidationError("baseline rating evidence must be pregame")
         if (
             rating_evidence[0].source_authority_id
@@ -1110,6 +1119,11 @@ class MatchupScore:
             self.side_a_profile,
             self.side_b_profile,
         )
+        kernel = _build_feature_kernel(
+            self.side_a_profile,
+            self.side_b_profile,
+            self.config,
+        )
         target_a = self.side_a_profile.target
         target_b = self.side_b_profile.target
         if (
@@ -1122,16 +1136,7 @@ class MatchupScore:
             raise DomainValidationError(
                 "score event, player, or normalized-control binding disagrees with exact profiles"
             )
-        preflight_lineage_work = _preflight_matchup_lineage_work(
-            self.side_a_profile,
-            self.side_b_profile,
-            self.config,
-        )
-        if preflight_lineage_work > self.config.max_scoring_work:
-            raise DomainValidationError(
-                f"matchup preflight aggregate lineage work {preflight_lineage_work} "
-                f"exceeds configured cap {self.config.max_scoring_work}"
-            )
+        preflight_lineage_work = kernel.lineage_work
         audit_rating_a, audit_rating_b = self.audit.baseline_rating_evidence
         expected_baseline = rating_only_probabilities(
             audit_rating_a.value,
@@ -1182,17 +1187,9 @@ class MatchupScore:
             )
         ) != contributions:
             raise DomainValidationError("contributions must use canonical order")
-        scoring_work = _scoring_work(
-            self.side_a_profile,
-            self.side_b_profile,
-            self.config,
-        )
-        if scoring_work > self.config.max_scoring_work:
-            raise DomainValidationError(
-                f"matchup scoring work {scoring_work} exceeds configured cap "
-                f"{self.config.max_scoring_work}"
-            )
-        expected_paths = _opening_path_audits(
+        scoring_work = kernel.work
+        expected_paths, expected_contributions = _scoring_records_from_kernel(
+            kernel,
             self.side_a_profile,
             self.side_b_profile,
             self.config,
@@ -1201,12 +1198,6 @@ class MatchupScore:
             raise DomainValidationError(
                 "opening audits disagree with exact profile frequencies or compatibility graph"
             )
-        expected_contributions = _matchup_contributions(
-            self.side_a_profile,
-            self.side_b_profile,
-            self.config,
-            expected_paths,
-        )
         if contributions != expected_contributions:
             raise DomainValidationError(
                 "contributions disagree with exact profile estimates, status lineage, or config"
@@ -1237,10 +1228,7 @@ class MatchupScore:
         )
         if self.adjusted_probabilities != expected_adjusted:
             raise DomainValidationError("adjusted probabilities disagree with scoring formula")
-        shared_ancestors = _shared_ancestor_paths(
-            self.side_a_profile,
-            self.side_b_profile,
-        )
+        shared_ancestors = kernel.shared_ancestor_paths
         fallback_reasons = _fallback_reasons(
             self.side_a_profile,
             self.side_b_profile,
@@ -1321,19 +1309,11 @@ def rating_only_probabilities(
 
     if not isinstance(config, MatchupScoringConfig):
         raise DomainValidationError("config must be MatchupScoringConfig")
-    side_a = _finite(side_a_rating, "side_a_rating")
-    side_b = _finite(side_b_rating, "side_b_rating")
-    if not 0.0 < side_a <= 100_000.0 or not 0.0 < side_b <= 100_000.0:
-        raise DomainValidationError("ratings must be positive and at most 100000")
-    exponent = max(-50.0, min(50.0, (side_b - side_a) / config.rating_scale))
-    expected = 1.0 / (1.0 + 10.0**exponent)
-    raw_draw = config.base_draw_probability * math.exp(
-        -abs(side_a - side_b) / config.draw_rating_decay
+    return rating_only_probabilities_for_context(
+        side_a_rating,
+        side_b_rating,
+        config.calibration.context,
     )
-    draw = min(raw_draw, 2.0 * expected, 2.0 * (1.0 - expected))
-    side_a_win = expected - 0.5 * draw
-    side_b_win = 1.0 - expected - 0.5 * draw
-    return WdlProbabilities(side_a_win=side_a_win, draw=draw, side_b_win=side_b_win)
 
 
 def _normalize_quality(estimate: SegmentMetricEstimate) -> float:
@@ -1444,6 +1424,10 @@ def _validate_profile_pair(
         raise DomainValidationError("matchup config expected a different environment")
     if profile_config.rated is not config.expected_rated:
         raise DomainValidationError("matchup config expected a different rated context")
+    if a.normalized_control_id != config.expected_normalized_control_id:
+        raise DomainValidationError(
+            "matchup config expected a different normalized-control identity"
+        )
     if profile_config.rating_scale != config.rating_scale:
         raise DomainValidationError("rating scale disagrees between profile and scorer")
     if (
@@ -1463,7 +1447,7 @@ def _validate_profile_pair(
             evidence.rating_pool_id != config.expected_rating_pool_id
             or evidence.source_authority_id != config.expected_rating_authority_id
             or evidence.competition_context_id != config.expected_rating_context_id
-            or evidence.as_of_utc > a.event_start_utc
+            or evidence.as_of_utc >= a.event_start_utc
         ):
             raise DomainValidationError("rating evidence has incompatible or post-event provenance")
     return a.player_rating_evidence, b.player_rating_evidence
@@ -1502,6 +1486,160 @@ def _validate_declared_metrics(
             "matchup config references profile metrics not declared in the profile config: "
             + ", ".join(sorted(unknown))
         )
+
+
+def _build_feature_kernel(
+    side_a: PlayerProfileSnapshot,
+    side_b: PlayerProfileSnapshot,
+    config: MatchupScoringConfig,
+) -> MatchupFeatureKernel:
+    return build_matchup_feature_kernel(
+        side_a,
+        side_b,
+        config.calibration.dataset.features,
+        opening_prior_strength=config.opening_prior_strength,
+        max_work=config.max_scoring_work,
+    )
+
+
+def _opening_path_from_kernel(
+    item: MatchupKernelOpeningPathAudit,
+    side_a: PlayerProfileSnapshot,
+    side_b: PlayerProfileSnapshot,
+    config: MatchupScoringConfig,
+) -> OpeningPathAudit:
+    return OpeningPathAudit(
+        status=item.status,
+        opening_path=item.opening_path,
+        side_a_count=item.side_a_count,
+        side_a_eligible_count=item.side_a_eligible_count,
+        side_a_smoothed_share=item.side_a_smoothed_share,
+        side_b_count=item.side_b_count,
+        side_b_eligible_count=item.side_b_eligible_count,
+        side_b_smoothed_share=item.side_b_smoothed_share,
+        compatibility_weight=item.compatibility_weight,
+        exact_terminal_match=item.exact_terminal_match,
+        side_a_observation_ids=item.side_a_observation_ids,
+        side_b_observation_ids=item.side_b_observation_ids,
+        side_a_eligible_observation_ids=item.side_a_eligible_observation_ids,
+        side_b_eligible_observation_ids=item.side_b_eligible_observation_ids,
+        side_a_profile_snapshot_id=side_a.snapshot_id,
+        side_b_profile_snapshot_id=side_b.snapshot_id,
+        profile_config_id=side_a.config.config_id,
+        scoring_config_id=config.config_id,
+        event_id=side_a.target.event_id,
+        side_a_player_id=side_a.target.player_id,
+        side_b_player_id=side_b.target.player_id,
+        source_authority_id=side_a.target.source_authority_id,
+        environment=side_a.target.environment,
+        competition_context_id=side_a.target.competition_context_id,
+        rated=side_a.target.rated,
+        normalized_control_policy_id=side_a.target.normalized_control_policy_id,
+        normalized_control_id=side_a.target.normalized_control_id,
+        side_a_color=side_a.target.color,
+        side_b_color=side_b.target.color,
+        opening_vocabulary_id=side_a.config.opening_vocabulary_id,
+        opening_corpus_id=side_a.config.opening_corpus_id,
+        opening_classifier_id=side_a.config.opening_classifier_id,
+        opening_prior_strength=item.opening_prior_strength,
+        opening_key_count=item.opening_key_count,
+        compatibility_normalizer=item.compatibility_normalizer,
+        reliability_weight=item.reliability_weight,
+    )
+
+
+def _contribution_from_kernel(
+    item: MatchupFeatureComponent,
+    opening_audit_id: str,
+    side_a: PlayerProfileSnapshot,
+    side_b: PlayerProfileSnapshot,
+    config: MatchupScoringConfig,
+) -> MatchupContribution:
+    scale = config.metric_logit_scales[item.metric_name]
+    # Preserve the v1 scorer's exact multiplication order while sourcing every
+    # coefficient-free term from the shared kernel.
+    contribution = (
+        scale
+        * item.opening_compatibility_weight
+        * item.paired_evidence_weight
+        * item.quality_difference
+    )
+    return MatchupContribution(
+        opening_path=item.opening_path,
+        phase=item.phase,
+        metric_name=item.metric_name,
+        metric_definition_id=item.metric_definition_id,
+        side_a_posterior_mean=item.side_a_posterior_mean,
+        side_b_posterior_mean=item.side_b_posterior_mean,
+        side_a_normalized_quality=item.side_a_normalized_quality,
+        side_b_normalized_quality=item.side_b_normalized_quality,
+        quality_difference=item.quality_difference,
+        side_a_observed_count=item.side_a_observed_count,
+        side_b_observed_count=item.side_b_observed_count,
+        side_a_missing_count=item.side_a_missing_count,
+        side_b_missing_count=item.side_b_missing_count,
+        side_a_not_applicable_count=item.side_a_not_applicable_count,
+        side_b_not_applicable_count=item.side_b_not_applicable_count,
+        side_a_shrinkage_weight=item.side_a_shrinkage_weight,
+        side_b_shrinkage_weight=item.side_b_shrinkage_weight,
+        paired_evidence_weight=item.paired_evidence_weight,
+        opening_compatibility_weight=item.opening_compatibility_weight,
+        calibrated_logit_scale=scale,
+        logit_contribution=contribution,
+        side_a_observation_ids=item.side_a_observation_ids,
+        side_b_observation_ids=item.side_b_observation_ids,
+        side_a_eligible_count=item.side_a_eligible_count,
+        side_b_eligible_count=item.side_b_eligible_count,
+        side_a_eligible_observation_ids=item.side_a_eligible_observation_ids,
+        side_b_eligible_observation_ids=item.side_b_eligible_observation_ids,
+        side_a_missing_observation_ids=item.side_a_missing_observation_ids,
+        side_b_missing_observation_ids=item.side_b_missing_observation_ids,
+        side_a_not_applicable_observation_ids=item.side_a_not_applicable_observation_ids,
+        side_b_not_applicable_observation_ids=item.side_b_not_applicable_observation_ids,
+        side_a_profile_snapshot_id=side_a.snapshot_id,
+        side_b_profile_snapshot_id=side_b.snapshot_id,
+        profile_config_id=side_a.config.config_id,
+        scoring_config_id=config.config_id,
+        opening_audit_id=opening_audit_id,
+        event_id=side_a.target.event_id,
+        side_a_player_id=side_a.target.player_id,
+        side_b_player_id=side_b.target.player_id,
+        source_authority_id=side_a.target.source_authority_id,
+        environment=side_a.target.environment,
+        competition_context_id=side_a.target.competition_context_id,
+        rated=side_a.target.rated,
+        normalized_control_policy_id=side_a.target.normalized_control_policy_id,
+        normalized_control_id=side_a.target.normalized_control_id,
+        side_a_color=side_a.target.color,
+        side_b_color=side_b.target.color,
+    )
+
+
+def _scoring_records_from_kernel(
+    kernel: MatchupFeatureKernel,
+    side_a: PlayerProfileSnapshot,
+    side_b: PlayerProfileSnapshot,
+    config: MatchupScoringConfig,
+) -> tuple[tuple[OpeningPathAudit, ...], tuple[MatchupContribution, ...]]:
+    paths = tuple(
+        _opening_path_from_kernel(item, side_a, side_b, config)
+        for item in kernel.opening_path_audits
+    )
+    converted_audit_ids = {
+        source.audit_id: converted.audit_id
+        for source, converted in zip(kernel.opening_path_audits, paths, strict=True)
+    }
+    contributions = tuple(
+        _contribution_from_kernel(
+            item,
+            converted_audit_ids[item.opening_path_audit_id],
+            side_a,
+            side_b,
+            config,
+        )
+        for item in kernel.components
+    )
+    return paths, contributions
 
 
 def _opening_path_audits(
@@ -1946,21 +2084,17 @@ def score_player_matchup(
     rating_a, rating_b = _validate_profile_pair(side_a, side_b, config)
     _validate_matchup_rating_evidence_collisions(side_a, side_b)
     _validate_declared_metrics(side_a, config)
-    scoring_work = _scoring_work(side_a, side_b, config)
-    if scoring_work > config.max_scoring_work:
-        raise DomainValidationError(
-            f"matchup scoring work {scoring_work} exceeds configured cap {config.max_scoring_work}"
-        )
-    lineage_work = _preflight_matchup_lineage_work(side_a, side_b, config)
-    if lineage_work > config.max_scoring_work:
-        raise DomainValidationError(
-            f"matchup preflight aggregate lineage work {lineage_work} exceeds configured cap "
-            f"{config.max_scoring_work}"
-        )
+    kernel = _build_feature_kernel(side_a, side_b, config)
+    scoring_work = kernel.work
+    lineage_work = kernel.lineage_work
     baseline = rating_only_probabilities(rating_a.value, rating_b.value, config)
-    opening_paths = _opening_path_audits(side_a, side_b, config)
-    shared_ancestors = _shared_ancestor_paths(side_a, side_b)
-    contributions = _matchup_contributions(side_a, side_b, config, opening_paths)
+    opening_paths, contributions = _scoring_records_from_kernel(
+        kernel,
+        side_a,
+        side_b,
+        config,
+    )
+    shared_ancestors = kernel.shared_ancestor_paths
     constructed_lineage_work = _matchup_lineage_work(
         side_a,
         side_b,

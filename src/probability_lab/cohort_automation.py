@@ -297,6 +297,7 @@ class CohortAutomationPermissions:
     allow_engine_writes: bool = False
     allow_derived_writes: bool = False
     allow_output_writes: bool = False
+    allow_profile_writes: bool = False
 
     def __post_init__(self) -> None:
         if any(
@@ -307,6 +308,7 @@ class CohortAutomationPermissions:
                 self.allow_engine_writes,
                 self.allow_derived_writes,
                 self.allow_output_writes,
+                self.allow_profile_writes,
             )
         ):
             raise CohortAutomationError("automation permissions must be booleans")
@@ -318,6 +320,7 @@ class CohortAutomationPermissions:
             allow_engine_writes=self.allow_engine_writes,
             allow_derived_writes=self.allow_derived_writes,
             allow_output_writes=self.allow_output_writes,
+            allow_profile_writes=self.allow_profile_writes,
         )
 
 
@@ -355,6 +358,7 @@ def _preflight_local_contract(
             permissions.allow_engine_writes,
             permissions.allow_derived_writes,
             permissions.allow_output_writes,
+            permissions.allow_profile_writes,
         )
     ):
         return
@@ -403,7 +407,9 @@ def _preflight_local_contract(
             raise CohortAutomationError(
                 "analysis manifest must be a direct regular file"
             )
-    if not permissions.allow_output_writes:
+    if not (
+        permissions.allow_output_writes or permissions.allow_profile_writes
+    ):
         return
     current = spec.output_directory
     while True:

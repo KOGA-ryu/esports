@@ -90,6 +90,15 @@ def _spec(root: Path, store: Path, bundle_id: str, *, live: bool = False):
 
 
 class CohortAutomationTests(unittest.TestCase):
+    def test_profile_write_permission_is_independent_and_forwarded(self) -> None:
+        permissions = CohortAutomationPermissions(allow_profile_writes=True)
+
+        execution = permissions.execution_permissions()
+
+        self.assertTrue(execution.allow_profile_writes)
+        self.assertFalse(execution.allow_output_writes)
+        self.assertFalse(execution.allow_derived_writes)
+
     def test_default_dry_run_does_not_touch_source_or_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

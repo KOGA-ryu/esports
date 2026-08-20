@@ -86,6 +86,10 @@ quality, profitability, or an edge over any market.
   greedily packs bounded Stockfish windows, resumes completed game/config
   pairs, derives evidence, and creates per-player descriptive reports. Every
   network, engine, derived-store, and report permission remains explicit.
+- A frozen-cohort chronological matchup dataset builder with separate
+  retrospective-research and operational-replay timelines. It reconstructs
+  coefficient-free past-only rows with complete blocker/lineage receipts, but
+  does not fit a model, consume a holdout, or score a future target.
 - A deterministic annotated-game replay that regenerates strict SAN, separates
   source/mechanical/opening/engine/threshold facts, legally checks stored
   fixed-budget PVs before showing them as temporary alternatives, and records
@@ -132,13 +136,49 @@ writes, then explicitly allow the phases you want to execute:
 probability-lab automate-chess-cohort --spec /ABS/cohort-spec.json
 probability-lab automate-chess-cohort --spec /ABS/cohort-spec.json \
   --freeze-sources --live-source --run-engine \
-  --write-derived --write-reports
+  --write-derived --write-reports --write-profiles
 ```
 
 The first successful source phase freezes exact monthly corrections before
 Stockfish. Rerunning the same command resumes pending bounded batches rather
-than rediscovering “latest.” See
+than rediscovering “latest.” The profile phase publishes a separate rated-only
+evidence artifact per player: every selected game is still verified, excluded
+unrated games remain audited, and both retrospective and operational pregame
+rating timelines remain explicit. It does not manufacture matchup coefficients
+or a win probability. See
 [the cohort automation contract](docs/cohort-analysis.md).
+
+Prepare one strict two-player target without network, engine, fitting, scoring,
+or writes:
+
+```sh
+probability-lab prepare-chess-cohort-matchup \
+  --manifest /ABS/analysis-manifest.json \
+  --target-event /ABS/target-event.json
+```
+
+Add `--write` only to publish the canonical prepared-matchup and
+calibration-readiness receipts. A readiness receipt is not a fitted model or a
+probability. See [the frozen-cohort matchup contract](docs/cohort-matchup.md).
+
+Construct chronological matchup feature rows from every player in a frozen
+cohort, still without fitting or scoring:
+
+```sh
+probability-lab build-chess-matchup-training-dataset \
+  --manifest /ABS/analysis-manifest.json \
+  --mode retrospective-research \
+  --time-class blitz --time-control 300 \
+  --window-start 2026-08-01T00:00:00Z \
+  --window-end 2026-09-01T00:00:00Z
+```
+
+Run the same frozen window with `--mode operational-replay` to measure what the
+pipeline actually knew at each historical timestamp. Add `--write` only to
+create or exactly reuse the canonical dataset artifact. `rows_constructed` is
+not fit readiness or validation; sample-size, outcome-diversity, and sealed
+holdout gates remain separate. See
+[the chronological cohort dataset contract](docs/cohort-training.md).
 
 `inspect-pgn`, `report`, and `show-ledger` do not create a database. A missing
 read-only store is an error. Replaying the identical backtest is idempotent;
@@ -605,6 +645,59 @@ See [architecture](docs/architecture.md), the
 ParlAWL chess application is recorded in
 [ParlAWL integration notes](docs/parlawl-integration-notes.md); no code, cache,
 credential, or live service was imported.
+
+## Candidate inventory
+
+The game-centered, dual-perspective candidate boundary is documented in
+[`docs/candidate-inventory.md`](docs/candidate-inventory.md). Its CLI is dry-run
+by default and never fits or scores:
+
+```sh
+python -m probability_lab audit-chess-candidate-inventory \
+  --manifest /absolute/path/to/analysis-manifest.json
+```
+
+## Candidate corpus expansion
+
+The next planning-only boundary is documented in
+[`docs/candidate-expansion.md`](docs/candidate-expansion.md). It ranks exact
+player-month units from an outcome-blind structural projection and keeps all
+unseen archive yield explicitly unknown:
+
+```sh
+python -m probability_lab plan-chess-candidate-expansion \
+  --manifest /absolute/path/to/analysis-manifest.json
+```
+
+Dry run performs no acquisition, engine work, database write, fitting, scoring,
+or holdout construction. Selected units require a later explicit exact-bundle
+and store-locator binding before they can become a cohort source intent.
+
+Audit that exact local binding without invoking resolution or collection:
+
+```sh
+python -m probability_lab audit-chess-candidate-expansion-sources \
+  --manifest /absolute/path/to/analysis-manifest.json \
+  --store-bindings /absolute/path/to/private-store-bindings.json
+```
+
+The optional store-bindings file stays local and is excluded from every public
+identity. Omitting it produces explicit unbound statuses. An optional strict
+`--policy` supplies reviewed exact bundle selections; `--write` may publish
+only the canonical binding plan.
+
+Bind an explicit, outcome-blind chronological partition and dyadic dependence
+audit with a required reviewed spec:
+
+```sh
+python -m probability_lab audit-chess-candidate-partition \
+  --manifest /absolute/path/to/analysis-manifest.json \
+  --spec /absolute/path/to/partition-spec.json
+```
+
+This remains a retrospective planning receipt, not an untouched holdout or a
+training dataset. Add `--write` only to create or exactly reuse its canonical
+planning artifact.
 
 ## Deliberate non-goals
 

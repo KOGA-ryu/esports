@@ -16,7 +16,8 @@ is one game from one player's perspective and includes:
 - online/OTB environment, competition context, rated flag, normalized-control
   policy and value, color, and outcome;
 - optional typed `RatingEvidence` for each subject, carrying its value, evidence
-  ID, authority, rating pool, rating context, and UTC as-of time;
+  ID, authority, rating pool, rating context, normalized-control policy and
+  value, and UTC as-of time;
 - `OpeningEvidence` with an explicit `classified`, `unknown`, `ambiguous`, or
   `missing` status and exact vocabulary, corpus, and classifier identities;
 - one explicit `ProfileMeasurement` status for every configured metric/phase.
@@ -35,7 +36,9 @@ fail closed.
 `PlayerProfileConfig` binds every evidence identity above. Observations and
 targets that disagree with any binding are rejected. Pregame rating evidence
 must name the correct subject and cannot have an as-of time later than the
-event. Two records sharing a canonical event must either be one perspective or
+event. Its normalized control must also equal the observation or target, so a
+valid rating selected for one exact control cannot be detached and reused for
+another. Two records sharing a canonical event must either be one perspective or
 an exactly reciprocal pair: swapped players and ratings, opposite colors and
 results, and identical event, context, timing, control, and opening facts.
 
@@ -120,15 +123,54 @@ competition/rated/control/opening facts, the same profile configuration, and
 reciprocal typed rating evidence. Rating evidence must be timestamped, use the
 expected authority/pool/context, and remain pregame.
 
-`MatchupScoringConfig` redundantly binds the expected profile-config ID, metric
+`MatchupScoringConfig` derives the expected profile-config ID, metric
 vocabulary, evidence contexts, rating identities, opening vocabulary/corpus/
-classifier, and normalized-control policy. Its opening policy is fixed to
-`exact-terminal-v1`; a config cannot be reused against a merely similar profile.
+classifier, normalized-control policy, and exact normalized-control value from
+its fitted artifact. Its opening policy is fixed to `exact-terminal-v1`; a
+config cannot be reused against a merely similar profile or another control.
 
-The scorer first records a rating-only W/D/L baseline. The baseline's expected
+The scorer first records a rating-only W/D/L baseline. The shared
+`rating_only_probabilities_for_context(...)` function also exposes this exact
+coefficient-free baseline to chronological dataset construction. Its expected
 score is the Elo expectation; its draw share comes from frozen
 `base_draw_probability` and `draw_rating_decay` parameters while remaining
 mathematically feasible.
+
+### Shared coefficient-free feature kernel
+
+`build_matchup_feature_kernel(...)` is the only matchup feature algebra used by
+both chronological training and scoring. It accepts two reciprocal strictly
+prior profile snapshots, the exact ordered calibration feature definitions,
+the opening prior, and a work cap. It returns a content-addressed kernel with:
+
+- one canonical path audit for every observed opening-status/terminal-path key;
+- every coefficient-free metric/path/phase component and its exact lineage;
+- one receipt for every declared metric, with status `observed` or
+  `no_paired_evidence`, an explicit numeric value, component IDs, and a
+  deterministic receipt ID;
+- the complete feature-value mapping, profile/control bindings, structural and
+  lineage work, and shared-ancestor audit paths.
+
+For metric `m`, exact terminal path `p`, and phase `h`, define normalized quality
+`q` so larger is always better, segment shrinkage weight `s`, and opening
+compatibility `c`. The coefficient-free formula is:
+
+```text
+component(m,p,h) = c(p) * min(s_a(m,p,h), s_b(m,p,h))
+                         * (q_a(m,p,h) - q_b(m,p,h))
+
+feature(m) = fsum(component(m,p,h) for every paired exact-terminal component)
+```
+
+Its fixed identity is `matchup-unscaled-metric-contribution-sum-v1`. A metric
+without paired evidence receives a zero receipt; it is not omitted and no
+fallback coefficient is inferred. Only after the kernel is complete does the
+scorer multiply each component by the fitted coefficient for that metric.
+
+The target event's declared opening is checked only to ensure that the two
+target perspectives are reciprocal. It never filters historical paths,
+chooses a segment, or enters the feature formula. Training therefore cannot
+leak the target opening into a pregame feature row.
 
 For each opening-status/terminal-path key observed in the target
 control/color context:
@@ -172,11 +214,17 @@ would otherwise move the logits.
 
 ## Calibration and audit contract
 
-`MatchupScoringConfig` requires `calibration_id`, all expected identity bindings,
-and explicit per-metric logit scales. That identifier must name external development/training evidence where
-the coefficients and caps were selected. Merely freezing a coefficient does
-not make the resulting probabilities empirically calibrated. Until a
-walk-forward development fit and untouched tournament evaluation demonstrate
+`MatchupScoringConfig` accepts exactly one
+`FittedMatchupCalibrationArtifact`. Its calibration ID, per-metric scales,
+identity bindings, baseline constants, priors, cap, and work limit are derived
+from that artifact; the public constructor has no opaque-ID or free-coefficient
+bypass. Artifact construction and loading replay the deterministic development
+fit from retained chronological rows. See
+[`matchup-calibration.md`](matchup-calibration.md).
+
+A replayable development fit still is not empirical validation. The current
+fit status is explicitly `development_fit_unvalidated`, and a no-holdout fit is
+not production-forecast eligible. Until an untouched evaluation demonstrates
 calibration, outputs must be described as **research probabilities**.
 
 Every score retains:

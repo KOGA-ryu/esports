@@ -47,6 +47,7 @@ class CohortCliTests(unittest.TestCase):
             self.assertEqual("source_resolution_required", payload["phase"])
             self.assertFalse(payload["network_permission"])
             self.assertFalse(payload["engine_permission"])
+            self.assertFalse(payload["profile_write_permission"])
             self.assertEqual(before, _snapshot(root))
             self.assertFalse(spec.resolved_sources_path.exists())
             self.assertFalse(spec.frozen_manifest_path.exists())

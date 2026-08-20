@@ -257,10 +257,20 @@ class RatingEvidence:
     source_authority_id: str
     rating_pool_id: str
     competition_context_id: str
+    normalized_control_policy_id: str
+    normalized_control_id: str
     as_of_utc: datetime
 
     def __post_init__(self) -> None:
-        for field_name in ("subject_player_id", "evidence_id", "source_authority_id", "rating_pool_id", "competition_context_id"):
+        for field_name in (
+            "subject_player_id",
+            "evidence_id",
+            "source_authority_id",
+            "rating_pool_id",
+            "competition_context_id",
+            "normalized_control_policy_id",
+            "normalized_control_id",
+        ):
             object.__setattr__(self, field_name, _identifier(getattr(self, field_name), field_name))
         converted = _finite(self.value, "value")
         if not 0.0 < converted <= 100_000.0:
@@ -273,6 +283,8 @@ class RatingEvidence:
             "as_of_utc": utc_text(self.as_of_utc),
             "competition_context_id": self.competition_context_id,
             "evidence_id": self.evidence_id,
+            "normalized_control_id": self.normalized_control_id,
+            "normalized_control_policy_id": self.normalized_control_policy_id,
             "rating_pool_id": self.rating_pool_id,
             "source_authority_id": self.source_authority_id,
             "subject_player_id": self.subject_player_id,
@@ -379,8 +391,16 @@ class PlayerProfileObservation:
                     raise DomainValidationError(f"{field_name} must be RatingEvidence or None")
                 if evidence.subject_player_id != subject:
                     raise DomainValidationError(f"{field_name} has the wrong subject")
-                if evidence.as_of_utc > self.event_start_utc:
+                if evidence.as_of_utc >= self.event_start_utc:
                     raise DomainValidationError(f"{field_name} must be pregame evidence")
+                if (
+                    evidence.normalized_control_policy_id
+                    != self.normalized_control_policy_id
+                    or evidence.normalized_control_id != self.normalized_control_id
+                ):
+                    raise DomainValidationError(
+                        f"{field_name} normalized control disagrees with observation"
+                    )
         measurements = _bounded_tuple(
             self.measurements,
             "measurements",
@@ -477,8 +497,16 @@ class PlayerProfileTarget:
                     raise DomainValidationError(f"{field_name} must be RatingEvidence or None")
                 if evidence.subject_player_id != subject:
                     raise DomainValidationError(f"{field_name} has the wrong subject")
-                if evidence.as_of_utc > self.event_start_utc:
+                if evidence.as_of_utc >= self.event_start_utc:
                     raise DomainValidationError(f"{field_name} must be pregame evidence")
+                if (
+                    evidence.normalized_control_policy_id
+                    != self.normalized_control_policy_id
+                    or evidence.normalized_control_id != self.normalized_control_id
+                ):
+                    raise DomainValidationError(
+                        f"{field_name} normalized control disagrees with target"
+                    )
 
     def to_mapping(self) -> dict[str, object]:
         return {
@@ -1386,6 +1414,8 @@ def _validate_rating_binding(
         evidence.source_authority_id != config.rating_authority_id
         or evidence.rating_pool_id != config.rating_pool_id
         or evidence.competition_context_id != config.rating_context_id
+        or evidence.normalized_control_policy_id
+        != config.normalized_control_policy_id
     ):
         raise DomainValidationError(f"{field_name} rating identities disagree with profile config")
 

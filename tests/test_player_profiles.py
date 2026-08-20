@@ -78,7 +78,14 @@ def _config(*, prior: float = 2.0) -> PlayerProfileConfig:
     )
 
 
-def _rating(subject: str, event_id: str, start: datetime, value: float = 1500.0) -> RatingEvidence:
+def _rating(
+    subject: str,
+    event_id: str,
+    start: datetime,
+    value: float = 1500.0,
+    *,
+    normalized_control_id: str = "blitz",
+) -> RatingEvidence:
     return RatingEvidence(
         subject_player_id=subject,
         value=value,
@@ -86,6 +93,8 @@ def _rating(subject: str, event_id: str, start: datetime, value: float = 1500.0)
         source_authority_id=RATING_AUTHORITY,
         rating_pool_id=RATING_POOL,
         competition_context_id=RATING_CONTEXT,
+        normalized_control_policy_id=NORMALIZED_CONTROL_POLICY,
+        normalized_control_id=normalized_control_id,
         as_of_utc=start - timedelta(minutes=1),
     )
 
@@ -170,8 +179,18 @@ def _observation(
         color=color,
         outcome=outcome,
         opening=opening or _opening(),
-        player_rating_evidence=_rating(player, resolved_event_id, start) if ratings else None,
-        opponent_rating_evidence=_rating(resolved_opponent, resolved_event_id, start) if ratings else None,
+        player_rating_evidence=_rating(
+            player,
+            resolved_event_id,
+            start,
+            normalized_control_id=normalized_control_id,
+        ) if ratings else None,
+        opponent_rating_evidence=_rating(
+            resolved_opponent,
+            resolved_event_id,
+            start,
+            normalized_control_id=normalized_control_id,
+        ) if ratings else None,
         measurements=_measurements() if measurements is None else measurements,
     )
 
@@ -200,12 +219,45 @@ def _target(
         normalized_control_id=normalized_control_id,
         color=color,
         opening=_opening(status=OpeningStatus.MISSING, reason="pregame-unavailable"),
-        player_rating_evidence=_rating(player, event_id, start),
-        opponent_rating_evidence=_rating(opponent, event_id, start),
+        player_rating_evidence=_rating(
+            player,
+            event_id,
+            start,
+            normalized_control_id=normalized_control_id,
+        ),
+        opponent_rating_evidence=_rating(
+            opponent,
+            event_id,
+            start,
+            normalized_control_id=normalized_control_id,
+        ),
     )
 
 
 class PlayerProfileTests(unittest.TestCase):
+    def test_rating_evidence_must_be_strictly_before_event_start(self) -> None:
+        observation = _observation(0)
+        assert observation.player_rating_evidence is not None
+        with self.assertRaisesRegex(DomainValidationError, "pregame"):
+            replace(
+                observation,
+                player_rating_evidence=replace(
+                    observation.player_rating_evidence,
+                    as_of_utc=observation.event_start_utc,
+                ),
+            )
+
+        target = _target(1.0)
+        assert target.player_rating_evidence is not None
+        with self.assertRaisesRegex(DomainValidationError, "pregame"):
+            replace(
+                target,
+                player_rating_evidence=replace(
+                    target.player_rating_evidence,
+                    as_of_utc=target.event_start_utc,
+                ),
+            )
+
     def test_strict_pregame_boundary_excludes_overlap_equal_and_future(self) -> None:
         spec = _metric_spec()
         self.assertEqual(ARITHMETIC_MEAN_AGGREGATION, spec.aggregation)

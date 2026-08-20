@@ -4,6 +4,7 @@ from contextlib import AbstractContextManager
 from dataclasses import replace
 import hashlib
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from probability_lab.cohort import (
     CohortManifest,
     CohortPlayer,
     CohortSource,
+    build_cohort_player_profile_evidence,
     build_cohort_plan,
     execute_cohort,
     inspect_cohort_status,
@@ -35,7 +37,7 @@ from probability_lab.opening_classification import load_bundled_lichess_openings
 from probability_lab.performance import PerformanceEngineContract
 from probability_lab.stockfish import StockfishConfig
 from analysis_integration_support import create_legal_performance_run
-from test_performance_evidence import USERNAME, _create_source_store
+from test_performance_evidence import MONTH_JSON, USERNAME, _create_source_store
 
 
 def _tree_snapshot(root: Path) -> tuple[tuple[str, int, str], ...]:
@@ -112,7 +114,54 @@ def _manifest(root: Path, store: Path, *, batch_games: int = 50) -> CohortManife
     )
 
 
+def _prepare_derived_cohort(root: Path) -> tuple[CohortManifest, Path]:
+    store = root / "source.sqlite3"
+    _, engine = create_legal_performance_run(store, max_games=2)
+    manifest = replace(
+        _manifest(root, store),
+        engine=CohortEngine(contract=engine.contract, timeout_seconds=30.0),
+    )
+    frozen = (root / "cohort.json").resolve()
+    write_cohort_manifest(frozen, manifest)
+    result = execute_cohort(
+        manifest,
+        frozen_manifest_path=frozen,
+        permissions=CohortExecutionPermissions(allow_derived_writes=True),
+        engine_factory=lambda config: (_ for _ in ()).throw(
+            AssertionError("derived fixture restarted its complete engine")
+        ),
+        opening_book=_opening_book(),
+    )
+    if result.status.players[0].derived_state != "complete":
+        raise AssertionError("derived fixture did not reach complete evidence")
+    return manifest, frozen
+
+
 class CohortTests(unittest.TestCase):
+    def test_public_profile_bridge_rebuilds_only_a_fully_derived_player(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            manifest, _ = _prepare_derived_cohort(root)
+            before = _tree_snapshot(root)
+
+            artifact = build_cohort_player_profile_evidence(
+                manifest,
+                USERNAME,
+                opening_book=_opening_book(),
+            )
+
+            self.assertEqual(
+                USERNAME, artifact.profile_batch.selection.tracked_username
+            )
+            self.assertEqual(2, artifact.verified_game_count)
+            self.assertEqual(before, _tree_snapshot(root))
+            with self.assertRaisesRegex(CohortError, "not present"):
+                build_cohort_player_profile_evidence(
+                    manifest,
+                    "not-in-this-cohort",
+                    opening_book=_opening_book(),
+                )
+
     def test_manifest_round_trip_is_canonical_and_tamper_fails(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -139,6 +188,15 @@ class CohortTests(unittest.TestCase):
             self.assertEqual(count, path.stat().st_size)
             self.assertEqual(0o600, path.stat().st_mode & 0o777)
             self.assertEqual(manifest, load_cohort_manifest(path))
+            alternate_parent = root / "alternate"
+            alternate_parent.mkdir()
+            alternate_path = alternate_parent / path.name
+            alternate_path.write_bytes(path.read_bytes())
+            alternate_path.chmod(0o600)
+            symlink_parent = root / "symlink-parent"
+            os.symlink(alternate_parent, symlink_parent)
+            with self.assertRaisesRegex(CohortError, "canonical and direct"):
+                load_cohort_manifest(symlink_parent / path.name)
             mapping = json.loads(path.read_text())
             mapping["engine"]["node_limit"] = 2_000
             with self.assertRaisesRegex(CohortError, "config_id"):
@@ -155,6 +213,62 @@ class CohortTests(unittest.TestCase):
                         contract=manifest.engine.contract,
                         timeout_seconds=timeout,
                     )
+
+    def test_exact_reuse_rebinds_report_and_profile_final_pathnames(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            report_mapping = {"artifact": "report-rebind-fixture"}
+            report_raw = cohort_module._artifact_bytes(report_mapping)
+            profile_raw = b'{"artifact":"profile-rebind-fixture"}\n'
+            cases = (
+                (
+                    "report",
+                    root / "report.json",
+                    report_raw,
+                    lambda path: cohort_module._existing_artifact_is_exact(
+                        path, report_mapping
+                    ),
+                ),
+                (
+                    "profile",
+                    root / "profile.json",
+                    profile_raw,
+                    lambda path: cohort_module._existing_artifact_bytes_are_exact(
+                        path,
+                        profile_raw,
+                        maximum=cohort_module.MAX_COHORT_PROFILE_OUTPUT_BYTES,
+                    ),
+                ),
+            )
+            real_read = cohort_module.os.read
+            for label, path, expected, verify in cases:
+                with self.subTest(label=label):
+                    path.write_bytes(expected)
+                    path.chmod(0o600)
+                    replacement = root / f"{label}-replacement.json"
+                    replacement.write_bytes(expected)
+                    replacement.chmod(0o600)
+                    displaced = root / f"{label}-displaced.json"
+                    swapped = False
+
+                    def swap_after_read(descriptor: int, size: int) -> bytes:
+                        nonlocal swapped
+                        body = real_read(descriptor, size)
+                        if not swapped:
+                            cohort_module.os.replace(path, displaced)
+                            cohort_module.os.replace(replacement, path)
+                            swapped = True
+                        return body
+
+                    with patch.object(
+                        cohort_module.os, "read", side_effect=swap_after_read
+                    ):
+                        with self.assertRaisesRegex(
+                            CohortError,
+                            "pathname changed while being verified",
+                        ):
+                            verify(path)
+                    self.assertTrue(swapped)
 
     def test_plan_verifies_exact_source_and_respects_position_cap(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -220,8 +334,12 @@ class CohortTests(unittest.TestCase):
 
             self.assertEqual("dry-run-read-only", result.mode)
             self.assertEqual(before, _tree_snapshot(root))
-            self.assertEqual("unsupported", result.status.profile_state)
+            self.assertEqual("blocked", result.status.profile_state)
             self.assertEqual("unsupported", result.status.comparison_state)
+            self.assertEqual(
+                "target_event_identity_and_fitted_calibration_required_v1",
+                result.status.comparison_reason,
+            )
             self.assertEqual("performance_ready", result.status.players[0].state)
 
     def test_runtime_engine_mismatch_fails_before_store_write(self) -> None:
@@ -468,6 +586,127 @@ class CohortTests(unittest.TestCase):
             self.assertIsNone(result.final_report_id)
             self.assertEqual(before, _tree_snapshot(root))
 
+    def test_profile_permission_waits_for_complete_derived_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = root / "source.sqlite3"
+            _, engine = create_legal_performance_run(store, max_games=2)
+            manifest = replace(
+                _manifest(root, store),
+                engine=CohortEngine(
+                    contract=engine.contract,
+                    timeout_seconds=30.0,
+                ),
+            )
+            frozen = (root / "cohort.json").resolve()
+            write_cohort_manifest(frozen, manifest)
+            before = _tree_snapshot(root)
+
+            with patch.object(
+                cohort_module,
+                "build_player_profile_evidence",
+                side_effect=AssertionError("profile builder crossed prerequisite"),
+            ):
+                result = execute_cohort(
+                    manifest,
+                    frozen_manifest_path=frozen,
+                    permissions=CohortExecutionPermissions(
+                        allow_profile_writes=True
+                    ),
+                    engine_factory=lambda config: (_ for _ in ()).throw(
+                        AssertionError("profile-only progress started the engine")
+                    ),
+                    opening_book=_opening_book(),
+                )
+
+            self.assertEqual("complete", result.status.players[0].performance_state)
+            self.assertEqual("ready", result.status.players[0].derived_state)
+            self.assertEqual("blocked", result.status.players[0].profile_state)
+            self.assertEqual("blocked", result.status.profile_state)
+            self.assertIsNone(result.players[0].profile_artifact_id)
+            self.assertEqual(before, _tree_snapshot(root))
+
+    def test_profile_build_failure_is_typed_and_inspection_stays_read_only(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, frozen = _prepare_derived_cohort(root)
+            before = _tree_snapshot(root)
+
+            with patch.object(
+                cohort_module,
+                "build_player_profile_evidence",
+                side_effect=RuntimeError("deterministic profile fixture failure"),
+            ):
+                status = inspect_cohort_status(
+                    manifest, opening_book=_opening_book()
+                )
+                self.assertEqual("complete", status.players[0].derived_state)
+                self.assertEqual("ready", status.players[0].report_state)
+                self.assertEqual("error", status.players[0].profile_state)
+                self.assertEqual(
+                    "profile_evidence_verification_failed",
+                    status.players[0].profile_reason,
+                )
+                self.assertEqual("error", status.profile_state)
+                self.assertEqual(
+                    "player_profile_evidence_verification_failed",
+                    status.profile_reason,
+                )
+                self.assertIsNone(status.players[0].profile_artifact_id)
+                self.assertIsNone(status.profile_counts)
+                self.assertEqual(before, _tree_snapshot(root))
+
+                with self.assertRaisesRegex(
+                    CohortError, "profile evidence failed exact verification"
+                ):
+                    execute_cohort(
+                        manifest,
+                        frozen_manifest_path=frozen,
+                        permissions=CohortExecutionPermissions(
+                            allow_profile_writes=True
+                        ),
+                        engine_factory=lambda config: (_ for _ in ()).throw(
+                            AssertionError("profile failure restarted the engine")
+                        ),
+                        opening_book=_opening_book(),
+                    )
+
+            self.assertEqual(before, _tree_snapshot(root))
+
+    def test_profile_build_failure_does_not_block_report_only_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, frozen = _prepare_derived_cohort(root)
+
+            with patch.object(
+                cohort_module,
+                "build_player_profile_evidence",
+                side_effect=RuntimeError("deterministic profile fixture failure"),
+            ):
+                result = execute_cohort(
+                    manifest,
+                    frozen_manifest_path=frozen,
+                    permissions=CohortExecutionPermissions(
+                        allow_output_writes=True
+                    ),
+                    engine_factory=lambda config: (_ for _ in ()).throw(
+                        AssertionError("report-only execution restarted the engine")
+                    ),
+                    opening_book=_opening_book(),
+                )
+
+            self.assertEqual("complete", result.status.players[0].report_state)
+            self.assertEqual("complete", result.status.report_state)
+            self.assertTrue(result.players[0].report_path.is_file())
+            self.assertTrue(result.final_report_path.is_file())
+            self.assertEqual("error", result.status.players[0].profile_state)
+            self.assertEqual(
+                "profile_evidence_verification_failed",
+                result.status.players[0].profile_reason,
+            )
+            self.assertEqual("error", result.status.profile_state)
+            self.assertIsNone(result.players[0].profile_artifact_id)
+
     def test_derived_progress_does_not_require_output_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -500,6 +739,20 @@ class CohortTests(unittest.TestCase):
             self.assertEqual("derived_complete", result.status.players[0].state)
             self.assertEqual("complete", result.status.players[0].derived_state)
             self.assertEqual("ready", result.status.players[0].report_state)
+            self.assertEqual("ready", result.status.players[0].profile_state)
+            self.assertEqual("ready", result.status.profile_state)
+            self.assertIsNotNone(result.status.players[0].profile_artifact_id)
+            self.assertIsNotNone(result.status.players[0].profile_counts)
+            self.assertEqual(
+                2, result.status.players[0].profile_counts.verified_games
+            )
+            self.assertEqual(
+                2, result.status.players[0].profile_counts.included_games
+            )
+            self.assertEqual(
+                result.status.players[0].profile_counts,
+                result.status.profile_counts,
+            )
             self.assertFalse(manifest.output_directory.exists())
             self.assertEqual(result.status, inspect_cohort_status(manifest))
 
@@ -507,7 +760,12 @@ class CohortTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             store = root / "source.sqlite3"
-            _create_source_store(store)
+            source_payload = json.loads(MONTH_JSON.read_text())
+            source_payload["games"][0]["rated"] = False
+            _create_source_store(
+                store,
+                json_body=json.dumps(source_payload, separators=(",", ":")).encode(),
+            )
             from analysis_integration_support import LegalPositionEngine
 
             engine = LegalPositionEngine()
@@ -539,6 +797,7 @@ class CohortTests(unittest.TestCase):
                 allow_engine_writes=True,
                 allow_derived_writes=True,
                 allow_output_writes=True,
+                allow_profile_writes=True,
             )
             first = execute_cohort(
                 manifest,
@@ -556,6 +815,35 @@ class CohortTests(unittest.TestCase):
             self.assertEqual("complete", first.status.players[0].derived_state)
             self.assertEqual("complete", first.status.players[0].report_state)
             self.assertEqual("complete", first.status.report_state)
+            self.assertEqual("complete", first.status.profile_state)
+            self.assertEqual("complete", first.status.players[0].profile_state)
+            self.assertIsNotNone(first.players[0].profile_artifact_id)
+            self.assertTrue(first.players[0].profile_artifact_path.is_file())
+            self.assertEqual(
+                0o600,
+                first.players[0].profile_artifact_path.stat().st_mode & 0o777,
+            )
+            self.assertEqual(2, first.players[0].profile_counts.verified_games)
+            self.assertEqual(1, first.players[0].profile_counts.included_games)
+            self.assertEqual(1, first.players[0].profile_counts.excluded_games)
+            self.assertEqual(
+                first.players[0].profile_counts,
+                first.status.profile_counts,
+            )
+            published_profile = json.loads(
+                first.players[0].profile_artifact_path.read_text()
+            )
+            self.assertEqual(
+                first.players[0].profile_artifact_id,
+                published_profile["artifact_id"],
+            )
+            self.assertEqual(
+                manifest.manifest_id,
+                published_profile["cohort_manifest_id"],
+            )
+            self.assertEqual(
+                1, published_profile["counts"]["excluded_games"]
+            )
             self.assertNotIn(
                 "derived_evidence_replay_required",
                 first.status.players[0].reason_codes,
@@ -588,6 +876,12 @@ class CohortTests(unittest.TestCase):
             )
             self.assertEqual(first.final_report_id, dry_reinspection.final_report_id)
             self.assertEqual("analysis_complete", dry_reinspection.status.players[0].state)
+
+            assert first.players[0].profile_artifact_path is not None
+            first.players[0].profile_artifact_path.chmod(0o644)
+            with self.assertRaisesRegex(CohortError, "exact mode 0600"):
+                inspect_cohort_status(manifest, opening_book=_opening_book())
+            first.players[0].profile_artifact_path.chmod(0o600)
 
             assert first.players[0].report_path is not None
             first.players[0].report_path.chmod(0o644)
