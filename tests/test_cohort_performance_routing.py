@@ -1,0 +1,426 @@
+from __future__ import annotations
+
+from contextlib import nullcontext
+from dataclasses import replace
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from probability_lab.chesscom import (
+    ChessComCollector,
+    ChessComEvidenceStore,
+    ChessComRequest,
+)
+from probability_lab.chesscom_variant_quarantine import (
+    ChessComStandardSubsetCollector,
+    ChessComStandardSubsetEvidenceStore,
+)
+from probability_lab.cohort import (
+    CohortAnalysis,
+    CohortEngine,
+    CohortManifest,
+    CohortPlayer,
+    CohortSource,
+    build_cohort_plan,
+    write_cohort_manifest,
+)
+from probability_lab.cohort_performance_routing import (
+    DEFAULT_COHORT_PERFORMANCE_ROUTING_POLICY,
+    LEGACY_PERFORMANCE_PERSISTENCE_V1,
+    SOURCE_REPLAYED_PERFORMANCE_PERSISTENCE_V2,
+    CohortPerformanceExecutionPermissions,
+    CohortPerformanceExecutionResult,
+    CohortPerformancePlan,
+    CohortPerformanceRoutingError,
+    build_cohort_performance_plan,
+    execute_cohort_performance,
+    render_cohort_performance_plan_bytes,
+)
+from probability_lab.move_vocabulary import DEFAULT_MOVE_VOCABULARY
+from probability_lab.performance import PerformanceEngineContract
+from probability_lab.performance_run_contracts import performance_run_version
+
+from test_cohort import _tree_snapshot
+from test_performance_evidence import RETRIEVED, USERNAME, _FakeEngine
+from test_performance_source_contracts import (
+    MONTH_JSON,
+    MONTH_PGN,
+    _SequenceClient,
+    _first_pgn_only,
+    _mixed_json,
+)
+
+
+def _replace_username(raw: bytes, username: str) -> bytes:
+    return raw.replace(USERNAME.encode("utf-8"), username.encode("utf-8"))
+
+
+def _legacy_store(path: Path, username: str = USERNAME) -> str:
+    store = ChessComEvidenceStore(path)
+    collector = ChessComCollector(
+        _SequenceClient(
+            [
+                _replace_username(MONTH_JSON.read_bytes(), username),
+                _replace_username(MONTH_PGN.read_bytes(), username),
+            ]
+        ),
+        store,
+        clock=lambda: RETRIEVED,
+    )
+    json_result = collector.collect(ChessComRequest.month_json(username, 2025, 1))
+    pgn_result = collector.collect(ChessComRequest.month_pgn(username, 2025, 1))
+    return store.record_month_bundle(
+        json_result,
+        pgn_result,
+        assessed_at_utc=RETRIEVED,
+    )
+
+
+def _subset_store(path: Path, username: str = USERNAME) -> str:
+    store = ChessComStandardSubsetEvidenceStore(path)
+    collector = ChessComStandardSubsetCollector(
+        _SequenceClient(
+            [
+                _replace_username(_mixed_json(), username),
+                _replace_username(_first_pgn_only(), username),
+            ]
+        ),  # type: ignore[arg-type]
+        store,
+        clock=lambda: RETRIEVED,
+    )
+    json_result = collector.collect(ChessComRequest.month_json(username, 2025, 1))
+    pgn_result = collector.collect(ChessComRequest.month_pgn(username, 2025, 1))
+    return store.record_month_bundle(
+        json_result,
+        pgn_result,
+        assessed_at_utc=RETRIEVED,
+    )
+
+
+def _source(path: Path, username: str, bundle_id: str) -> CohortSource:
+    from probability_lab.chesscom_inventory import (
+        read_trusted_chesscom_bundle_inventory,
+    )
+
+    inventory = read_trusted_chesscom_bundle_inventory(
+        path,
+        username=username,
+        year=2025,
+        month=1,
+        max_bundles=64,
+    )
+    row = next(item for item in inventory.bundles if item.bundle_id == bundle_id)
+    return CohortSource(
+        year=row.year,
+        month=row.month,
+        bundle_id=row.bundle_id,
+        json_acquisition_id=row.json_acquisition_id,
+        pgn_acquisition_id=row.pgn_acquisition_id,
+        json_content_hash=row.json_content_hash,
+        pgn_content_hash=row.pgn_content_hash,
+        json_retrieved_at_utc="2025-02-01T00:00:00Z",
+        pgn_retrieved_at_utc="2025-02-01T00:00:00Z",
+        game_count=row.game_count,
+    )
+
+
+def _manifest(
+    root: Path,
+    players: tuple[tuple[str, Path, str], ...],
+    *,
+    batch_games: int = 20,
+) -> CohortManifest:
+    engine = replace(
+        _FakeEngine().contract,
+        engine_resolved_path=str((root / "stockfish-fake").resolve()),
+    )
+    engine_path = Path(engine.engine_resolved_path)
+    engine_path.parent.mkdir(parents=True, exist_ok=True)
+    engine_path.write_bytes(b"synthetic engine placeholder\n")
+    engine_path.chmod(0o700)
+    return CohortManifest(
+        cohort_key="routing-fixture",
+        resolved_source_id="chess-cohort-resolved-sources-v1:" + "c" * 64,
+        output_directory=root.resolve(),
+        engine=CohortEngine(contract=engine, timeout_seconds=30.0),
+        analysis=CohortAnalysis(
+            batch_games=batch_games,
+            max_total_games=100,
+            max_total_positions=10_000,
+            max_runs_per_player=16,
+            move_vocabulary_id=DEFAULT_MOVE_VOCABULARY.vocabulary_id,
+            opening_corpus_id="opening-corpus-v1:" + "d" * 64,
+            minimum_group_games=1,
+            minimum_group_moves=1,
+        ),
+        players=tuple(
+            CohortPlayer(
+                username=username,
+                store_path=path.resolve(),
+                sources=(_source(path, username, bundle_id),),
+            )
+            for username, path, bundle_id in sorted(players)
+        ),
+    )
+
+
+class CohortPerformanceRoutingTests(unittest.TestCase):
+    def test_policy_is_exact_content_addressed_and_forgery_closed(self) -> None:
+        policy = DEFAULT_COHORT_PERFORMANCE_ROUTING_POLICY
+        self.assertEqual(
+            "chess-cohort-performance-routing-policy-v1:"
+            "b1fb28e8d593b77b336e576bfb94800a87c952f9c3d7450edd3871d3fff6ceac",
+            policy.policy_id,
+        )
+        self.assertEqual(policy.policy_id, policy.to_mapping()["policy_id"])
+        with self.assertRaises(CohortPerformanceRoutingError):
+            replace(policy, routes=tuple(reversed(policy.routes)))
+        forged = object.__new__(CohortPerformancePlan)
+        with self.assertRaises(CohortPerformanceRoutingError):
+            forged.to_mapping()
+        forged_result = object.__new__(CohortPerformanceExecutionResult)
+        with self.assertRaises(Exception):
+            forged_result.to_mapping()
+
+    def test_legacy_route_preserves_old_plan_and_is_read_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            store = root / "legacy.sqlite3"
+            bundle_id = _legacy_store(store)
+            manifest = _manifest(root, ((USERNAME, store, bundle_id),))
+            legacy_before = build_cohort_plan(manifest)
+            before = _tree_snapshot(root)
+
+            first = build_cohort_performance_plan(manifest)
+            second = build_cohort_performance_plan(manifest)
+            rendered = render_cohort_performance_plan_bytes(first)
+
+            self.assertEqual(before, _tree_snapshot(root))
+            self.assertEqual(legacy_before, build_cohort_plan(manifest))
+            self.assertEqual(legacy_before.plan_id, build_cohort_plan(manifest).plan_id)
+            self.assertEqual(first, second)
+            self.assertEqual(first.plan_id, second.plan_id)
+            self.assertEqual(first.artifact_id, second.artifact_id)
+            self.assertEqual(2, first.pending_game_count)
+            self.assertEqual(2, first.selected_game_count)
+            self.assertEqual(0, first.excluded_game_count)
+            self.assertEqual(
+                LEGACY_PERFORMANCE_PERSISTENCE_V1,
+                first.sources[0].route.persistence_route,
+            )
+            self.assertNotIn(str(store).encode("utf-8"), rendered)
+            self.assertTrue(rendered.endswith(b"\n"))
+
+    def test_subset_route_never_calls_the_legacy_planner(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            store = root / "subset.sqlite3"
+            bundle_id = _subset_store(store)
+            manifest = _manifest(root, ((USERNAME, store, bundle_id),))
+            with patch(
+                "probability_lab.cohort_performance_routing.plan_performance_batch",
+                side_effect=AssertionError("subset reached legacy planner"),
+            ):
+                plan = build_cohort_performance_plan(manifest)
+            with self.assertRaises(Exception):
+                build_cohort_plan(manifest)
+
+        source = plan.sources[0]
+        self.assertEqual(
+            SOURCE_REPLAYED_PERFORMANCE_PERSISTENCE_V2,
+            source.route.persistence_route,
+        )
+        self.assertEqual("performance-analysis-run-v2", source.route.run_namespace)
+        self.assertEqual(1, source.quarantined_source_game_count)
+        self.assertEqual(1, plan.selected_game_count)
+        self.assertEqual(1, plan.pending_game_count)
+
+    def test_mixed_v1_v2_plan_is_deterministic_and_exactly_routed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            legacy_path = root / "alpha.sqlite3"
+            subset_path = root / "beta.sqlite3"
+            legacy_user = "alpha-fixture"
+            subset_user = "beta-fixture"
+            legacy_id = _legacy_store(legacy_path, legacy_user)
+            subset_id = _subset_store(subset_path, subset_user)
+            manifest = _manifest(
+                root,
+                (
+                    (subset_user, subset_path, subset_id),
+                    (legacy_user, legacy_path, legacy_id),
+                ),
+            )
+            plan = build_cohort_performance_plan(manifest)
+            repeated = build_cohort_performance_plan(manifest)
+            frozen = (root / "manifest.json").resolve()
+            write_cohort_manifest(frozen, manifest)
+            engine = _FakeEngine(manifest.engine.contract)
+            executed = execute_cohort_performance(
+                manifest,
+                frozen_manifest_path=frozen,
+                permissions=CohortPerformanceExecutionPermissions(
+                    allow_engine_writes=True
+                ),
+                engine_factory=lambda _: nullcontext(engine),  # type: ignore[arg-type]
+                clock=lambda: RETRIEVED,
+            )
+
+        self.assertEqual(plan, repeated)
+        self.assertEqual(
+            (LEGACY_PERFORMANCE_PERSISTENCE_V1, SOURCE_REPLAYED_PERFORMANCE_PERSISTENCE_V2),
+            tuple(item.route.persistence_route for item in plan.sources),
+        )
+        self.assertEqual(3, plan.declared_game_count)
+        self.assertEqual(3, plan.selected_game_count)
+        self.assertEqual(
+            (1, 2),
+            tuple(
+                performance_run_version(item.run_id)
+                for item in executed.executions
+                if item.run_id is not None
+            ),
+        )
+
+    def test_public_plan_replay_rejects_pending_and_manifest_forgery(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            store = root / "legacy.sqlite3"
+            bundle_id = _legacy_store(store)
+            manifest = _manifest(root, ((USERNAME, store, bundle_id),))
+            plan = build_cohort_performance_plan(manifest)
+            window = plan.sources[0].windows[0]
+            forged_window = replace(window, pending_game_ids=())
+            forged_source = replace(plan.sources[0], windows=(forged_window,))
+            forged_plan = replace(
+                plan,
+                sources=(forged_source,),
+                pending_game_count=0,
+            )
+            with self.assertRaisesRegex(
+                CohortPerformanceRoutingError, "differs from complete source replay"
+            ):
+                forged_plan.to_mapping()
+
+            source = manifest.players[0].sources[0]
+            fake_source = replace(
+                source,
+                bundle_id="chesscom-month-bundle-v2:" + "f" * 64,
+            )
+            fake_player = replace(manifest.players[0], sources=(fake_source,))
+            fake_manifest = replace(manifest, players=(fake_player,))
+            with self.assertRaises(CohortPerformanceRoutingError):
+                build_cohort_performance_plan(fake_manifest)
+
+    def test_dry_run_authenticates_frozen_manifest_without_engine_or_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            store = root / "subset.sqlite3"
+            bundle_id = _subset_store(store)
+            manifest = _manifest(root, ((USERNAME, store, bundle_id),))
+            frozen = (root / "manifest.json").resolve()
+            write_cohort_manifest(frozen, manifest)
+            before = _tree_snapshot(root)
+            with (
+                patch(
+                    "probability_lab.cohort_performance_routing.run_performance_batch",
+                    side_effect=AssertionError("dry run called v1 writer"),
+                ),
+                patch(
+                    "probability_lab.cohort_performance_routing.run_performance_source_batch",
+                    side_effect=AssertionError("dry run called v2 writer"),
+                ),
+            ):
+                result = execute_cohort_performance(
+                    manifest,
+                    frozen_manifest_path=frozen,
+                    engine_factory=lambda _: (_ for _ in ()).throw(
+                        AssertionError("dry run opened engine")
+                    ),
+                )
+                mapping = result.to_mapping()
+                with self.assertRaises(CohortPerformanceRoutingError):
+                    replace(
+                        result,
+                        frozen_manifest_path=(root / "missing.json").resolve(),
+                    ).to_mapping()
+            after = _tree_snapshot(root)
+
+        self.assertEqual(before, after)
+        self.assertEqual("dry-run-read-only", result.mode)
+        self.assertEqual([], mapping["executions"])
+        self.assertEqual("not-requested", mapping["database_write_status"])
+        self.assertFalse(mapping["engine_invocation_claimed"])
+        self.assertFalse(mapping["writer_invocation_claimed"])
+
+    def test_explicit_execution_uses_v1_and_v2_and_resumes_without_engine(self) -> None:
+        for kind in ("legacy", "subset"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                store = root / f"{kind}.sqlite3"
+                bundle_id = (
+                    _legacy_store(store)
+                    if kind == "legacy"
+                    else _subset_store(store)
+                )
+                manifest = _manifest(root, ((USERNAME, store, bundle_id),))
+                frozen = (root / "manifest.json").resolve()
+                write_cohort_manifest(frozen, manifest)
+                engine = _FakeEngine(manifest.engine.contract)
+                result = execute_cohort_performance(
+                    manifest,
+                    frozen_manifest_path=frozen,
+                    permissions=CohortPerformanceExecutionPermissions(
+                        allow_engine_writes=True
+                    ),
+                    engine_factory=lambda _: nullcontext(engine),  # type: ignore[arg-type]
+                    clock=lambda: RETRIEVED,
+                )
+                outcome = result.executions[0]
+                self.assertEqual(
+                    "verified-persisted-runs-after-explicit-request",
+                    result.mode,
+                )
+                self.assertIsNotNone(outcome.run_id)
+                assert outcome.run_id is not None
+                self.assertEqual(1 if kind == "legacy" else 2, performance_run_version(outcome.run_id))
+                self.assertEqual(0, result.plan.pending_game_count)
+                mapping = result.to_mapping()
+                self.assertEqual(
+                    "persisted-runs-replayed-and-verified",
+                    mapping["database_write_status"],
+                )
+                with self.assertRaises(CohortPerformanceRoutingError):
+                    replace(
+                        result,
+                        executions=(
+                            replace(
+                                outcome,
+                                analysed_game_count=0,
+                                already_completed_count=(
+                                    outcome.selected_game_count
+                                ),
+                            ),
+                        ),
+                    ).to_mapping()
+                repeated = execute_cohort_performance(
+                    manifest,
+                    frozen_manifest_path=frozen,
+                    permissions=CohortPerformanceExecutionPermissions(
+                        allow_engine_writes=True
+                    ),
+                    engine_factory=lambda _: (_ for _ in ()).throw(
+                        AssertionError("exact resume reopened engine")
+                    ),
+                    clock=lambda: RETRIEVED,
+                )
+                self.assertEqual(
+                    "verified-no-pending-after-explicit-request",
+                    repeated.mode,
+                )
+                self.assertEqual((), repeated.executions)
+
+
+if __name__ == "__main__":
+    unittest.main()

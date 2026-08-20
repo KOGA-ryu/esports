@@ -67,6 +67,11 @@ quality, profitability, or an edge over any market.
   inventory adapters accept that v2 lineage only after replaying its complete
   retained source receipt. This does not unlock holdout use, fitting, or
   scoring.
+- A content-addressed cohort performance router maps legacy full-month sources
+  only to the v1 writer and standard-subset sources only to the source-replayed
+  v2 writer. Planning is read-only, dry-run execution starts no engine, and
+  exact resume retains separate stable-plan and pending-snapshot identities.
+  See [cohort performance routing](docs/cohort-performance-routing.md).
 - A content-addressed June--July development seal and August-only temporal
   holdout replay. Evaluation runs only the rating baseline and one frozen
   feature variant, with a deterministic paired UTC-day bootstrap.
