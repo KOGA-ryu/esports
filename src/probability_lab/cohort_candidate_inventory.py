@@ -13,6 +13,7 @@ import hashlib
 from pathlib import Path
 import re
 
+from probability_lab.canonical import canonical_json, semantic_id
 from probability_lab.candidate_inventory import (
     CANDIDATE_INVENTORY_CONTRACT_VERSION,
     CandidateAcquisition,
@@ -23,6 +24,7 @@ from probability_lab.candidate_inventory import (
     build_game_candidate_inventory,
     render_game_candidate_inventory_bytes,
     validate_candidate_publication_receipt,
+    validate_game_candidate_inventory,
     validate_game_candidate_inventory_bytes,
     write_game_candidate_inventory,
 )
@@ -97,8 +99,6 @@ class CohortCandidateFileReceipt:
 
     @property
     def _unchecked_receipt_id(self) -> str:
-        from probability_lab.canonical import semantic_id
-
         return semantic_id(
             "cohort-candidate-file-receipt-v1",
             self._unchecked_to_mapping(),
@@ -145,15 +145,24 @@ class CohortCandidateInventoryResult:
             raise CohortCandidateInventoryError(
                 "result publication status disagrees with write permission"
             )
-        expected_name = (
-            "candidate-inventory-"
-            f"{self.inventory.inventory_id.rsplit(':', 1)[1]}.json"
-        )
+        try:
+            validate_game_candidate_inventory(self.inventory)
+        except CandidateInventoryError as exc:
+            raise CohortCandidateInventoryError(
+                "result inventory failed complete retained-source replay"
+            ) from exc
+        inventory_mapping = self.inventory._unchecked_to_mapping()
+        inventory_id = inventory_mapping["inventory_id"]
+        if not isinstance(inventory_id, str):
+            raise CohortCandidateInventoryError(
+                "result inventory identity is malformed"
+            )
+        expected_name = f"candidate-inventory-{inventory_id.rsplit(':', 1)[1]}.json"
         if self.file_receipt.path.name != expected_name:
             raise CohortCandidateInventoryError(
                 "result publication path disagrees with inventory identity"
             )
-        raw = render_game_candidate_inventory_bytes(self.inventory)
+        raw = (canonical_json(inventory_mapping) + "\n").encode("utf-8")
         if (
             self.file_receipt.sha256 != hashlib.sha256(raw).hexdigest()
             or self.file_receipt.byte_count != len(raw)
@@ -179,8 +188,6 @@ class CohortCandidateInventoryResult:
 
     @property
     def result_id(self) -> str:
-        from probability_lab.canonical import semantic_id
-
         self.__post_init__()
         return semantic_id(
             "cohort-candidate-inventory-result-v1",
@@ -206,7 +213,7 @@ class CohortCandidateInventoryResult:
             "inventory": {
                 "contract_version": CANDIDATE_INVENTORY_CONTRACT_VERSION,
                 "coverage": coverage.to_mapping(),
-                "inventory_id": self.inventory.inventory_id,
+                "inventory_id": self.inventory._unchecked_inventory_id,
             },
             "manifest_id": self.manifest_id,
             "mode": self._unchecked_mode,
@@ -259,19 +266,22 @@ def _completed_file_receipt(value: _CandidateWriteOutcome) -> CohortCandidateFil
     )
 
 
-def build_cohort_game_candidate_inventory(
+def _rebuild_cohort_game_candidate_inventory(
     manifest: CohortManifest,
     *,
-    write_output: bool = False,
     opening_book: OpeningBook | None = None,
     bounds: CandidateInventoryBounds = CandidateInventoryBounds(),
-) -> CohortCandidateInventoryResult:
-    """Rebuild every selected source and audit the canonical game universe."""
+) -> GameCandidateInventory:
+    """Return one freshly rebuilt inventory for this private call stack.
+
+    Cohort wrappers use this seam to avoid constructing and then validating an
+    intermediate publication result that is never emitted.  The returned DTO
+    carries no reusable trust witness: every public mapping, ID, renderer, and
+    result boundary still performs its own complete retained-source replay.
+    """
 
     if not isinstance(manifest, CohortManifest):
         raise CohortCandidateInventoryError("manifest must be CohortManifest")
-    if type(write_output) is not bool:
-        raise CohortCandidateInventoryError("write_output must be boolean")
     if not isinstance(bounds, CandidateInventoryBounds):
         raise CohortCandidateInventoryError("bounds must be CandidateInventoryBounds")
     book = opening_book or load_bundled_lichess_openings()
@@ -342,14 +352,35 @@ def build_cohort_game_candidate_inventory(
                     raise CohortCandidateInventoryError(
                         "manifest acquisitions exceed the selected bound"
                     )
-    inventory = build_game_candidate_inventory(
+    return build_game_candidate_inventory(
         tuple(acquisitions),
         manifest_id=manifest.manifest_id,
         bounds=bounds,
     )
-    raw = render_game_candidate_inventory_bytes(inventory)
-    validate_game_candidate_inventory_bytes(raw, replayed=inventory)
-    digest = inventory.inventory_id.rsplit(":", 1)[1]
+
+
+def build_cohort_game_candidate_inventory(
+    manifest: CohortManifest,
+    *,
+    write_output: bool = False,
+    opening_book: OpeningBook | None = None,
+    bounds: CandidateInventoryBounds = CandidateInventoryBounds(),
+) -> CohortCandidateInventoryResult:
+    """Rebuild every selected source and audit the canonical game universe."""
+
+    if type(write_output) is not bool:
+        raise CohortCandidateInventoryError("write_output must be boolean")
+    inventory = _rebuild_cohort_game_candidate_inventory(
+        manifest,
+        opening_book=opening_book,
+        bounds=bounds,
+    )
+    inventory_mapping = inventory._unchecked_to_mapping()
+    raw = (canonical_json(inventory_mapping) + "\n").encode("utf-8")
+    inventory_id = inventory_mapping["inventory_id"]
+    if not isinstance(inventory_id, str):
+        raise CohortCandidateInventoryError("built inventory identity is malformed")
+    digest = inventory_id.rsplit(":", 1)[1]
     output_path = manifest.output_directory / f"candidate-inventory-{digest}.json"
     file_receipt = _planned_file_receipt(output_path, raw)
     if write_output:

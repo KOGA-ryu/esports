@@ -28,6 +28,7 @@ import stat
 from typing import Mapping
 
 from probability_lab.canonical import canonical_json, semantic_id
+from probability_lab.runtime_metrics import record_content_mapping_materialization, runtime_operation
 from probability_lab.classification_evidence import GameClassificationEvidence
 from probability_lab.domain import DomainValidationError, require_utc, utc_text
 from probability_lab.move_vocabulary import MoveGameEvidence, PlayerGameFact
@@ -161,6 +162,16 @@ def _strict_bool(value: object, field_name: str) -> bool:
     if type(value) is not bool:
         raise CandidateInventoryError(f"{field_name} must be boolean")
     return value
+
+
+def _identified_mapping(
+    prefix: str,
+    id_key: str,
+    content: dict[str, object],
+) -> dict[str, object]:
+    """Attach a semantic ID without materializing the same content twice."""
+
+    return {id_key: semantic_id(prefix, content), **content}
 
 
 def _strict_json_value(
@@ -869,7 +880,11 @@ class CandidateSideEvidence:
         return {
             "color": self.color,
             "feature_observability": [
-                {"observability_id": item.observability_id, **item.to_mapping()}
+                _identified_mapping(
+                    "candidate-feature-observability-v1",
+                    "observability_id",
+                    item.to_mapping(),
+                )
                 for item in self.feature_observability
             ],
             "move_fact_ids": list(self.move_fact_ids),
@@ -878,17 +893,23 @@ class CandidateSideEvidence:
             "opening": dict(self.opening_mapping),
             "opponent_id": self.opponent_id,
             "outcome": self.outcome,
-            "performance": {
-                "summary_id": self.performance.summary_id,
-                **self.performance.to_mapping(),
-            },
+            "performance": _identified_mapping(
+                "candidate-performance-summary-v1",
+                "summary_id",
+                self.performance.to_mapping(),
+            ),
             "player_facts": [dict(item) for item in self.player_fact_mappings],
             "player_id": self.player_id,
             "source_game_id": self.source_game_id,
         }
 
     def to_mapping(self) -> dict[str, object]:
-        return {"side_evidence_id": self.side_evidence_id, **self._content_mapping()}
+        content = self._content_mapping()
+        return _identified_mapping(
+            "candidate-side-evidence-v1",
+            "side_evidence_id",
+            content,
+        )
 
 
 def _outcome(result: str, color: str) -> str:
@@ -1133,10 +1154,11 @@ class CandidatePerspective:
     def _content_mapping(self) -> dict[str, object]:
         return {
             "contract_version": CANDIDATE_PERSPECTIVE_CONTRACT_VERSION,
-            "operational_history": {
-                "history_id": self.operational_history.history_id,
-                **self.operational_history.to_mapping(),
-            },
+            "operational_history": _identified_mapping(
+                "candidate-prior-history-v1",
+                "history_id",
+                self.operational_history.to_mapping(),
+            ),
             "operational_rating": (
                 {
                     "missing_reason": self.rating_not_applicable_reason,
@@ -1152,10 +1174,11 @@ class CandidatePerspective:
                 )
             ),
             "rating_not_applicable_reason": self.rating_not_applicable_reason,
-            "retrospective_history": {
-                "history_id": self.retrospective_history.history_id,
-                **self.retrospective_history.to_mapping(),
-            },
+            "retrospective_history": _identified_mapping(
+                "candidate-prior-history-v1",
+                "history_id",
+                self.retrospective_history.to_mapping(),
+            ),
             "retrospective_rating": (
                 {
                     "missing_reason": self.rating_not_applicable_reason,
@@ -1174,7 +1197,12 @@ class CandidatePerspective:
         }
 
     def to_mapping(self) -> dict[str, object]:
-        return {"perspective_id": self.perspective_id, **self._content_mapping()}
+        content = self._content_mapping()
+        return _identified_mapping(
+            "candidate-perspective-v1",
+            "perspective_id",
+            content,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1396,7 +1424,11 @@ class CandidateGameEntry:
     def _content_mapping(self) -> dict[str, object]:
         return {
             "acquisition_lineages": [
-                {"lineage_id": item.lineage_id, **item.to_mapping()}
+                _identified_mapping(
+                    "candidate-acquisition-lineage-v1",
+                    "lineage_id",
+                    item.to_mapping(),
+                )
                 for item in self.acquisition_lineages
             ],
             "black_player_id": self.black_player_id,
@@ -1420,7 +1452,11 @@ class CandidateGameEntry:
             "source_game_facts_id": self.source_game_facts_id,
             "source_game_id": self.source_game_id,
             "start_time_source": self.start_time_source,
-            "tiers": {"tier_audit_id": self.tiers.tier_audit_id, **self.tiers.to_mapping()},
+            "tiers": _identified_mapping(
+                "candidate-tier-audit-v1",
+                "tier_audit_id",
+                self.tiers.to_mapping(),
+            ),
             "time_class": self.time_class,
             "time_control": self.time_control,
             "unordered_pair_id": self.unordered_pair_id,
@@ -1429,7 +1465,12 @@ class CandidateGameEntry:
         }
 
     def to_mapping(self) -> dict[str, object]:
-        return {"entry_id": self.entry_id, **self._content_mapping()}
+        content = self._content_mapping()
+        return _identified_mapping(
+            "candidate-game-entry-v1",
+            "entry_id",
+            content,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1489,7 +1530,12 @@ class CandidateCoverageAudit:
         }
 
     def to_mapping(self) -> dict[str, object]:
-        return {"coverage_audit_id": self.coverage_audit_id, **self._content_mapping()}
+        content = self._content_mapping()
+        return _identified_mapping(
+            "candidate-coverage-audit-v1",
+            "coverage_audit_id",
+            content,
+        )
 
 
 def _hhi(counts: tuple[int, ...]) -> float:
@@ -1702,9 +1748,13 @@ class GameCandidateInventory:
             raise CandidateInventoryError("candidate coverage is not the exact recomputation")
         content = self._unchecked_content_mapping()
         _strict_json_value(content, "candidate inventory")
+        inventory_id = semantic_id(
+            "chess-game-candidate-inventory-v1",
+            content,
+        )
         raw = (
             canonical_json(
-                {"inventory_id": self._unchecked_inventory_id, **content}
+                {"inventory_id": inventory_id, **content}
             )
             + "\n"
         ).encode("utf-8")
@@ -1724,8 +1774,13 @@ class GameCandidateInventory:
         )
 
     def _unchecked_content_mapping(self) -> dict[str, object]:
+        record_content_mapping_materialization()
         return {
-            "bounds": {"bounds_id": self.bounds.bounds_id, **self.bounds.to_mapping()},
+            "bounds": _identified_mapping(
+                "candidate-inventory-bounds-v1",
+                "bounds_id",
+                self.bounds.to_mapping(),
+            ),
             "claim_boundary": {
                 "calibration_rows_available": False,
                 "candidate_rows_are_necessary_not_sufficient": True,
@@ -1752,9 +1807,13 @@ class GameCandidateInventory:
         return self._unchecked_to_mapping()
 
     def _unchecked_to_mapping(self) -> dict[str, object]:
+        content = self._unchecked_content_mapping()
         return {
-            "inventory_id": self._unchecked_inventory_id,
-            **self._unchecked_content_mapping(),
+            "inventory_id": semantic_id(
+                "chess-game-candidate-inventory-v1",
+                content,
+            ),
+            **content,
         }
 
 
@@ -1957,6 +2016,7 @@ def _tier_audit(
     )
 
 
+@runtime_operation("inventory_rebuild", "inventory_rebuilds")
 def build_game_candidate_inventory(
     acquisitions: tuple[CandidateAcquisition, ...],
     *,
@@ -2332,6 +2392,7 @@ def _validate_rating_resolution(value: CompactPregameRatingResolution) -> None:
     value.__post_init__()
 
 
+@runtime_operation("validate", "validate_calls")
 def validate_game_candidate_inventory(value: GameCandidateInventory) -> None:
     """Recursively revalidate and rebuild every claim from retained sources."""
 
@@ -2376,6 +2437,7 @@ def validate_game_candidate_inventory(value: GameCandidateInventory) -> None:
     _strict_json_value(mapping, "candidate inventory")
 
 
+@runtime_operation("render", "render_calls")
 def render_game_candidate_inventory_bytes(value: GameCandidateInventory) -> bytes:
     validate_game_candidate_inventory(value)
     mapping = value._unchecked_to_mapping()
@@ -2409,6 +2471,7 @@ def _json_depth(value: object, depth: int = 0) -> int:
     return depth
 
 
+@runtime_operation("validate", "validate_calls")
 def validate_game_candidate_inventory_bytes(
     raw: bytes,
     *,

@@ -54,14 +54,13 @@ class CohortCandidateExpansionSourceBindingTests(unittest.TestCase):
             root = Path(directory).resolve()
             dry = _result(root)
             manifest = SimpleNamespace(manifest_id=MANIFEST_ID, output_directory=root)
-            expansion = SimpleNamespace(
-                inventory=dry.inventory,
-                policy=dry.expansion_policy,
-                plan=dry.expansion_plan,
-            )
             with (
                 patch.object(wrapper, "CohortManifest", object),
-                patch.object(wrapper, "build_cohort_candidate_expansion", return_value=expansion) as replay,
+                patch.object(
+                    wrapper,
+                    "_rebuild_cohort_candidate_expansion",
+                    return_value=(dry.inventory, dry.expansion_plan),
+                ) as replay,
                 patch.object(wrapper, "write_candidate_expansion_source_binding_plan") as writer,
             ):
                 result = wrapper.build_cohort_candidate_expansion_source_binding(manifest)

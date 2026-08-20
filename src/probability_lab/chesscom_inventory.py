@@ -27,7 +27,6 @@ from probability_lab.chesscom import (
     CHESSCOM_MONTH_JSON_PARSER_VERSION,
     CHESSCOM_MONTH_PGN_PARSER_VERSION,
     CHESSCOM_PGN_CONTENT_TYPES,
-    CHESSCOM_STRICT_BUNDLE_ASSESSOR_VERSION,
     CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION,
     MAX_MONTH_GAMES,
     MAX_PGN_GAME_BYTES,
@@ -37,6 +36,26 @@ from probability_lab.chesscom import (
     _pgn_variant_semantics,
     parse_chesscom_month_json,
     parse_chesscom_month_pgn,
+)
+from probability_lab.chesscom_variant_quarantine import (
+    CHESSCOM_STANDARD_SUBSET_CONTRACT_VERSION,
+    CHESSCOM_STANDARD_SUBSET_JSON_PARSER_VERSION,
+    CHESSCOM_STANDARD_SUBSET_MIGRATION_ID,
+    CHESSCOM_STANDARD_SUBSET_PGN_PARSER_VERSION,
+    ChessComMonthlyJsonStandardSubset,
+    ChessComMonthlyPgnStandardSubset,
+    _json_game_row,
+    _pgn_game_row,
+    parse_chesscom_month_json_standard_subset,
+    parse_chesscom_month_pgn_standard_subset,
+)
+from probability_lab.chesscom_bundle_contracts import (
+    CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1,
+    CHESSCOM_STANDARD_SUBSET_REPLAY_V1,
+    ChessComBundleContractError,
+    STANDARD_SUBSET_BUNDLE_CONTRACT,
+    SUPPORTED_CHESSCOM_BUNDLE_CONTRACTS,
+    resolve_chesscom_bundle_contract,
 )
 from probability_lab.domain import (
     DomainValidationError,
@@ -91,8 +110,6 @@ _SOURCE_ID_RE = re.compile(r"^source-observation-v2:[0-9a-f]{64}$")
 _BUNDLE_ID_RE = re.compile(r"^chesscom-month-bundle-v2:[0-9a-f]{64}$")
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _EXACT_DISPOSITIONS = ("candidate", "validated")
-
-
 class ChessComInventoryError(LedgerConflictError):
     """The requested store cannot yield an exact trusted bundle inventory."""
 
@@ -127,7 +144,7 @@ def _validate_year_month(year: int | None, month: int | None) -> None:
 
 @dataclass(frozen=True, slots=True)
 class TrustedChessComMonthBundle:
-    """One exact strict-v3 bundle admitted from raw content-addressed evidence."""
+    """One exact bundle admitted from raw content-addressed evidence."""
 
     bundle_id: str
     username: str
@@ -149,6 +166,11 @@ class TrustedChessComMonthBundle:
     bundle_dispositions: tuple[str, ...]
     json_dispositions: tuple[str, ...]
     pgn_dispositions: tuple[str, ...]
+    json_raw_game_count: int | None = None
+    pgn_raw_game_count: int | None = None
+    json_quarantined_game_count: int | None = None
+    pgn_quarantined_game_count: int | None = None
+    quarantined_source_game_count: int | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -175,16 +197,19 @@ class TrustedChessComMonthBundle:
         ):
             if _HASH_RE.fullmatch(_bounded_text(value, field_name)) is None:
                 raise ChessComInventoryError(f"{field_name} is malformed")
-        if self.json_parser_version != CHESSCOM_MONTH_JSON_PARSER_VERSION:
-            raise ChessComInventoryError("JSON parser version is unsupported")
-        if self.pgn_parser_version != CHESSCOM_MONTH_PGN_PARSER_VERSION:
-            raise ChessComInventoryError("PGN parser version is unsupported")
-        if self.trust_contract_version != CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION:
-            raise ChessComInventoryError("bundle trust contract is unsupported")
+        try:
+            contract = resolve_chesscom_bundle_contract(
+                json_parser_version=self.json_parser_version,
+                pgn_parser_version=self.pgn_parser_version,
+                trust_contract_version=self.trust_contract_version,
+                assessor_version=self.assessor_version,
+            )
+        except ChessComBundleContractError as exc:
+            raise ChessComInventoryError(
+                "bundle parser, assessor, or trust contract is unsupported"
+            ) from exc
         if self.source_classifier_version != CHESSCOM_CLASSIFIER_VERSION:
             raise ChessComInventoryError("source classifier version is unsupported")
-        if self.assessor_version != CHESSCOM_STRICT_BUNDLE_ASSESSOR_VERSION:
-            raise ChessComInventoryError("bundle assessor version is unsupported")
         if (
             isinstance(self.game_count, bool)
             or not isinstance(self.game_count, int)
@@ -198,6 +223,32 @@ class TrustedChessComMonthBundle:
         ):
             if dispositions != _EXACT_DISPOSITIONS:
                 raise ChessComInventoryError(f"{field_name} is not exact")
+        coverage = (
+            self.json_raw_game_count,
+            self.pgn_raw_game_count,
+            self.json_quarantined_game_count,
+            self.pgn_quarantined_game_count,
+            self.quarantined_source_game_count,
+        )
+        if contract.source_replay_strategy == CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1:
+            if coverage != (None, None, None, None, None):
+                raise ChessComInventoryError(
+                    "legacy full-month bundle cannot claim subset coverage"
+                )
+        else:
+            if any(type(value) is not int for value in coverage):
+                raise ChessComInventoryError("subset coverage counts must be integers")
+            assert all(isinstance(value, int) for value in coverage)
+            if (
+                self.json_raw_game_count
+                != self.game_count + self.json_quarantined_game_count
+                or self.pgn_raw_game_count
+                != self.game_count + self.pgn_quarantined_game_count
+                or self.quarantined_source_game_count < 1
+                or self.json_raw_game_count < 1
+                or self.pgn_raw_game_count < 1
+            ):
+                raise ChessComInventoryError("subset coverage counts are inconsistent")
         for timestamp, field_name in (
             (self.created_at_utc, "created_at_utc"),
             (self.json_retrieved_at_utc, "json_retrieved_at_utc"),
@@ -228,7 +279,7 @@ class TrustedChessComMonthBundle:
             raise ChessComInventoryError("bundle semantic identity is inconsistent")
 
     def _identity_mapping(self) -> dict[str, object]:
-        return {
+        mapping: dict[str, object] = {
             "assessor_version": self.assessor_version,
             "bundle_dispositions": list(self.bundle_dispositions),
             "bundle_id": self.bundle_id,
@@ -250,15 +301,34 @@ class TrustedChessComMonthBundle:
             "username": self.username,
             "year": self.year,
         }
+        if self.trust_contract_version == CHESSCOM_STANDARD_SUBSET_CONTRACT_VERSION:
+            mapping["subset_coverage"] = {
+                "admitted_standard_game_count": self.game_count,
+                "full_month_completeness_claimed": False,
+                "json_quarantined_game_count": self.json_quarantined_game_count,
+                "json_raw_game_count": self.json_raw_game_count,
+                "pgn_quarantined_game_count": self.pgn_quarantined_game_count,
+                "pgn_raw_game_count": self.pgn_raw_game_count,
+                "quarantined_source_game_count": self.quarantined_source_game_count,
+            }
+        return mapping
 
     @property
     def inventory_row_id(self) -> str:
+        self.__post_init__()
         return semantic_id(
             "chesscom-trusted-bundle-inventory-row-v1", self._identity_mapping()
         )
 
     def to_mapping(self) -> dict[str, object]:
-        return {"inventory_row_id": self.inventory_row_id, **self._identity_mapping()}
+        self.__post_init__()
+        mapping = self._identity_mapping()
+        return {
+            "inventory_row_id": semantic_id(
+                "chesscom-trusted-bundle-inventory-row-v1", mapping
+            ),
+            **mapping,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +369,9 @@ class TrustedChessComBundleInventory:
             raise ChessComInventoryError("a truncated inventory must fill its row bound")
         if len({item.bundle_id for item in self.bundles}) != len(self.bundles):
             raise ChessComInventoryError("inventory repeats a bundle identity")
+        for item in self.bundles:
+            if isinstance(item, TrustedChessComMonthBundle):
+                item.__post_init__()
         if any(
             not isinstance(item, TrustedChessComMonthBundle)
             or item.username != self.username
@@ -324,6 +397,7 @@ class TrustedChessComBundleInventory:
 
     @property
     def inventory_id(self) -> str:
+        self.__post_init__()
         return semantic_id(
             "chesscom-trusted-bundle-inventory-v1",
             {
@@ -337,6 +411,7 @@ class TrustedChessComBundleInventory:
         )
 
     def to_mapping(self) -> dict[str, object]:
+        self.__post_init__()
         return {
             "bundles": [item.to_mapping() for item in self.bundles],
             "inventory_id": self.inventory_id,
@@ -420,13 +495,16 @@ def _validate_candidate_header(
         or (month is not None and row_month != month)
     ):
         raise ChessComInventoryError("bundle month scope is inconsistent")
-    if (
-        row["json_parser_version"] != CHESSCOM_MONTH_JSON_PARSER_VERSION
-        or row["pgn_parser_version"] != CHESSCOM_MONTH_PGN_PARSER_VERSION
-        or row["trust_contract_version"]
-        != CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION
-    ):
-        raise ChessComInventoryError("bundle parser or trust contract is unsupported")
+    try:
+        resolve_chesscom_bundle_contract(
+            json_parser_version=row["json_parser_version"],
+            pgn_parser_version=row["pgn_parser_version"],
+            trust_contract_version=row["trust_contract_version"],
+        )
+    except ChessComBundleContractError as exc:
+        raise ChessComInventoryError(
+            "bundle parser or trust contract is unsupported"
+        ) from exc
     expected_bundle_id = semantic_id(
         "chesscom-month-bundle-v2",
         {
@@ -471,30 +549,62 @@ def _validate_candidate_row(
     )
     if created < max(json_retrieved, pgn_retrieved):
         raise ChessComInventoryError("bundle predates one of its source members")
+    try:
+        contract = resolve_chesscom_bundle_contract(
+            json_parser_version=row["json_parser_version"],
+            pgn_parser_version=row["pgn_parser_version"],
+            trust_contract_version=row["trust_contract_version"],
+        )
+    except ChessComBundleContractError as exc:
+        raise ChessComInventoryError("bundle contract is unsupported") from exc
+    receipt_keys = (
+        "json_raw_item_count",
+        "json_quarantined_item_count",
+        "pgn_raw_item_count",
+        "pgn_quarantined_item_count",
+        "receipt_admitted_item_count",
+        "quarantined_source_game_count",
+    )
+    if contract.source_replay_strategy == CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1:
+        if any(row[key] is not None for key in receipt_keys):
+            raise ChessComInventoryError("legacy bundle has an unexpected subset receipt")
+    else:
+        values = tuple(row[key] for key in receipt_keys)
+        if any(type(value) is not int for value in values):
+            raise ChessComInventoryError("subset bundle receipt is incomplete")
+        if (
+            row["json_raw_item_count"]
+            != item_count + row["json_quarantined_item_count"]
+            or row["pgn_raw_item_count"]
+            != item_count + row["pgn_quarantined_item_count"]
+            or row["quarantined_source_game_count"] < 1
+            or row["receipt_admitted_item_count"] != item_count
+        ):
+            raise ChessComInventoryError("subset bundle receipt counts are inconsistent")
     return created, json_retrieved, pgn_retrieved
 
 
 def _candidate_scope(
     *, username: str, year: int | None, month: int | None
 ) -> tuple[tuple[str, ...], tuple[object, ...]]:
+    contract_clauses: list[str] = []
+    contract_parameters: list[object] = []
+    for contract in SUPPORTED_CHESSCOM_BUNDLE_CONTRACTS:
+        contract_clauses.append(
+            "(b.json_parser_version = ? AND b.pgn_parser_version = ? "
+            "AND b.trust_contract_version = ? AND EXISTS (SELECT 1 FROM "
+            "chesscom_month_bundle_assessments_v3 AS av WHERE "
+            "av.bundle_id = b.bundle_id AND av.disposition = 'validated' "
+            "AND av.assessor_version = ?))"
+        )
+        contract_parameters.extend((*contract.bundle_key, contract.assessor_version))
     conditions = [
         "b.username = ?",
-        "b.json_parser_version = ?",
-        "b.pgn_parser_version = ?",
-        "b.trust_contract_version = ?",
-        "EXISTS (SELECT 1 FROM chesscom_month_bundle_assessments_v3 AS av "
-        "WHERE av.bundle_id = b.bundle_id AND av.disposition = 'validated' "
-        "AND av.assessor_version = ?)",
+        "(" + " OR ".join(contract_clauses) + ")",
         "NOT EXISTS (SELECT 1 FROM chesscom_month_bundle_assessments_v3 AS ad "
         "WHERE ad.bundle_id = b.bundle_id AND ad.disposition = 'divergent')",
     ]
-    parameters: list[object] = [
-        username,
-        CHESSCOM_MONTH_JSON_PARSER_VERSION,
-        CHESSCOM_MONTH_PGN_PARSER_VERSION,
-        CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION,
-        CHESSCOM_STRICT_BUNDLE_ASSESSOR_VERSION,
-    ]
+    parameters: list[object] = [username, *contract_parameters]
     if year is not None:
         conditions.append("b.year = ?")
         parameters.append(year)
@@ -601,9 +711,44 @@ def _load_candidate_rows(
         for value in source_maxima
     ):
         raise ChessComInventoryError("source routing metadata exceeds its size bound")
+    has_subset_receipts = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'chesscom_month_standard_subset_bundle_receipts_v4'"
+    ).fetchone() is not None
+    if has_subset_receipts:
+        receipt_columns = """
+               (SELECT r.json_raw_item_count
+                  FROM chesscom_month_standard_subset_bundle_receipts_v4 AS r
+                 WHERE r.bundle_id = b.bundle_id) AS json_raw_item_count,
+               (SELECT r.json_quarantined_item_count
+                  FROM chesscom_month_standard_subset_bundle_receipts_v4 AS r
+                 WHERE r.bundle_id = b.bundle_id) AS json_quarantined_item_count,
+               (SELECT r.pgn_raw_item_count
+                  FROM chesscom_month_standard_subset_bundle_receipts_v4 AS r
+                 WHERE r.bundle_id = b.bundle_id) AS pgn_raw_item_count,
+               (SELECT r.pgn_quarantined_item_count
+                  FROM chesscom_month_standard_subset_bundle_receipts_v4 AS r
+                 WHERE r.bundle_id = b.bundle_id) AS pgn_quarantined_item_count,
+               (SELECT r.admitted_item_count
+                  FROM chesscom_month_standard_subset_bundle_receipts_v4 AS r
+                 WHERE r.bundle_id = b.bundle_id) AS receipt_admitted_item_count,
+               (SELECT r.quarantined_source_game_count
+                  FROM chesscom_month_standard_subset_bundle_receipts_v4 AS r
+                 WHERE r.bundle_id = b.bundle_id) AS quarantined_source_game_count,
+        """
+    else:
+        receipt_columns = """
+               NULL AS json_raw_item_count,
+               NULL AS json_quarantined_item_count,
+               NULL AS pgn_raw_item_count,
+               NULL AS pgn_quarantined_item_count,
+               NULL AS receipt_admitted_item_count,
+               NULL AS quarantined_source_game_count,
+        """
     rows = connection.execute(
         f"""
         SELECT b.*,
+               {receipt_columns}
                (SELECT p.item_count
                   FROM chesscom_parsed_observations_v2 AS p
                  WHERE p.acquisition_id = b.json_acquisition_id
@@ -776,6 +921,11 @@ def _verify_observation_from_loaded(
     accepted_content_types: frozenset[str],
     parser_version: str,
     member: _LoadedRawMember,
+    validated_reason_code: str = "strict_chesscom_response_validated",
+    validated_detail: str | None = None,
+    validated_assessed_at_utc: datetime | None = None,
+    allowed_parser_error_versions: tuple[str, ...] = (),
+    allowed_validated_rows: tuple[tuple[str, str, str], ...] = (),
 ) -> tuple[sqlite3.Row, datetime]:
     """Verify source metadata while retaining the already verified raw bytes."""
 
@@ -861,7 +1011,7 @@ def _verify_observation_from_loaded(
     assessments = connection.execute(
         "SELECT disposition, reason_code, classifier_version, detail, assessed_at_utc "
         "FROM source_observation_assessments_v2 WHERE acquisition_id = ? "
-        "ORDER BY disposition, reason_code, classifier_version LIMIT 4",
+        "ORDER BY disposition, reason_code, classifier_version LIMIT 8",
         (member.acquisition_id,),
     ).fetchall()
     expected_candidate = (
@@ -882,13 +1032,57 @@ def _verify_observation_from_loaded(
         for item in assessments
     }
     validated = [item for item in actual if item[0] == "validated"]
+    expected_validated_time = utc_text(
+        retrieved_at
+        if validated_assessed_at_utc is None
+        else validated_assessed_at_utc
+    )
+    parser_errors = [item for item in actual if item[0] == "parser_error"]
+    permitted_parser_errors = {
+        (
+            "parser_error",
+            "strict_chesscom_parser_rejected",
+            version,
+            "preserved Chess.com response failed strict parsing",
+            utc_text(retrieved_at),
+        )
+        for version in allowed_parser_error_versions
+    }
+    target_validated = (
+        "validated",
+        validated_reason_code,
+        parser_version,
+        validated_detail,
+        expected_validated_time,
+    )
+    permitted_other_validated = {
+        ("validated", reason, version, detail, utc_text(retrieved_at))
+        for reason, version, detail in allowed_validated_rows
+    }
     if (
-        len(assessments) != 2
+        len(assessments) != 1 + len(validated) + len(parser_errors)
         or expected_candidate not in actual
-        or len(validated) != 1
-        or validated[0][1] != "strict_chesscom_response_validated"
-        or validated[0][2] != parser_version
-        or validated[0][4] != utc_text(retrieved_at)
+        or not any(
+            item[0] == target_validated[0]
+            and item[1] == target_validated[1]
+            and item[2] == target_validated[2]
+            and item[4] == target_validated[4]
+            and (target_validated[3] is None or item[3] == target_validated[3])
+            for item in validated
+        )
+        or not set(validated).issubset(
+            {
+                item
+                for item in validated
+                if item[0] == target_validated[0]
+                and item[1] == target_validated[1]
+                and item[2] == target_validated[2]
+                and item[4] == target_validated[4]
+                and (target_validated[3] is None or item[3] == target_validated[3])
+            }
+            | permitted_other_validated
+        )
+        or not set(parser_errors).issubset(permitted_parser_errors)
     ):
         raise ChessComInventoryError("strict source assessments are inconsistent")
     return row, retrieved_at
@@ -903,12 +1097,22 @@ def _verify_loaded_bundle(
 ) -> tuple[int, datetime, datetime]:
     """Reparse retained bytes and exactly reconstruct every strict-v3 row."""
 
-    if (
-        row["json_parser_version"] != CHESSCOM_MONTH_JSON_PARSER_VERSION
-        or row["pgn_parser_version"] != CHESSCOM_MONTH_PGN_PARSER_VERSION
-        or row["trust_contract_version"]
-        != CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION
-    ):
+    try:
+        contract = resolve_chesscom_bundle_contract(
+            json_parser_version=row["json_parser_version"],
+            pgn_parser_version=row["pgn_parser_version"],
+            trust_contract_version=row["trust_contract_version"],
+        )
+    except ChessComBundleContractError as exc:
+        raise ChessComInventoryError("strict bundle parser contract is unsupported") from exc
+    if contract.source_replay_strategy == CHESSCOM_STANDARD_SUBSET_REPLAY_V1:
+        return _verify_loaded_standard_subset_bundle(
+            connection,
+            row,
+            loaded,
+            remaining_game_budget=remaining_game_budget,
+        )
+    if contract.source_replay_strategy != CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1:
         raise ChessComInventoryError("strict bundle parser contract is unsupported")
     username = str(row["username"])
     year = row["year"]
@@ -1202,6 +1406,408 @@ def _verify_loaded_bundle(
     return item_count, json_retrieved, pgn_retrieved
 
 
+def _verify_subset_parse_receipt(
+    connection: sqlite3.Connection,
+    *,
+    acquisition_id: str,
+    parser_version: str,
+    response_kind: str,
+    parsed: ChessComMonthlyJsonStandardSubset | ChessComMonthlyPgnStandardSubset,
+    parsed_at_utc: datetime,
+) -> None:
+    for table in (
+        "chesscom_month_standard_subset_parses_v4",
+        "chesscom_month_standard_subset_quarantines_v4",
+    ):
+        for column in (
+            "acquisition_id",
+            "parser_version",
+        ):
+            _require_max_blob_length(
+                connection,
+                table=table,
+                column=column,
+                where="acquisition_id = ? AND parser_version = ?",
+                parameters=(acquisition_id, parser_version),
+                maximum=_MAX_SMALL_CELL_BYTES,
+            )
+    summary = connection.execute(
+        "SELECT * FROM chesscom_month_standard_subset_parses_v4 "
+        "WHERE acquisition_id = ? AND parser_version = ? LIMIT 2",
+        (acquisition_id, parser_version),
+    ).fetchall()
+    expected_summary = {
+        "acquisition_id": acquisition_id,
+        "parser_version": parser_version,
+        "response_kind": response_kind,
+        "username": parsed.username,
+        "year": parsed.year,
+        "month": parsed.month,
+        "raw_item_count": parsed.raw_item_count,
+        "admitted_item_count": len(parsed.games),
+        "quarantined_item_count": len(parsed.quarantined_games),
+        "parsed_at_utc": utc_text(parsed_at_utc),
+    }
+    if (
+        len(summary) != 1
+        or {key: summary[0][key] for key in summary[0].keys()} != expected_summary
+    ):
+        raise ChessComInventoryError("subset parse summary differs from exact raw replay")
+    rows = connection.execute(
+        "SELECT * FROM chesscom_month_standard_subset_quarantines_v4 "
+        "WHERE acquisition_id = ? AND parser_version = ? ORDER BY record_number",
+        (acquisition_id, parser_version),
+    ).fetchall()
+    expected_rows = [
+        {
+            "acquisition_id": acquisition_id,
+            "parser_version": parser_version,
+            "response_kind": response_kind,
+            "record_number": item.record_number,
+            "source_game_id": item.source_game_id,
+            "canonical_game_url": item.canonical_game_url,
+            "reason_code": item.reason_code,
+            "variant_detail": item.variant_detail,
+            "raw_record_hash": item.raw_record_hash,
+        }
+        for item in parsed.quarantined_games
+    ]
+    actual_rows = [
+        {key: row[key] for key in row.keys()}
+        for row in rows
+    ]
+    if actual_rows != expected_rows:
+        raise ChessComInventoryError("subset quarantine rows differ from exact raw replay")
+
+
+def _verify_standard_subset_bundle_assessments(
+    connection: sqlite3.Connection,
+    *,
+    bundle_id: str,
+    admitted_count: int,
+    quarantined_count: int,
+    created_at_utc: str,
+) -> None:
+    rows = connection.execute(
+        "SELECT disposition, reason_code, assessor_version, detail, assessed_at_utc "
+        "FROM chesscom_month_bundle_assessments_v3 WHERE bundle_id = ? "
+        "ORDER BY disposition, reason_code, assessor_version LIMIT 4",
+        (bundle_id,),
+    ).fetchall()
+    expected = {
+        (
+            "candidate",
+            "standard_subset_members_and_quarantine_available",
+            STANDARD_SUBSET_BUNDLE_CONTRACT.assessor_version,
+            "paired standard-subset members await exact agreement",
+            created_at_utc,
+        ),
+        (
+            "validated",
+            "exact_standard_subset_with_typed_quarantine",
+            STANDARD_SUBSET_BUNDLE_CONTRACT.assessor_version,
+            (
+                f"admitted {admitted_count} exact standard games; "
+                f"quarantined {quarantined_count} source game identities"
+            ),
+            created_at_utc,
+        ),
+    }
+    actual = {
+        tuple(str(row[column]) for column in row.keys())
+        for row in rows
+    }
+    if len(rows) != 2 or actual != expected:
+        raise ChessComInventoryError("subset bundle assessments are inconsistent")
+
+
+def _verify_loaded_standard_subset_bundle(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    loaded: dict[str, _LoadedRawMember],
+    *,
+    remaining_game_budget: int,
+) -> tuple[int, datetime, datetime]:
+    username = str(row["username"])
+    year = row["year"]
+    month = row["month"]
+    if type(year) is not int or type(month) is not int:
+        raise ChessComInventoryError("subset bundle month identity is invalid")
+    json_request = ChessComRequest.month_json(username, year, month)
+    pgn_request = ChessComRequest.month_pgn(username, year, month)
+    try:
+        json_member = loaded[str(row["json_acquisition_id"])]
+        pgn_member = loaded[str(row["pgn_acquisition_id"])]
+    except KeyError:
+        raise ChessComInventoryError("subset raw bundle member is missing") from None
+    if json_member.source_kind != "json" or pgn_member.source_kind != "pgn":
+        raise ChessComInventoryError("subset raw bundle member kind is inconsistent")
+    try:
+        json_parsed = parse_chesscom_month_json_standard_subset(
+            json_member.body, request_contract=json_request
+        )
+        pgn_parsed = parse_chesscom_month_pgn_standard_subset(
+            pgn_member.body, request_contract=pgn_request
+        )
+    except Exception as exc:
+        raise ChessComInventoryError(
+            "subset raw Chess.com members do not parse under pinned parsers"
+        ) from exc
+    json_detail = (
+        f"classified {json_parsed.raw_item_count} Chess.com archive items: "
+        f"admitted {len(json_parsed.games)} standard; quarantined "
+        f"{len(json_parsed.quarantined_games)} nonstandard"
+    )
+    pgn_detail = (
+        f"classified {pgn_parsed.raw_item_count} Chess.com archive items: "
+        f"admitted {len(pgn_parsed.games)} standard; quarantined "
+        f"{len(pgn_parsed.quarantined_games)} nonstandard"
+    )
+    subset_parse_times: dict[tuple[str, str], datetime] = {}
+    for acquisition_id, parser_version in (
+        (str(row["json_acquisition_id"]), CHESSCOM_STANDARD_SUBSET_JSON_PARSER_VERSION),
+        (str(row["pgn_acquisition_id"]), CHESSCOM_STANDARD_SUBSET_PGN_PARSER_VERSION),
+    ):
+        parse_time_rows = connection.execute(
+            "SELECT parsed_at_utc FROM chesscom_month_standard_subset_parses_v4 "
+            "WHERE acquisition_id = ? AND parser_version = ? LIMIT 2",
+            (acquisition_id, parser_version),
+        ).fetchall()
+        if len(parse_time_rows) != 1:
+            raise ChessComInventoryError("subset parse chronology receipt is incomplete")
+        subset_parse_times[(acquisition_id, parser_version)] = _parse_canonical_utc(
+            parse_time_rows[0]["parsed_at_utc"], "subset parsed_at_utc"
+        )
+    json_parsed_at = subset_parse_times[
+        (str(row["json_acquisition_id"]), CHESSCOM_STANDARD_SUBSET_JSON_PARSER_VERSION)
+    ]
+    pgn_parsed_at = subset_parse_times[
+        (str(row["pgn_acquisition_id"]), CHESSCOM_STANDARD_SUBSET_PGN_PARSER_VERSION)
+    ]
+    json_observation, json_retrieved = _verify_observation_from_loaded(
+        connection,
+        request=json_request,
+        accepted_content_types=CHESSCOM_JSON_CONTENT_TYPES,
+        parser_version=CHESSCOM_STANDARD_SUBSET_JSON_PARSER_VERSION,
+        member=json_member,
+        validated_reason_code="standard_subset_response_validated",
+        validated_detail=json_detail,
+        validated_assessed_at_utc=json_parsed_at,
+        allowed_parser_error_versions=(CHESSCOM_MONTH_JSON_PARSER_VERSION,),
+        allowed_validated_rows=(
+            (
+                "strict_chesscom_response_validated",
+                CHESSCOM_MONTH_JSON_PARSER_VERSION,
+                f"validated {json_parsed.raw_item_count} Chess.com archive items",
+            ),
+        ),
+    )
+    pgn_observation, pgn_retrieved = _verify_observation_from_loaded(
+        connection,
+        request=pgn_request,
+        accepted_content_types=CHESSCOM_PGN_CONTENT_TYPES,
+        parser_version=CHESSCOM_STANDARD_SUBSET_PGN_PARSER_VERSION,
+        member=pgn_member,
+        validated_reason_code="standard_subset_response_validated",
+        validated_detail=pgn_detail,
+        validated_assessed_at_utc=pgn_parsed_at,
+        allowed_validated_rows=(
+            (
+                "strict_chesscom_response_validated",
+                CHESSCOM_MONTH_PGN_PARSER_VERSION,
+                f"validated {pgn_parsed.raw_item_count} Chess.com archive items",
+            ),
+        ),
+    )
+    if json_parsed_at < json_retrieved or pgn_parsed_at < pgn_retrieved:
+        raise ChessComInventoryError("subset parse predates its preserved source")
+    json_ids = {game.source_game_id for game in json_parsed.games}
+    pgn_ids = {game.source_game_id for game in pgn_parsed.games}
+    if json_ids != pgn_ids or not json_ids:
+        raise ChessComInventoryError("subset standard game identity sets differ")
+    item_count = len(json_ids)
+    if item_count > remaining_game_budget or row["item_count"] != item_count:
+        raise ChessComInventoryError("subset bundle game count is inconsistent")
+    _verify_parsed_summary(
+        connection,
+        acquisition_id=str(json_observation["acquisition_id"]),
+        parser_version=CHESSCOM_STANDARD_SUBSET_JSON_PARSER_VERSION,
+        response_kind="month_json",
+        username=json_parsed.username,
+        year=json_parsed.year,
+        month=json_parsed.month,
+        item_count=item_count,
+        parsed_at_utc=json_parsed_at,
+    )
+    _verify_parsed_summary(
+        connection,
+        acquisition_id=str(pgn_observation["acquisition_id"]),
+        parser_version=CHESSCOM_STANDARD_SUBSET_PGN_PARSER_VERSION,
+        response_kind="month_pgn",
+        username=pgn_parsed.username,
+        year=pgn_parsed.year,
+        month=pgn_parsed.month,
+        item_count=item_count,
+        parsed_at_utc=pgn_parsed_at,
+    )
+    _verify_subset_parse_receipt(
+        connection,
+        acquisition_id=str(json_observation["acquisition_id"]),
+        parser_version=CHESSCOM_STANDARD_SUBSET_JSON_PARSER_VERSION,
+        response_kind="month_json",
+        parsed=json_parsed,
+        parsed_at_utc=json_parsed_at,
+    )
+    _verify_subset_parse_receipt(
+        connection,
+        acquisition_id=str(pgn_observation["acquisition_id"]),
+        parser_version=CHESSCOM_STANDARD_SUBSET_PGN_PARSER_VERSION,
+        response_kind="month_pgn",
+        parsed=pgn_parsed,
+        parsed_at_utc=pgn_parsed_at,
+    )
+    json_columns = (
+        "acquisition_id", "parser_version", "source_game_id", "username",
+        "year", "month", "canonical_game_url", "source_uuid", "end_time_utc",
+        "rated", "rules", "time_class", "time_control", "white_username",
+        "white_rating", "white_result", "black_username", "black_rating",
+        "black_result", "pgn_result", "pgn_text", "moves_text", "normalized_hash",
+    )
+    pgn_columns = (
+        "acquisition_id", "parser_version", "source_game_id", "username",
+        "year", "month", "canonical_game_url", "white_username", "black_username",
+        "pgn_result", "pgn_text", "moves_text", "normalized_hash",
+    )
+    json_rows = [
+        dict(zip(json_columns, _json_game_row(str(json_observation["acquisition_id"]), json_parsed, game), strict=True))
+        for game in json_parsed.games
+    ]
+    pgn_rows = [
+        dict(zip(pgn_columns, _pgn_game_row(str(pgn_observation["acquisition_id"]), pgn_parsed, game), strict=True))
+        for game in pgn_parsed.games
+    ]
+    _verify_normalized_rows(
+        connection,
+        table="chesscom_month_json_games_v2",
+        acquisition_id=str(json_observation["acquisition_id"]),
+        parser_version=CHESSCOM_STANDARD_SUBSET_JSON_PARSER_VERSION,
+        expected_rows=json_rows,
+        cell_bounds=(
+            *tuple((column, _MAX_SMALL_CELL_BYTES) for column in json_columns if column not in {"pgn_text", "moves_text"}),
+            ("pgn_text", MAX_PGN_GAME_BYTES),
+            ("moves_text", MAX_PGN_GAME_BYTES),
+        ),
+    )
+    _verify_normalized_rows(
+        connection,
+        table="chesscom_month_pgn_games_v2",
+        acquisition_id=str(pgn_observation["acquisition_id"]),
+        parser_version=CHESSCOM_STANDARD_SUBSET_PGN_PARSER_VERSION,
+        expected_rows=pgn_rows,
+        cell_bounds=(
+            *tuple((column, _MAX_SMALL_CELL_BYTES) for column in pgn_columns if column not in {"pgn_text", "moves_text"}),
+            ("pgn_text", MAX_PGN_GAME_BYTES),
+            ("moves_text", MAX_PGN_GAME_BYTES),
+        ),
+    )
+    identity = {
+        "json_acquisition_id": str(row["json_acquisition_id"]),
+        "json_parser_version": CHESSCOM_STANDARD_SUBSET_JSON_PARSER_VERSION,
+        "month": month,
+        "pgn_acquisition_id": str(row["pgn_acquisition_id"]),
+        "pgn_parser_version": CHESSCOM_STANDARD_SUBSET_PGN_PARSER_VERSION,
+        "username": username,
+        "year": year,
+        "trust_contract_version": CHESSCOM_STANDARD_SUBSET_CONTRACT_VERSION,
+    }
+    bundle_id = semantic_id("chesscom-month-bundle-v2", identity)
+    created_at_text = _bounded_text(row["created_at_utc"], "created_at_utc")
+    created_at = _parse_canonical_utc(created_at_text, "created_at_utc")
+    if bundle_id != row["bundle_id"] or created_at < max(
+        json_parsed_at, pgn_parsed_at
+    ):
+        raise ChessComInventoryError("subset bundle identity is inconsistent")
+    json_contracts = {
+        game.source_game_id: (
+            game.canonical_game_url,
+            game.pgn_headers["White"].casefold(),
+            game.pgn_headers["Black"].casefold(),
+            game.pgn_headers["Result"],
+            _normalized_mainline_hash(game.moves_text),
+            game.rules,
+            _pgn_variant_semantics(game.pgn_headers),
+        )
+        for game in json_parsed.games
+    }
+    pgn_contracts = {
+        game.source_game_id: (
+            game.canonical_game_url,
+            game.pgn_headers["White"].casefold(),
+            game.pgn_headers["Black"].casefold(),
+            game.pgn_headers["Result"],
+            _normalized_mainline_hash(game.moves_text),
+            _pgn_variant_semantics(game.pgn_headers),
+        )
+        for game in pgn_parsed.games
+    }
+    expected_bundle_games: list[dict[str, object]] = []
+    for source_game_id in sorted(json_contracts):
+        json_contract = json_contracts[source_game_id]
+        pgn_contract = pgn_contracts[source_game_id]
+        if (
+            json_contract[:5] != pgn_contract[:5]
+            or json_contract[5] != "chess"
+            or json_contract[6] == "nonstandard"
+            or pgn_contract[5] == "nonstandard"
+        ):
+            raise ChessComInventoryError("subset raw standard contracts are divergent")
+        expected_bundle_games.append(
+            {
+                "bundle_id": bundle_id,
+                "source_game_id": source_game_id,
+                "json_mainline_hash": json_contract[4],
+                "pgn_mainline_hash": pgn_contract[4],
+                "json_rules": json_contract[5],
+                "json_variant_semantics": json_contract[6],
+                "pgn_variant_semantics": pgn_contract[5],
+            }
+        )
+    _verify_bundle_game_rows(
+        connection, bundle_id=bundle_id, expected_rows=expected_bundle_games
+    )
+    quarantined_ids = {
+        item.source_game_id for item in json_parsed.quarantined_games
+    } | {item.source_game_id for item in pgn_parsed.quarantined_games}
+    receipt_rows = connection.execute(
+        "SELECT * FROM chesscom_month_standard_subset_bundle_receipts_v4 "
+        "WHERE bundle_id = ? LIMIT 2",
+        (bundle_id,),
+    ).fetchall()
+    expected_receipt = {
+        "bundle_id": bundle_id,
+        "json_raw_item_count": json_parsed.raw_item_count,
+        "json_quarantined_item_count": len(json_parsed.quarantined_games),
+        "pgn_raw_item_count": pgn_parsed.raw_item_count,
+        "pgn_quarantined_item_count": len(pgn_parsed.quarantined_games),
+        "admitted_item_count": item_count,
+        "quarantined_source_game_count": len(quarantined_ids),
+    }
+    if (
+        len(receipt_rows) != 1
+        or {key: receipt_rows[0][key] for key in receipt_rows[0].keys()}
+        != expected_receipt
+    ):
+        raise ChessComInventoryError("subset bundle receipt differs from raw replay")
+    _verify_standard_subset_bundle_assessments(
+        connection,
+        bundle_id=bundle_id,
+        admitted_count=item_count,
+        quarantined_count=len(quarantined_ids),
+        created_at_utc=created_at_text,
+    )
+    return item_count, json_retrieved, pgn_retrieved
+
+
 def _verify_schema(connection: sqlite3.Connection) -> None:
     tables = {
         str(row[0])
@@ -1222,6 +1828,30 @@ def _verify_schema(connection: sqlite3.Connection) -> None:
     }
     if migrations != _REQUIRED_MIGRATIONS:
         raise ChessComInventoryError("database has no complete Chess.com v3 migration set")
+    has_subset_bundles = connection.execute(
+        "SELECT 1 FROM chesscom_month_bundles_v3 WHERE "
+        "json_parser_version = ? OR pgn_parser_version = ? OR "
+        "trust_contract_version = ? LIMIT 1",
+        (
+            CHESSCOM_STANDARD_SUBSET_JSON_PARSER_VERSION,
+            CHESSCOM_STANDARD_SUBSET_PGN_PARSER_VERSION,
+            CHESSCOM_STANDARD_SUBSET_CONTRACT_VERSION,
+        ),
+    ).fetchone() is not None
+    if has_subset_bundles:
+        subset_tables = {
+            "chesscom_month_standard_subset_parses_v4",
+            "chesscom_month_standard_subset_quarantines_v4",
+            "chesscom_month_standard_subset_bundle_receipts_v4",
+        }
+        if not subset_tables.issubset(tables):
+            raise ChessComInventoryError("database has an incomplete subset schema")
+        subset_migration = connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE migration_id = ?",
+            (CHESSCOM_STANDARD_SUBSET_MIGRATION_ID,),
+        ).fetchone()
+        if subset_migration is None:
+            raise ChessComInventoryError("database has no subset quarantine migration")
 
 
 def read_trusted_chesscom_bundle_inventory(
@@ -1359,7 +1989,13 @@ def read_trusted_chesscom_bundle_inventory(
                                 row["trust_contract_version"]
                             ),
                             source_classifier_version=CHESSCOM_CLASSIFIER_VERSION,
-                            assessor_version=CHESSCOM_STRICT_BUNDLE_ASSESSOR_VERSION,
+                            assessor_version=resolve_chesscom_bundle_contract(
+                                json_parser_version=str(row["json_parser_version"]),
+                                pgn_parser_version=str(row["pgn_parser_version"]),
+                                trust_contract_version=str(
+                                    row["trust_contract_version"]
+                                ),
+                            ).assessor_version,
                             created_at_utc=created,
                             json_retrieved_at_utc=json_retrieved,
                             pgn_retrieved_at_utc=pgn_retrieved,
@@ -1367,6 +2003,17 @@ def read_trusted_chesscom_bundle_inventory(
                             bundle_dispositions=_EXACT_DISPOSITIONS,
                             json_dispositions=_EXACT_DISPOSITIONS,
                             pgn_dispositions=_EXACT_DISPOSITIONS,
+                            json_raw_game_count=row["json_raw_item_count"],
+                            pgn_raw_game_count=row["pgn_raw_item_count"],
+                            json_quarantined_game_count=row[
+                                "json_quarantined_item_count"
+                            ],
+                            pgn_quarantined_game_count=row[
+                                "pgn_quarantined_item_count"
+                            ],
+                            quarantined_source_game_count=row[
+                                "quarantined_source_game_count"
+                            ],
                         )
                     )
 

@@ -46,6 +46,11 @@ from probability_lab.chesscom import (
 from probability_lab.chesscom_inventory import (
     read_trusted_chesscom_bundle_inventory,
 )
+from probability_lab.chesscom_variant_quarantine import (
+    CHESSCOM_STANDARD_SUBSET_CONTRACT_VERSION,
+    ChessComStandardSubsetCollector,
+    ChessComStandardSubsetEvidenceStore,
+)
 from probability_lab.cohort_automation import (
     CohortAutomationPermissions,
     automate_chess_cohort,
@@ -66,6 +71,9 @@ from probability_lab.cohort_candidate_expansion_source_binding import (
 )
 from probability_lab.cohort_candidate_partition import (
     build_cohort_candidate_partition_from_file,
+)
+from probability_lab.cohort_candidate_master import (
+    render_cohort_candidate_master_dry_run_from_files,
 )
 from probability_lab.cohort_matchup import prepare_cohort_matchup_from_files
 from probability_lab.cohort_training import (
@@ -516,6 +524,73 @@ def _ingest_chesscom_player(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ingest_chesscom_standard_subset(args: argparse.Namespace) -> int:
+    request_contract = ChessComRequest.archives(args.username)
+    if not 1 <= args.months <= 24:
+        raise DomainValidationError("months must be between 1 and 24")
+    if not args.live:
+        _print_json(
+            {
+                "archive_index_request_id": request_contract.request_id,
+                "archive_index_url": request_contract.canonical_url,
+                "contract_version": CHESSCOM_STANDARD_SUBSET_CONTRACT_VERSION,
+                "latest_months": args.months,
+                "max_attempts_per_request": CHESSCOM_MAX_ATTEMPTS,
+                "mode": "dry-run-standard-subset-quarantine",
+                "network_access": False,
+                "request_order": "archive index, then JSON and PGN serially per month",
+                "standard_set_requirement": "exact-json-pgn-agreement",
+                "unsupported_variant_action": "typed-content-addressed-quarantine",
+                "would_create_store": False,
+            }
+        )
+        return 0
+    contact = args.contact or os.environ.get("PROBABILITY_LAB_CHESSCOM_CONTACT")
+    if not contact:
+        raise DomainValidationError(
+            "live Chess.com access requires --contact or "
+            "PROBABILITY_LAB_CHESSCOM_CONTACT"
+        )
+    store = ChessComStandardSubsetEvidenceStore(args.store)
+    collector = ChessComStandardSubsetCollector(
+        ChessComHttpClient(live=True, contact=contact), store
+    )
+    result = collector.collect_latest_months(args.username, month_count=args.months)
+    _print_json(
+        {
+            "archive_index_acquisition_id": result.index.acquisition.acquisition_id,
+            "archive_months_available": len(result.index.parsed.months),
+            "contract_version": CHESSCOM_STANDARD_SUBSET_CONTRACT_VERSION,
+            "mode": "live-public-chesscom-standard-subset-serial-ingest",
+            "months": [
+                {
+                    "admitted_standard_games": bundle.admitted_game_count,
+                    "bundle_id": bundle.bundle_id,
+                    "json_acquisition_id": bundle.json.acquisition.acquisition_id,
+                    "json_raw_games": bundle.json.parsed.raw_item_count,
+                    "json_quarantined_games": len(
+                        bundle.json.parsed.quarantined_games
+                    ),
+                    "month": f"{bundle.month.year:04d}-{bundle.month.month:02d}",
+                    "pgn_acquisition_id": bundle.pgn.acquisition.acquisition_id,
+                    "pgn_raw_games": bundle.pgn.parsed.raw_item_count,
+                    "pgn_quarantined_games": len(
+                        bundle.pgn.parsed.quarantined_games
+                    ),
+                    "quarantined_source_games": (
+                        bundle.quarantined_source_game_count
+                    ),
+                }
+                for bundle in result.months
+            ],
+            "network_requests": result.network_requests,
+            "serial_requests": True,
+            "store": str(args.store),
+        }
+    )
+    return 0
+
+
 def _chesscom_games(args: argparse.Namespace) -> int:
     rows = read_chesscom_game_rows(args.store, acquisition_id=args.acquisition)
     _print_json({"game_count": len(rows), "games": rows})
@@ -667,6 +742,32 @@ def _audit_chess_candidate_partition(args: argparse.Namespace) -> int:
         write_output=args.write,
     )
     _print_json(result.to_mapping())
+    return 0
+
+
+def _audit_chess_candidate_master(args: argparse.Namespace) -> int:
+    """Emit one atomic dry planning audit; no writer or execution route exists."""
+
+    raw = render_cohort_candidate_master_dry_run_from_files(
+        _absolute_path(args.manifest, "--manifest"),
+        partition_spec_path=_absolute_path(args.partition_spec, "--partition-spec"),
+        expansion_policy_path=(
+            None
+            if args.expansion_policy is None
+            else _absolute_path(args.expansion_policy, "--expansion-policy")
+        ),
+        binding_policy_path=(
+            None
+            if args.binding_policy is None
+            else _absolute_path(args.binding_policy, "--binding-policy")
+        ),
+        operator_store_bindings_path=(
+            None
+            if args.store_bindings is None
+            else _absolute_path(args.store_bindings, "--store-bindings")
+        ),
+    )
+    sys.stdout.write(raw.decode("utf-8"))
     return 0
 
 
@@ -1856,6 +1957,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     chesscom_ingest_parser.set_defaults(handler=_ingest_chesscom_player)
 
+    chesscom_subset_ingest_parser = subparsers.add_parser(
+        "ingest-chesscom-standard-subset",
+        help=(
+            "plan or serially ingest mixed-variant months under the fixed "
+            "standard-subset quarantine contract"
+        ),
+    )
+    chesscom_subset_ingest_parser.add_argument("username")
+    chesscom_subset_ingest_parser.add_argument("--store", type=Path, required=True)
+    chesscom_subset_ingest_parser.add_argument("--months", type=int, default=1)
+    chesscom_subset_ingest_parser.add_argument(
+        "--contact", help="public operator contact for the Chess.com User-Agent"
+    )
+    chesscom_subset_ingest_parser.add_argument(
+        "--live", action="store_true", help="perform bounded serial PubAPI requests"
+    )
+    chesscom_subset_ingest_parser.set_defaults(
+        handler=_ingest_chesscom_standard_subset
+    )
+
     chesscom_games_parser = subparsers.add_parser(
         "chesscom-games", help="read normalized Chess.com game versions"
     )
@@ -2065,6 +2186,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="create or exactly reuse only the canonical partition planning artifact",
     )
     candidate_partition_parser.set_defaults(handler=_audit_chess_candidate_partition)
+
+    candidate_master_parser = subparsers.add_parser(
+        "audit-chess-candidate-master",
+        help=(
+            "replay the frozen inventory once and emit the expansion, source-binding, "
+            "partition, and dependence dry audit without writing or executing"
+        ),
+    )
+    candidate_master_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 frozen cohort manifest",
+    )
+    candidate_master_parser.add_argument(
+        "--partition-spec",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 partition spec JSON",
+    )
+    candidate_master_parser.add_argument(
+        "--expansion-policy",
+        type=Path,
+        help="optional absolute canonical direct mode-0600 expansion policy JSON",
+    )
+    candidate_master_parser.add_argument(
+        "--binding-policy",
+        type=Path,
+        help="optional absolute canonical direct mode-0600 source-binding policy JSON",
+    )
+    candidate_master_parser.add_argument(
+        "--store-bindings",
+        type=Path,
+        help="optional absolute canonical private player-to-store binding JSON",
+    )
+    candidate_master_parser.set_defaults(handler=_audit_chess_candidate_master)
 
     cohort_training_parser = subparsers.add_parser(
         "build-chess-matchup-training-dataset",

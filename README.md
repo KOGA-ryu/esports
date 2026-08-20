@@ -686,6 +686,18 @@ identity. Omitting it produces explicit unbound statuses. An optional strict
 `--policy` supplies reviewed exact bundle selections; `--write` may publish
 only the canonical binding plan.
 
+For an archive month that mixes standard chess with unsupported variants, use
+the explicit additive quarantine contract (dry-run by default):
+
+```sh
+python -m probability_lab ingest-chesscom-standard-subset PLAYER \
+  --store /absolute/path/to/player.sqlite3
+```
+
+See [`docs/chesscom-variant-quarantine.md`](docs/chesscom-variant-quarantine.md).
+It accounts for every raw record and admits only an exact standard JSON/PGN
+set; it never claims full-month completeness or unlocks engine/model work.
+
 Bind an explicit, outcome-blind chronological partition and dyadic dependence
 audit with a required reviewed spec:
 
@@ -698,6 +710,19 @@ python -m probability_lab audit-chess-candidate-partition \
 This remains a retrospective planning receipt, not an untouched holdout or a
 training dataset. Add `--write` only to create or exactly reuse its canonical
 planning artifact.
+
+Run the complete planning DAG through one source replay when all policies are
+already frozen:
+
+```sh
+python -m probability_lab audit-chess-candidate-master \
+  --manifest /absolute/path/to/analysis-manifest.json \
+  --partition-spec /absolute/path/to/partition-spec.json
+```
+
+The master command emits one compact canonical JSON line to stdout. It has no
+writer or `--write` option and shares a fresh in-process inventory only within
+that one call. See [`docs/candidate-master.md`](docs/candidate-master.md).
 
 ## Deliberate non-goals
 

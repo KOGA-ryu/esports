@@ -7,7 +7,7 @@ import hashlib
 from pathlib import Path
 import re
 
-from probability_lab.canonical import semantic_id
+from probability_lab.canonical import canonical_json, semantic_id
 from probability_lab.candidate_expansion import (
     CandidateExpansionBounds,
     CandidateExpansionError,
@@ -17,7 +17,6 @@ from probability_lab.candidate_expansion import (
     _ExpansionPlanWriteOutcome,
     build_candidate_expansion_plan,
     load_candidate_expansion_policy,
-    render_candidate_expansion_plan_bytes,
     validate_candidate_expansion_plan,
     validate_candidate_expansion_plan_bytes,
     validate_expansion_plan_file_receipt,
@@ -26,7 +25,7 @@ from probability_lab.candidate_expansion import (
 from probability_lab.candidate_inventory import GameCandidateInventory
 from probability_lab.cohort import CohortManifest, load_cohort_manifest
 from probability_lab.cohort_candidate_inventory import (
-    build_cohort_game_candidate_inventory,
+    _rebuild_cohort_game_candidate_inventory,
 )
 from probability_lab.domain import DomainValidationError
 
@@ -163,15 +162,18 @@ class CohortCandidateExpansionResult:
             raise CohortCandidateExpansionError(
                 "result file receipt status disagrees with write permission"
             )
+        plan_mapping = self.plan._unchecked_to_mapping()
+        artifact_id = plan_mapping["artifact_id"]
+        if not isinstance(artifact_id, str):
+            raise CohortCandidateExpansionError("result plan identity is malformed")
         expected_name = (
-            "candidate-expansion-plan-"
-            f"{self.plan._unchecked_artifact_id.rsplit(':', 1)[1]}.json"
+            f"candidate-expansion-plan-{artifact_id.rsplit(':', 1)[1]}.json"
         )
         if self.file_receipt.path.name != expected_name:
             raise CohortCandidateExpansionError(
                 "result file receipt name disagrees with plan artifact"
             )
-        raw = render_candidate_expansion_plan_bytes(self.plan)
+        raw = (canonical_json(plan_mapping) + "\n").encode("utf-8")
         if (
             self.file_receipt.sha256 != hashlib.sha256(raw).hexdigest()
             or self.file_receipt.byte_count != len(raw)
@@ -312,6 +314,22 @@ def _completed_receipt(
     )
 
 
+def _rebuild_cohort_candidate_expansion(
+    manifest: CohortManifest,
+    *,
+    policy: CandidateExpansionPolicy,
+    bounds: CandidateExpansionBounds,
+) -> tuple[GameCandidateInventory, CandidateExpansionPlan]:
+    """Build inventory and plan without an unobserved wrapper-result replay."""
+
+    inventory = _rebuild_cohort_game_candidate_inventory(manifest)
+    return inventory, build_candidate_expansion_plan(
+        inventory,
+        policy=policy,
+        bounds=bounds,
+    )
+
+
 def build_cohort_candidate_expansion(
     manifest: CohortManifest,
     *,
@@ -323,19 +341,17 @@ def build_cohort_candidate_expansion(
         raise CohortCandidateExpansionError("manifest must be CohortManifest")
     if type(write_output) is not bool:
         raise CohortCandidateExpansionError("write_output must be boolean")
-    inventory_result = build_cohort_game_candidate_inventory(
+    inventory, plan = _rebuild_cohort_candidate_expansion(
         manifest,
-        write_output=False,
-    )
-    inventory = inventory_result.inventory
-    plan = build_candidate_expansion_plan(
-        inventory,
         policy=policy,
         bounds=bounds,
     )
-    raw = render_candidate_expansion_plan_bytes(plan)
-    validate_candidate_expansion_plan_bytes(raw, replayed=plan)
-    digest = plan._unchecked_artifact_id.rsplit(":", 1)[1]
+    plan_mapping = plan._unchecked_to_mapping()
+    raw = (canonical_json(plan_mapping) + "\n").encode("utf-8")
+    artifact_id = plan_mapping["artifact_id"]
+    if not isinstance(artifact_id, str):
+        raise CohortCandidateExpansionError("built plan identity is malformed")
+    digest = artifact_id.rsplit(":", 1)[1]
     output_path = manifest.output_directory / f"candidate-expansion-plan-{digest}.json"
     receipt = _planned_receipt(output_path, raw)
     if write_output:

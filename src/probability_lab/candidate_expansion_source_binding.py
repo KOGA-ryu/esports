@@ -22,7 +22,10 @@ import stat
 from typing import Final, Mapping
 
 from probability_lab.canonical import canonical_json, semantic_id
+from probability_lab.runtime_metrics import record_content_mapping_materialization, runtime_operation
 from probability_lab.candidate_expansion import (
+    CANDIDATE_EXPANSION_ARTIFACT_VERSION,
+    CANDIDATE_EXPANSION_PLAN_VERSION,
     CandidateExpansionError,
     CandidateExpansionPlan,
     CandidateExpansionUnit,
@@ -135,6 +138,16 @@ def _canonical_tuple(
 
 def _month_parts(month: str) -> tuple[int, int]:
     return int(month[:4]), int(month[-2:])
+
+
+def _identified_mapping(
+    prefix: str,
+    id_key: str,
+    content: Mapping[str, object],
+) -> dict[str, object]:
+    """Attach a semantic ID to one already-materialized mapping."""
+
+    return {id_key: semantic_id(prefix, content), **content}
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,7 +264,11 @@ class CandidateExpansionSourceBindingPolicy:
 
     def _content_mapping(self) -> dict[str, object]:
         return {
-            "bounds": {"bounds_id": self.bounds.bounds_id, **self.bounds.to_mapping()},
+            "bounds": _identified_mapping(
+                "candidate-expansion-source-binding-bounds-v1",
+                "bounds_id",
+                self.bounds.to_mapping(),
+            ),
             "contract_version": self.contract_version,
             "exact_bundle_selections": [item.to_mapping() for item in self.exact_bundle_selections],
             "month_selection_policy": "explicit-exact-bundle-required",
@@ -261,7 +278,12 @@ class CandidateExpansionSourceBindingPolicy:
 
     def to_mapping(self) -> dict[str, object]:
         self.__post_init__()
-        return {"policy_id": self._unchecked_policy_id, **self._content_mapping()}
+        content = self._content_mapping()
+        return _identified_mapping(
+            CANDIDATE_EXPANSION_SOURCE_BINDING_POLICY_VERSION,
+            "policy_id",
+            content,
+        )
 
 
 def _strict_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -500,7 +522,38 @@ class CandidateExpansionSourceBindingUnit:
 
     def _unchecked_to_mapping(self) -> dict[str, object]:
         self.__post_init__()
-        return {"binding_unit_id": self._unchecked_unit_id, **self._content_mapping()}
+        content = self._content_mapping()
+        return _identified_mapping(
+            "candidate-expansion-source-binding-unit-v1",
+            "binding_unit_id",
+            content,
+        )
+
+    def _decision_mapping_from_content(
+        self,
+        content: Mapping[str, object],
+    ) -> dict[str, object]:
+        candidate_bundles = content.get("candidate_bundles")
+        if not isinstance(candidate_bundles, list) or any(
+            not isinstance(item, Mapping) or "bundle_id" not in item
+            for item in candidate_bundles
+        ):
+            raise CandidateExpansionSourceBindingError(
+                "internal binding-unit content projection is invalid"
+            )
+        return {
+            "candidate_bundle_ids": [item["bundle_id"] for item in candidate_bundles],
+            "known_overlap_target_game_ids": content[
+                "known_overlap_target_game_ids"
+            ],
+            "local_resolution_status": content["local_resolution_status"],
+            "month": content["month"],
+            "player_id": content["player_id"],
+            "selected_bundle_id": content["selected_bundle_id"],
+            "strictly_prior_target_game_ids": content[
+                "strictly_prior_target_game_ids"
+            ],
+        }
 
     @property
     def unit_id(self) -> str:
@@ -691,7 +744,12 @@ class CandidateExpansionSourceBindingPlan:
             self._content_mapping(),
         )
 
-    def _decision_mapping(self) -> dict[str, object]:
+    def _decision_header_mapping(
+        self,
+        *,
+        source_expansion_plan_id: str | None = None,
+    ) -> dict[str, object]:
+        policy = self.policy.to_mapping()
         return {
             "claim_boundary": {
                 "acquisition_executed": False,
@@ -702,32 +760,102 @@ class CandidateExpansionSourceBindingPlan:
                 "source_store_writes": 0,
             },
             "contract_version": self.contract_version,
-            "policy": self.policy.to_mapping(),
-            "policy_id": self.policy._unchecked_policy_id,
+            "policy": policy,
+            "policy_id": policy["policy_id"],
             "source_expansion_plan_receipt": {
-                "plan_id": self.source_plan._unchecked_plan_id,
+                "plan_id": (
+                    self.source_plan._unchecked_plan_id
+                    if source_expansion_plan_id is None
+                    else source_expansion_plan_id
+                ),
                 "selection_identity_scope": "outcome-blind-expansion-plan-id-only",
             },
+        }
+
+    def _decision_mapping(self) -> dict[str, object]:
+        return {
+            **self._decision_header_mapping(),
             "units": [item._decision_mapping() for item in self.units],
         }
 
-    def _content_mapping(self) -> dict[str, object]:
+    def _content_mapping(
+        self,
+        *,
+        source_expansion_content: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        record_content_mapping_materialization()
+        if source_expansion_content is None:
+            source_expansion_content = self.source_plan._content_mapping()
+        source_expansion_decision = self.source_plan._decision_mapping_from_content(
+            source_expansion_content
+        )
+        source_expansion_plan_id = semantic_id(
+            CANDIDATE_EXPANSION_PLAN_VERSION,
+            source_expansion_decision,
+        )
+        source_inventory_receipt = source_expansion_content.get(
+            "source_inventory_receipt"
+        )
+        if not isinstance(source_inventory_receipt, Mapping):
+            raise CandidateExpansionSourceBindingError(
+                "internal source expansion receipt projection is invalid"
+            )
         return {
-            **self._decision_mapping(),
+            **self._decision_header_mapping(
+                source_expansion_plan_id=source_expansion_plan_id
+            ),
             "source_expansion_artifact_receipt": {
-                "artifact_id": self.source_plan._unchecked_artifact_id,
-                "source_inventory_id": (
-                    self.source_plan.source_inventory._unchecked_inventory_id
+                "artifact_id": semantic_id(
+                    CANDIDATE_EXPANSION_ARTIFACT_VERSION,
+                    source_expansion_content,
                 ),
+                "source_inventory_id": source_inventory_receipt[
+                    "declared_inventory_id"
+                ],
             },
             "units": [item._unchecked_to_mapping() for item in self.units],
         }
 
-    def _unchecked_to_mapping(self) -> dict[str, object]:
+    def _decision_mapping_from_content(
+        self,
+        content: Mapping[str, object],
+    ) -> dict[str, object]:
+        units = content.get("units")
+        if (
+            not isinstance(units, list)
+            or len(units) != len(self.units)
+            or any(not isinstance(item, Mapping) for item in units)
+        ):
+            raise CandidateExpansionSourceBindingError(
+                "internal binding-plan content projection is invalid"
+            )
         return {
-            "artifact_id": self._unchecked_artifact_id,
-            "plan_id": self._unchecked_plan_id,
-            **self._content_mapping(),
+            "claim_boundary": content["claim_boundary"],
+            "contract_version": content["contract_version"],
+            "policy": content["policy"],
+            "policy_id": content["policy_id"],
+            "source_expansion_plan_receipt": content[
+                "source_expansion_plan_receipt"
+            ],
+            "units": [
+                unit._decision_mapping_from_content(raw)
+                for unit, raw in zip(self.units, units, strict=True)
+            ],
+        }
+
+    def _unchecked_to_mapping(self) -> dict[str, object]:
+        content = self._content_mapping()
+        decision = self._decision_mapping_from_content(content)
+        return {
+            "artifact_id": semantic_id(
+                CANDIDATE_EXPANSION_SOURCE_BINDING_ARTIFACT_VERSION,
+                content,
+            ),
+            "plan_id": semantic_id(
+                CANDIDATE_EXPANSION_SOURCE_BINDING_PLAN_VERSION,
+                decision,
+            ),
+            **content,
         }
 
     def to_mapping(self) -> dict[str, object]:
@@ -748,7 +876,10 @@ class CandidateExpansionSourceBindingResult:
     @property
     def result_id(self) -> str:
         validate_candidate_expansion_source_binding_result(self)
-        return semantic_id(CANDIDATE_EXPANSION_SOURCE_BINDING_RESULT_VERSION, self._content_mapping())
+        return semantic_id(
+            CANDIDATE_EXPANSION_SOURCE_BINDING_RESULT_VERSION,
+            self._content_mapping(),
+        )
 
     def _content_mapping(self) -> dict[str, object]:
         return {
@@ -763,7 +894,12 @@ class CandidateExpansionSourceBindingResult:
 
     def to_mapping(self) -> dict[str, object]:
         validate_candidate_expansion_source_binding_result(self)
-        return {"result_id": self.result_id, **self._content_mapping()}
+        content = self._content_mapping()
+        return _identified_mapping(
+            CANDIDATE_EXPANSION_SOURCE_BINDING_RESULT_VERSION,
+            "result_id",
+            content,
+        )
 
 
 def _normalize_operator_bindings(
@@ -791,23 +927,13 @@ def _normalize_operator_bindings(
     return tuple(normalized)
 
 
-def _build_candidate_expansion_source_binding_plan(
+@runtime_operation("binding_rebuild", "binding_rebuilds")
+def _derive_candidate_expansion_source_binding_plan_from_validated_source(
     source_plan: CandidateExpansionPlan,
     *,
     policy: CandidateExpansionSourceBindingPolicy,
     operator_store_bindings: Mapping[str, Path] | None,
 ) -> CandidateExpansionSourceBindingPlan:
-    if not isinstance(source_plan, CandidateExpansionPlan):
-        raise CandidateExpansionSourceBindingError("binding source plan must be typed")
-    if not isinstance(policy, CandidateExpansionSourceBindingPolicy):
-        raise CandidateExpansionSourceBindingError("binding policy must be typed")
-    policy.__post_init__()
-    try:
-        validate_candidate_expansion_plan(source_plan)
-    except CandidateExpansionError as exc:
-        raise CandidateExpansionSourceBindingError(
-            "binding source plan failed complete replay"
-        ) from exc
     selected = tuple(
         sorted(
             (item for item in source_plan.ranked_units if item.selection_status == "selected"),
@@ -833,6 +959,50 @@ def _build_candidate_expansion_source_binding_plan(
     )
 
 
+def _build_candidate_expansion_source_binding_plan_from_validated_source(
+    source_plan: CandidateExpansionPlan,
+    *,
+    policy: CandidateExpansionSourceBindingPolicy = CandidateExpansionSourceBindingPolicy(),
+    operator_store_bindings: Mapping[str, Path] | None = None,
+) -> CandidateExpansionSourceBindingPlan:
+    """Audit a fresh private expansion witness without replaying its inventory."""
+
+    if not isinstance(source_plan, CandidateExpansionPlan):
+        raise CandidateExpansionSourceBindingError("binding source plan must be typed")
+    if not isinstance(policy, CandidateExpansionSourceBindingPolicy):
+        raise CandidateExpansionSourceBindingError("binding policy must be typed")
+    policy.__post_init__()
+    return _derive_candidate_expansion_source_binding_plan_from_validated_source(
+        source_plan,
+        policy=policy,
+        operator_store_bindings=operator_store_bindings,
+    )
+
+
+def _build_candidate_expansion_source_binding_plan(
+    source_plan: CandidateExpansionPlan,
+    *,
+    policy: CandidateExpansionSourceBindingPolicy,
+    operator_store_bindings: Mapping[str, Path] | None,
+) -> CandidateExpansionSourceBindingPlan:
+    if not isinstance(source_plan, CandidateExpansionPlan):
+        raise CandidateExpansionSourceBindingError("binding source plan must be typed")
+    if not isinstance(policy, CandidateExpansionSourceBindingPolicy):
+        raise CandidateExpansionSourceBindingError("binding policy must be typed")
+    policy.__post_init__()
+    try:
+        validate_candidate_expansion_plan(source_plan)
+    except CandidateExpansionError as exc:
+        raise CandidateExpansionSourceBindingError(
+            "binding source plan failed complete replay"
+        ) from exc
+    return _derive_candidate_expansion_source_binding_plan_from_validated_source(
+        source_plan,
+        policy=policy,
+        operator_store_bindings=operator_store_bindings,
+    )
+
+
 def build_candidate_expansion_source_binding_plan(
     source_plan: CandidateExpansionPlan,
     *,
@@ -855,6 +1025,7 @@ def build_candidate_expansion_source_binding_plan(
         ) from exc
 
 
+@runtime_operation("validate", "validate_calls")
 def validate_candidate_expansion_source_binding_plan(
     value: CandidateExpansionSourceBindingPlan,
 ) -> None:
@@ -868,11 +1039,11 @@ def validate_candidate_expansion_source_binding_plan(
             policy=value.policy,
             operator_store_bindings=bindings,
         )
-        if value._unchecked_to_mapping() != rebuilt._unchecked_to_mapping():
+        mapping = value._unchecked_to_mapping()
+        if mapping != rebuilt._unchecked_to_mapping():
             raise CandidateExpansionSourceBindingError(
                 "binding plan differs from complete source and local-store replay"
             )
-        mapping = value._unchecked_to_mapping()
         _validate_input_json_tree(mapping, bounds=value.policy.bounds)
         _validate_input_shape_bounds(mapping, bounds=value.policy.bounds)
         raw = (canonical_json(mapping) + "\n").encode("utf-8")
@@ -917,6 +1088,7 @@ def build_candidate_expansion_source_binding(
     )
 
 
+@runtime_operation("render", "render_calls")
 def render_candidate_expansion_source_binding_plan_bytes(
     value: CandidateExpansionSourceBindingPlan,
 ) -> bytes:
@@ -1602,6 +1774,7 @@ def _validate_input_shape_bounds(
             )
 
 
+@runtime_operation("validate", "validate_calls")
 def validate_candidate_expansion_source_binding_plan_bytes(
     raw: bytes, *, replayed: CandidateExpansionSourceBindingPlan
 ) -> CandidateExpansionSourceBindingPlan:

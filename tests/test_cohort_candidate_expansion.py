@@ -59,14 +59,13 @@ class CohortCandidateExpansionTests(unittest.TestCase):
                 manifest_id=MANIFEST_ID,
                 output_directory=root,
             )
-            inventory_result = SimpleNamespace(inventory=dry.inventory)
             with (
                 patch.object(cohort_expansion, "CohortManifest", object),
                 patch.object(
                     cohort_expansion,
-                    "build_cohort_game_candidate_inventory",
-                    return_value=inventory_result,
-                ),
+                    "_rebuild_cohort_candidate_expansion",
+                    return_value=(dry.inventory, dry.plan),
+                ) as replay,
                 patch.object(
                     cohort_expansion,
                     "write_candidate_expansion_plan",
@@ -76,6 +75,7 @@ class CohortCandidateExpansionTests(unittest.TestCase):
 
             self.assertEqual("dry-run-read-only", result.mode)
             self.assertFalse(result.file_receipt.path.exists())
+            replay.assert_called_once()
             writer.assert_not_called()
 
     def test_dry_result_is_compact_zero_write_and_source_trust_is_conservative(self) -> None:

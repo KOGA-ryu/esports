@@ -25,6 +25,7 @@ import stat
 from typing import Final, Mapping
 
 from probability_lab.canonical import canonical_json, semantic_id
+from probability_lab.runtime_metrics import record_content_mapping_materialization, runtime_operation
 from probability_lab.candidate_inventory import (
     CandidateGameEntry,
     CandidateInventoryError,
@@ -56,6 +57,23 @@ MAX_EXPANSION_TEXT_BYTES: Final = 4_096
 MAX_EXPANSION_POLICY_BYTES: Final = 128 * 1024
 MAX_EXPANSION_RANK_WORK: Final = 100_000_000
 
+_UNIT_DECISION_KEYS: Final = (
+    "known_overlap_counterfactual_concentration",
+    "known_reciprocal_overlap_opportunity_source_game_ids",
+    "known_pair_ids",
+    "known_player_ids",
+    "marginal_reciprocal_overlap_opportunity_source_game_ids",
+    "month",
+    "neutral_history_gap_target_game_ids",
+    "normalized_control_color_scopes",
+    "player_id",
+    "rank",
+    "selection_status",
+    "source_revision_status",
+    "strictly_prior_target_game_ids",
+    "unit_kind",
+)
+
 _IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9-]*:[^\s:]+(?::[^\s]+)?$")
 _PLAYER_RE = re.compile(r"^[^\s\x00]{1,128}$")
 _MONTH_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
@@ -75,6 +93,16 @@ def _strict_bool(value: object, field_name: str) -> bool:
     if type(value) is not bool:
         raise CandidateExpansionError(f"{field_name} must be boolean")
     return value
+
+
+def _identified_mapping(
+    prefix: str,
+    id_key: str,
+    content: Mapping[str, object],
+) -> dict[str, object]:
+    """Attach a semantic ID to one already-materialized mapping."""
+
+    return {id_key: semantic_id(prefix, content), **content}
 
 
 def _bounded_int(
@@ -332,7 +360,12 @@ class CandidateExpansionPolicy:
 
     def to_mapping(self) -> dict[str, object]:
         self.__post_init__()
-        return {"policy_id": self.policy_id, **self._content_mapping()}
+        content = self._content_mapping()
+        return _identified_mapping(
+            CANDIDATE_EXPANSION_POLICY_VERSION,
+            "policy_id",
+            content,
+        )
 
 
 DEFAULT_CANDIDATE_EXPANSION_POLICY: Final = CandidateExpansionPolicy()
@@ -488,7 +521,12 @@ class ExpansionEvidenceJustification:
 
     def to_mapping(self) -> dict[str, object]:
         self.__post_init__()
-        return {"justification_id": self.justification_id, **self._content_mapping()}
+        content = self._content_mapping()
+        return _identified_mapping(
+            "candidate-expansion-justification-v1",
+            "justification_id",
+            content,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -548,7 +586,12 @@ class FrozenPlayerMonthAudit:
 
     def to_mapping(self) -> dict[str, object]:
         self.__post_init__()
-        return {"audit_id": self.audit_id, **self._content_mapping()}
+        content = self._content_mapping()
+        return _identified_mapping(
+            "candidate-expansion-frozen-month-audit-v1",
+            "audit_id",
+            content,
+        )
 
 
 def _ratio_mapping(numerator: int, denominator: int) -> dict[str, int]:
@@ -797,7 +840,12 @@ class CandidateExpansionUnit:
 
     def to_mapping(self) -> dict[str, object]:
         self.__post_init__()
-        return {"unit_id": self.unit_id, **self._content_mapping()}
+        content = self._content_mapping()
+        return _identified_mapping(
+            "candidate-expansion-unit-v1",
+            "unit_id",
+            content,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1556,6 +1604,40 @@ class CandidateExpansionPlan:
             "source_structure_id": self.source_structure_id,
         }
 
+    def _decision_mapping_from_content(
+        self,
+        content: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Project the blind decision from content built in this same call."""
+
+        bounds = content.get("bounds")
+        policy = content.get("policy")
+        ranked_units = content.get("ranked_units")
+        if (
+            not isinstance(bounds, Mapping)
+            or not isinstance(policy, Mapping)
+            or not isinstance(ranked_units, list)
+            or any(not isinstance(item, Mapping) for item in ranked_units)
+        ):
+            raise CandidateExpansionError("internal plan content projection is invalid")
+        return {
+            "bounds_id": bounds["bounds_id"],
+            "contract_version": content["contract_version"],
+            "coverage_before": content["coverage_before"],
+            "coverage_known_after_selected": content[
+                "coverage_known_after_selected"
+            ],
+            "known_overlap_counterfactual_after_selected": content[
+                "known_overlap_counterfactual_after_selected"
+            ],
+            "policy_id": policy["policy_id"],
+            "ranked_units": [
+                {key: item[key] for key in _UNIT_DECISION_KEYS}
+                for item in ranked_units
+            ],
+            "source_structure_id": self.source_structure_id,
+        }
+
     @property
     def _unchecked_plan_id(self) -> str:
         return semantic_id(CANDIDATE_EXPANSION_PLAN_VERSION, self._decision_mapping())
@@ -1565,9 +1647,18 @@ class CandidateExpansionPlan:
         validate_candidate_expansion_plan(self)
         return self._unchecked_plan_id
 
-    def _content_mapping(self) -> dict[str, object]:
+    def _content_mapping(
+        self,
+        *,
+        source_inventory_id: str | None = None,
+    ) -> dict[str, object]:
+        record_content_mapping_materialization()
         return {
-            "bounds": {"bounds_id": self.bounds.bounds_id, **self.bounds.to_mapping()},
+            "bounds": _identified_mapping(
+                "candidate-expansion-bounds-v1",
+                "bounds_id",
+                self.bounds.to_mapping(),
+            ),
             "claim_boundary": {
                 "acquisition_executed": False,
                 "calibration_rows_constructed": False,
@@ -1600,7 +1691,11 @@ class CandidateExpansionPlan:
             "policy": self.policy.to_mapping(),
             "ranked_units": [item.to_mapping() for item in self.ranked_units],
             "source_inventory_receipt": {
-                "declared_inventory_id": self.source_inventory._unchecked_inventory_id,
+                "declared_inventory_id": (
+                    self.source_inventory._unchecked_inventory_id
+                    if source_inventory_id is None
+                    else source_inventory_id
+                ),
                 "external_manifest_store_origin_authenticated": False,
                 "source_structure_id": self.source_structure_id,
             },
@@ -1610,10 +1705,11 @@ class CandidateExpansionPlan:
                 "required_future_contract": "chess-cohort-source-intent-v1",
                 "store_locator_binding_required": True,
             },
-            "split_readiness": {
-                "audit_id": self.split_readiness.audit_id,
-                **self.split_readiness.to_mapping(),
-            },
+            "split_readiness": _identified_mapping(
+                "candidate-expansion-split-readiness-v1",
+                "audit_id",
+                self.split_readiness.to_mapping(),
+            ),
         }
 
     @property
@@ -1626,10 +1722,18 @@ class CandidateExpansionPlan:
         return self._unchecked_artifact_id
 
     def _unchecked_to_mapping(self) -> dict[str, object]:
+        content = self._content_mapping()
+        decision = self._decision_mapping_from_content(content)
         return {
-            "artifact_id": self._unchecked_artifact_id,
-            "plan_id": self._unchecked_plan_id,
-            **self._content_mapping(),
+            "artifact_id": semantic_id(
+                CANDIDATE_EXPANSION_ARTIFACT_VERSION,
+                content,
+            ),
+            "plan_id": semantic_id(
+                CANDIDATE_EXPANSION_PLAN_VERSION,
+                decision,
+            ),
+            **content,
         }
 
     def to_mapping(self) -> dict[str, object]:
@@ -1680,19 +1784,13 @@ def _rank_work_preflight(
         )
 
 
-def _build_candidate_expansion_plan(
+@runtime_operation("expansion_rebuild", "expansion_rebuilds")
+def _derive_candidate_expansion_plan_from_validated_inventory(
     inventory: GameCandidateInventory,
     *,
-    policy: CandidateExpansionPolicy = DEFAULT_CANDIDATE_EXPANSION_POLICY,
-    bounds: CandidateExpansionBounds = CandidateExpansionBounds(),
+    policy: CandidateExpansionPolicy,
+    bounds: CandidateExpansionBounds,
 ) -> CandidateExpansionPlan:
-    """Build one deterministic plan without I/O, acquisition, fitting, or scoring."""
-
-    _preflight(inventory, policy, bounds)
-    try:
-        validate_game_candidate_inventory(inventory)
-    except CandidateInventoryError as exc:
-        raise CandidateExpansionError("source inventory failed complete replay") from exc
     frozen = _frozen_month_audits(inventory.entries)
     seeds = _build_unit_seeds(inventory, policy, frozen)
     if len(seeds) > bounds.max_units:
@@ -1733,6 +1831,42 @@ def _build_candidate_expansion_plan(
     )
 
 
+def _build_candidate_expansion_plan_from_validated_inventory(
+    inventory: GameCandidateInventory,
+    *,
+    policy: CandidateExpansionPolicy = DEFAULT_CANDIDATE_EXPANSION_POLICY,
+    bounds: CandidateExpansionBounds = CandidateExpansionBounds(),
+) -> CandidateExpansionPlan:
+    """Build from a fresh private inventory witness without replaying it."""
+
+    _preflight(inventory, policy, bounds)
+    return _derive_candidate_expansion_plan_from_validated_inventory(
+        inventory,
+        policy=policy,
+        bounds=bounds,
+    )
+
+
+def _build_candidate_expansion_plan(
+    inventory: GameCandidateInventory,
+    *,
+    policy: CandidateExpansionPolicy = DEFAULT_CANDIDATE_EXPANSION_POLICY,
+    bounds: CandidateExpansionBounds = CandidateExpansionBounds(),
+) -> CandidateExpansionPlan:
+    """Build one deterministic plan without I/O, acquisition, fitting, or scoring."""
+
+    _preflight(inventory, policy, bounds)
+    try:
+        validate_game_candidate_inventory(inventory)
+    except CandidateInventoryError as exc:
+        raise CandidateExpansionError("source inventory failed complete replay") from exc
+    return _derive_candidate_expansion_plan_from_validated_inventory(
+        inventory,
+        policy=policy,
+        bounds=bounds,
+    )
+
+
 def build_candidate_expansion_plan(
     inventory: GameCandidateInventory,
     *,
@@ -1755,6 +1889,7 @@ def build_candidate_expansion_plan(
         ) from exc
 
 
+@runtime_operation("validate", "validate_calls")
 def validate_candidate_expansion_plan(value: CandidateExpansionPlan) -> None:
     if not isinstance(value, CandidateExpansionPlan):
         raise CandidateExpansionError("candidate expansion plan must be typed")
@@ -1789,6 +1924,7 @@ def validate_candidate_expansion_plan(value: CandidateExpansionPlan) -> None:
         ) from exc
 
 
+@runtime_operation("render", "render_calls")
 def render_candidate_expansion_plan_bytes(value: CandidateExpansionPlan) -> bytes:
     validate_candidate_expansion_plan(value)
     raw = (canonical_json(value._unchecked_to_mapping()) + "\n").encode("utf-8")
@@ -1807,6 +1943,7 @@ def _json_depth(value: object, depth: int = 0) -> int:
     return depth
 
 
+@runtime_operation("validate", "validate_calls")
 def validate_candidate_expansion_plan_bytes(
     raw: bytes,
     *,

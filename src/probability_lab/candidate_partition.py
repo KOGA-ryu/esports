@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Final, Mapping
 
 from probability_lab.canonical import canonical_json, semantic_id
+from probability_lab.runtime_metrics import record_content_mapping_materialization, runtime_operation
 from probability_lab.candidate_inventory import (
     CandidateGameEntry,
     CandidateInventoryError,
@@ -157,6 +158,16 @@ def _entry_sort_key(entry: CandidateGameEntry) -> tuple[datetime, str]:
     return (entry.event_start_utc, entry.source_game_id)
 
 
+def _identified_mapping(
+    prefix: str,
+    id_key: str,
+    content: Mapping[str, object],
+) -> dict[str, object]:
+    """Attach a semantic ID to one already-materialized mapping."""
+
+    return {id_key: semantic_id(prefix, content), **content}
+
+
 @dataclass(frozen=True, slots=True)
 class CandidatePartitionBounds:
     max_games: int = MAX_PARTITION_GAMES
@@ -251,11 +262,19 @@ class CandidatePartitionPolicy:
         validate_candidate_partition_policy(self)
         return self._unchecked_source_inventory_id
 
-    def _unchecked_content_mapping(self) -> dict[str, object]:
+    def _unchecked_content_mapping(
+        self,
+        *,
+        source_inventory_id: str | None = None,
+    ) -> dict[str, object]:
         return {
             "allowed_normalized_control_ids": list(self.allowed_normalized_control_ids),
             "allowed_rules": list(self.allowed_rules),
-            "bounds": {"bounds_id": self.bounds.bounds_id, **self.bounds.to_mapping()},
+            "bounds": _identified_mapping(
+                "candidate-partition-bounds-v1",
+                "bounds_id",
+                self.bounds.to_mapping(),
+            ),
             "contract_version": self.contract_version,
             "development_end_utc": utc_text(self.development_end_utc),
             "development_start_utc": utc_text(self.development_start_utc),
@@ -266,7 +285,11 @@ class CandidatePartitionPolicy:
             "holdout_start_utc": utc_text(self.holdout_start_utc),
             "label_availability_rule": "retrospective-label-strictly-before-development-end-v1",
             "membership_clock": "event-start-utc-v1",
-            "source_inventory_id": self._unchecked_source_inventory_id,
+            "source_inventory_id": (
+                self._unchecked_source_inventory_id
+                if source_inventory_id is None
+                else source_inventory_id
+            ),
         }
 
     @property
@@ -276,7 +299,12 @@ class CandidatePartitionPolicy:
 
     def to_mapping(self) -> dict[str, object]:
         validate_candidate_partition_policy(self)
-        return {"policy_id": self.policy_id, **self._unchecked_content_mapping()}
+        content = self._unchecked_content_mapping()
+        return _identified_mapping(
+            CANDIDATE_PARTITION_POLICY_VERSION,
+            "policy_id",
+            content,
+        )
 
 
 def validate_candidate_partition_policy(value: CandidatePartitionPolicy) -> None:
@@ -442,7 +470,15 @@ class RetrospectiveCandidatePartitionReceipt:
         validate_retrospective_candidate_partition_receipt(self)
         return self._unchecked_source_inventory_id
 
-    def _unchecked_content_mapping(self) -> dict[str, object]:
+    def _unchecked_content_mapping(
+        self,
+        *,
+        source_inventory_id: str | None = None,
+    ) -> dict[str, object]:
+        record_content_mapping_materialization()
+        policy_content = self.policy._unchecked_content_mapping(
+            source_inventory_id=source_inventory_id
+        )
         return {
             "claim_boundary": {
                 "fit_unlock": False,
@@ -464,9 +500,10 @@ class RetrospectiveCandidatePartitionReceipt:
                 ),
             },
             "policy_id": semantic_id(
-                CANDIDATE_PARTITION_POLICY_VERSION, self.policy._unchecked_content_mapping()
+                CANDIDATE_PARTITION_POLICY_VERSION,
+                policy_content,
             ),
-            "source_inventory_id": self._unchecked_source_inventory_id,
+            "source_inventory_id": policy_content["source_inventory_id"],
         }
 
     @property
@@ -476,7 +513,12 @@ class RetrospectiveCandidatePartitionReceipt:
 
     def to_mapping(self) -> dict[str, object]:
         validate_retrospective_candidate_partition_receipt(self)
-        return {"receipt_id": self.receipt_id, **self._unchecked_content_mapping()}
+        content = self._unchecked_content_mapping()
+        return _identified_mapping(
+            CANDIDATE_PARTITION_RECEIPT_VERSION,
+            "receipt_id",
+            content,
+        )
 
 
 def _membership_summary(
@@ -569,12 +611,10 @@ def _entry_exclusion_reason(
     return "after-holdout-window"
 
 
-def build_retrospective_candidate_partition(
+@runtime_operation("partition_rebuild", "partition_rebuilds")
+def _build_retrospective_candidate_partition_from_validated_policy(
     policy: CandidatePartitionPolicy,
 ) -> RetrospectiveCandidatePartitionReceipt:
-    """Rebuild deterministic half-open memberships without reading outcomes."""
-
-    validate_candidate_partition_policy(policy)
     development: list[CandidatePartitionMember] = []
     embargo: list[CandidatePartitionMember] = []
     holdout: list[CandidatePartitionMember] = []
@@ -603,6 +643,16 @@ def build_retrospective_candidate_partition(
     )
 
 
+def build_retrospective_candidate_partition(
+    policy: CandidatePartitionPolicy,
+) -> RetrospectiveCandidatePartitionReceipt:
+    """Rebuild deterministic half-open memberships without reading outcomes."""
+
+    validate_candidate_partition_policy(policy)
+    return _build_retrospective_candidate_partition_from_validated_policy(policy)
+
+
+@runtime_operation("validate", "validate_calls")
 def validate_retrospective_candidate_partition_receipt(
     value: RetrospectiveCandidatePartitionReceipt,
 ) -> None:
@@ -611,7 +661,9 @@ def validate_retrospective_candidate_partition_receipt(
             raise CandidatePartitionError("partition receipt must be typed")
         value.__post_init__()
         validate_candidate_partition_policy(value.policy)
-        rebuilt = build_retrospective_candidate_partition(value.policy)
+        rebuilt = _build_retrospective_candidate_partition_from_validated_policy(
+            value.policy
+        )
         if value != rebuilt:
             raise CandidatePartitionError(
                 "partition receipt differs from complete source-replayed chronology"
@@ -656,7 +708,13 @@ class ChessDyadicDependencePolicy:
         for name in ("max_player_game_share_ppm", "max_pair_game_share_ppm"):
             _bounded_int(getattr(self, name), name, minimum=1, maximum=1_000_000)
 
-    def _unchecked_content_mapping(self) -> dict[str, object]:
+    def _unchecked_content_mapping(
+        self,
+        *,
+        partition_content: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        if partition_content is None:
+            partition_content = self.partition._unchecked_content_mapping()
         return {
             "actor_membership": ["white_player_id", "black_player_id"],
             "candidate_uncertainty_family": "dyadic-cluster-robust-loss-difference-v1",
@@ -673,7 +731,7 @@ class ChessDyadicDependencePolicy:
             "observation_unit": "stable-source-game",
             "partition_receipt_id": semantic_id(
                 CANDIDATE_PARTITION_RECEIPT_VERSION,
-                self.partition._unchecked_content_mapping(),
+                partition_content,
             ),
             "raw_n_is_effective_n": False,
             "small_cluster_policy": "block-inferential-claims",
@@ -687,7 +745,12 @@ class ChessDyadicDependencePolicy:
 
     def to_mapping(self) -> dict[str, object]:
         validate_chess_dyadic_dependence_policy(self)
-        return {"policy_id": self.policy_id, **self._unchecked_content_mapping()}
+        content = self._unchecked_content_mapping()
+        return _identified_mapping(
+            CHESS_DYADIC_DEPENDENCE_POLICY_VERSION,
+            "policy_id",
+            content,
+        )
 
 
 def validate_chess_dyadic_dependence_policy(value: ChessDyadicDependencePolicy) -> None:
@@ -832,8 +895,15 @@ class CandidateDependenceAuditReceipt:
             raise CandidatePartitionError("dependence audit counts are inconsistent")
         _canonical_text_tuple(self.blockers, "blockers", maximum=64)
 
-    def _unchecked_content_mapping(self) -> dict[str, object]:
+    def _unchecked_content_mapping(
+        self,
+        *,
+        policy_content: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        record_content_mapping_materialization()
         game_count = len(self.source_game_ids)
+        if policy_content is None:
+            policy_content = self.policy._unchecked_content_mapping()
         return {
             "blockers": list(self.blockers),
             "claim_boundary": {
@@ -867,7 +937,8 @@ class CandidateDependenceAuditReceipt:
                 "numerator": self.player_game_hhi_numerator,
             },
             "policy_id": semantic_id(
-                CHESS_DYADIC_DEPENDENCE_POLICY_VERSION, self.policy._unchecked_content_mapping()
+                CHESS_DYADIC_DEPENDENCE_POLICY_VERSION,
+                policy_content,
             ),
             "source_game_ids": list(self.source_game_ids),
         }
@@ -879,15 +950,18 @@ class CandidateDependenceAuditReceipt:
 
     def to_mapping(self) -> dict[str, object]:
         validate_candidate_dependence_audit(self)
-        return {"audit_id": self.audit_id, **self._unchecked_content_mapping()}
+        content = self._unchecked_content_mapping()
+        return _identified_mapping(
+            CANDIDATE_DEPENDENCE_AUDIT_VERSION,
+            "audit_id",
+            content,
+        )
 
 
-def build_candidate_dependence_audit(
+@runtime_operation("dependence_rebuild", "dependence_rebuilds")
+def _build_candidate_dependence_audit_from_validated_policy(
     policy: ChessDyadicDependencePolicy,
 ) -> CandidateDependenceAuditReceipt:
-    """Recompute crossed exposure counts without consulting outcomes or features."""
-
-    validate_chess_dyadic_dependence_policy(policy)
     members = _scope_members(policy.partition, policy.membership_scope)
     player_counts: dict[str, int] = {}
     pair_counts: dict[str, tuple[tuple[str, str], int]] = {}
@@ -959,13 +1033,25 @@ def build_candidate_dependence_audit(
     )
 
 
+def build_candidate_dependence_audit(
+    policy: ChessDyadicDependencePolicy,
+) -> CandidateDependenceAuditReceipt:
+    """Recompute crossed exposure counts without consulting outcomes or features."""
+
+    validate_chess_dyadic_dependence_policy(policy)
+    return _build_candidate_dependence_audit_from_validated_policy(policy)
+
+
+@runtime_operation("validate", "validate_calls")
 def validate_candidate_dependence_audit(value: CandidateDependenceAuditReceipt) -> None:
     try:
         if not isinstance(value, CandidateDependenceAuditReceipt):
             raise CandidatePartitionError("dependence audit must be typed")
         value.__post_init__()
         validate_chess_dyadic_dependence_policy(value.policy)
-        rebuilt = build_candidate_dependence_audit(value.policy)
+        rebuilt = _build_candidate_dependence_audit_from_validated_policy(
+            value.policy
+        )
         if value != rebuilt:
             raise CandidatePartitionError(
                 "dependence audit differs from complete source-replayed membership"
@@ -980,9 +1066,29 @@ def validate_candidate_dependence_audit(value: CandidateDependenceAuditReceipt) 
 def _outcome_blind_policy_mapping(policy: CandidatePartitionPolicy) -> dict[str, object]:
     """Return only fixed chronology choices, never source or outcome receipts."""
 
-    mapping = policy._unchecked_content_mapping()
-    mapping.pop("source_inventory_id", None)
-    return mapping
+    return {
+        "allowed_normalized_control_ids": list(
+            policy.allowed_normalized_control_ids
+        ),
+        "allowed_rules": list(policy.allowed_rules),
+        "bounds": _identified_mapping(
+            "candidate-partition-bounds-v1",
+            "bounds_id",
+            policy.bounds.to_mapping(),
+        ),
+        "contract_version": policy.contract_version,
+        "development_end_utc": utc_text(policy.development_end_utc),
+        "development_start_utc": utc_text(policy.development_start_utc),
+        "embargo_seconds": policy.embargo_seconds,
+        "entry_selector": "retrospective-eligible-only-v1",
+        "estimand_id": "future-games-observed-player-universe-v1",
+        "holdout_end_utc": utc_text(policy.holdout_end_utc),
+        "holdout_start_utc": utc_text(policy.holdout_start_utc),
+        "label_availability_rule": (
+            "retrospective-label-strictly-before-development-end-v1"
+        ),
+        "membership_clock": "event-start-utc-v1",
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -1045,6 +1151,7 @@ class CandidatePartitionDecision:
             raise CandidatePartitionError("partition decision repeats a source game")
 
     def _unchecked_content_mapping(self) -> dict[str, object]:
+        record_content_mapping_materialization()
         return {
             "claim_boundary": {
                 "outcomes_used_for_membership": False,
@@ -1068,15 +1175,17 @@ class CandidatePartitionDecision:
 
     def to_mapping(self) -> dict[str, object]:
         validate_candidate_partition_decision(self)
-        return {"decision_id": self.decision_id, **self._unchecked_content_mapping()}
+        content = self._unchecked_content_mapping()
+        return _identified_mapping(
+            CANDIDATE_PARTITION_DECISION_VERSION,
+            "decision_id",
+            content,
+        )
 
 
-def build_candidate_partition_decision(
+def _build_candidate_partition_decision_from_validated_partition(
     partition: RetrospectiveCandidatePartitionReceipt,
 ) -> CandidatePartitionDecision:
-    """Build the neutral membership decision from one complete source replay."""
-
-    validate_retrospective_candidate_partition_receipt(partition)
     return CandidatePartitionDecision(
         partition=partition,
         development_source_game_ids=tuple(
@@ -1094,13 +1203,25 @@ def build_candidate_partition_decision(
     )
 
 
+def build_candidate_partition_decision(
+    partition: RetrospectiveCandidatePartitionReceipt,
+) -> CandidatePartitionDecision:
+    """Build the neutral membership decision from one complete source replay."""
+
+    validate_retrospective_candidate_partition_receipt(partition)
+    return _build_candidate_partition_decision_from_validated_partition(partition)
+
+
+@runtime_operation("validate", "validate_calls")
 def validate_candidate_partition_decision(value: CandidatePartitionDecision) -> None:
     try:
         if not isinstance(value, CandidatePartitionDecision):
             raise CandidatePartitionError("partition decision must be typed")
         value.__post_init__()
         validate_retrospective_candidate_partition_receipt(value.partition)
-        if value != build_candidate_partition_decision(value.partition):
+        if value != _build_candidate_partition_decision_from_validated_partition(
+            value.partition
+        ):
             raise CandidatePartitionError(
                 "partition decision differs from complete outcome-blind source replay"
             )
@@ -1109,6 +1230,55 @@ def validate_candidate_partition_decision(value: CandidatePartitionDecision) -> 
         raise
     except (AttributeError, CandidateInventoryError, TypeError, ValueError, OverflowError) as exc:
         raise CandidatePartitionError("partition decision cannot authenticate its source") from exc
+
+
+def _validate_dependence_audit_against_validated_partition(
+    value: CandidateDependenceAuditReceipt,
+    partition: RetrospectiveCandidatePartitionReceipt,
+) -> None:
+    """Validate an audit while reusing only this call's exact partition replay."""
+
+    if not isinstance(value, CandidateDependenceAuditReceipt):
+        raise CandidatePartitionError("dependence audit must be typed")
+    if value.policy.partition is not partition:
+        validate_candidate_dependence_audit(value)
+        if value.policy.partition != partition:
+            raise CandidatePartitionError(
+                "dependence audit is bound to a different partition receipt"
+            )
+        return
+    value.__post_init__()
+    value.policy.__post_init__()
+    rebuilt = _build_candidate_dependence_audit_from_validated_policy(value.policy)
+    if value != rebuilt:
+        raise CandidatePartitionError(
+            "dependence audit differs from complete source-replayed membership"
+        )
+    _strict_json(value._unchecked_content_mapping(), "dependence audit")
+
+
+def _validate_decision_against_validated_partition(
+    value: CandidatePartitionDecision,
+    partition: RetrospectiveCandidatePartitionReceipt,
+) -> None:
+    """Validate a decision while reusing only this call's exact partition replay."""
+
+    if not isinstance(value, CandidatePartitionDecision):
+        raise CandidatePartitionError("partition decision must be typed")
+    if value.partition is not partition:
+        validate_candidate_partition_decision(value)
+        if value.partition != partition:
+            raise CandidatePartitionError(
+                "partition decision is bound to a different partition receipt"
+            )
+        return
+    value.__post_init__()
+    rebuilt = _build_candidate_partition_decision_from_validated_partition(partition)
+    if value != rebuilt:
+        raise CandidatePartitionError(
+            "partition decision differs from complete outcome-blind source replay"
+        )
+    _strict_json(value._unchecked_content_mapping(), "partition decision")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1134,7 +1304,22 @@ class CandidatePartitionPlanningArtifact:
     def bounds(self) -> CandidatePartitionBounds:
         return self.partition.policy.bounds
 
-    def _unchecked_content_mapping(self) -> dict[str, object]:
+    def _unchecked_content_mapping(
+        self,
+        *,
+        source_inventory_id: str | None = None,
+    ) -> dict[str, object]:
+        record_content_mapping_materialization()
+        decision = self.decision._unchecked_content_mapping()
+        partition = self.partition._unchecked_content_mapping(
+            source_inventory_id=source_inventory_id
+        )
+        dependence_policy = self.dependence_audit.policy._unchecked_content_mapping(
+            partition_content=partition
+        )
+        dependence_audit = self.dependence_audit._unchecked_content_mapping(
+            policy_content=dependence_policy
+        )
         return {
             "claim_boundary": {
                 "fit_unlock": False,
@@ -1143,20 +1328,20 @@ class CandidatePartitionPlanningArtifact:
                 "training_rows_constructed": False,
             },
             "contract_version": self.contract_version,
-            "decision": self.decision._unchecked_content_mapping(),
+            "decision": decision,
             "decision_id": semantic_id(
                 CANDIDATE_PARTITION_DECISION_VERSION,
-                self.decision._unchecked_content_mapping(),
+                decision,
             ),
-            "dependence_audit": self.dependence_audit._unchecked_content_mapping(),
+            "dependence_audit": dependence_audit,
             "dependence_audit_id": semantic_id(
                 CANDIDATE_DEPENDENCE_AUDIT_VERSION,
-                self.dependence_audit._unchecked_content_mapping(),
+                dependence_audit,
             ),
-            "partition": self.partition._unchecked_content_mapping(),
+            "partition": partition,
             "partition_receipt_id": semantic_id(
                 CANDIDATE_PARTITION_RECEIPT_VERSION,
-                self.partition._unchecked_content_mapping(),
+                partition,
             ),
         }
 
@@ -1170,7 +1355,12 @@ class CandidatePartitionPlanningArtifact:
 
     def to_mapping(self) -> dict[str, object]:
         validate_candidate_partition_planning_artifact(self)
-        return {"artifact_id": self.artifact_id, **self._unchecked_content_mapping()}
+        content = self._unchecked_content_mapping()
+        return _identified_mapping(
+            CANDIDATE_PARTITION_PLANNING_ARTIFACT_VERSION,
+            "artifact_id",
+            content,
+        )
 
 
 def build_candidate_partition_planning_artifact(
@@ -1180,16 +1370,20 @@ def build_candidate_partition_planning_artifact(
     """Combine full provenance receipts with their separate neutral decision."""
 
     validate_retrospective_candidate_partition_receipt(partition)
-    validate_candidate_dependence_audit(dependence_audit)
-    if dependence_audit.policy.partition != partition:
-        raise CandidatePartitionError("dependence audit is bound to a different partition receipt")
+    _validate_dependence_audit_against_validated_partition(
+        dependence_audit,
+        partition,
+    )
     return CandidatePartitionPlanningArtifact(
         partition=partition,
         dependence_audit=dependence_audit,
-        decision=build_candidate_partition_decision(partition),
+        decision=_build_candidate_partition_decision_from_validated_partition(
+            partition
+        ),
     )
 
 
+@runtime_operation("validate", "validate_calls")
 def validate_candidate_partition_planning_artifact(
     value: CandidatePartitionPlanningArtifact,
 ) -> None:
@@ -1198,11 +1392,20 @@ def validate_candidate_partition_planning_artifact(
             raise CandidatePartitionError("partition planning artifact must be typed")
         value.__post_init__()
         validate_retrospective_candidate_partition_receipt(value.partition)
-        validate_candidate_dependence_audit(value.dependence_audit)
-        validate_candidate_partition_decision(value.decision)
-        rebuilt = build_candidate_partition_planning_artifact(
-            value.partition,
+        _validate_dependence_audit_against_validated_partition(
             value.dependence_audit,
+            value.partition,
+        )
+        _validate_decision_against_validated_partition(
+            value.decision,
+            value.partition,
+        )
+        rebuilt = CandidatePartitionPlanningArtifact(
+            partition=value.partition,
+            dependence_audit=value.dependence_audit,
+            decision=_build_candidate_partition_decision_from_validated_partition(
+                value.partition
+            ),
         )
         if value != rebuilt:
             raise CandidatePartitionError(
@@ -1215,6 +1418,7 @@ def validate_candidate_partition_planning_artifact(
         raise CandidatePartitionError("partition planning artifact cannot authenticate its source") from exc
 
 
+@runtime_operation("render", "render_calls")
 def render_retrospective_candidate_partition_bytes(
     value: RetrospectiveCandidatePartitionReceipt,
 ) -> bytes:
@@ -1225,6 +1429,7 @@ def render_retrospective_candidate_partition_bytes(
     return raw
 
 
+@runtime_operation("render", "render_calls")
 def render_candidate_dependence_audit_bytes(value: CandidateDependenceAuditReceipt) -> bytes:
     mapping = value.to_mapping()
     raw = (canonical_json(mapping) + "\n").encode("utf-8")
@@ -1233,6 +1438,7 @@ def render_candidate_dependence_audit_bytes(value: CandidateDependenceAuditRecei
     return raw
 
 
+@runtime_operation("render", "render_calls")
 def render_candidate_partition_planning_artifact_bytes(
     value: CandidatePartitionPlanningArtifact,
 ) -> bytes:
@@ -1339,6 +1545,7 @@ def _validate_bytes(
     )
 
 
+@runtime_operation("validate", "validate_calls")
 def validate_retrospective_candidate_partition_bytes(
     raw: bytes, *, replayed: RetrospectiveCandidatePartitionReceipt
 ) -> RetrospectiveCandidatePartitionReceipt:
@@ -1363,6 +1570,7 @@ def validate_retrospective_candidate_partition_bytes(
     return replayed
 
 
+@runtime_operation("validate", "validate_calls")
 def validate_candidate_dependence_audit_bytes(
     raw: bytes, *, replayed: CandidateDependenceAuditReceipt
 ) -> CandidateDependenceAuditReceipt:
@@ -1387,6 +1595,7 @@ def validate_candidate_dependence_audit_bytes(
     return replayed
 
 
+@runtime_operation("validate", "validate_calls")
 def validate_candidate_partition_planning_artifact_bytes(
     raw: bytes,
     *,

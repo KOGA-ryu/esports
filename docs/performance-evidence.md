@@ -1,10 +1,17 @@
 # Player performance evidence
 
-This lane turns an already-preserved, strict Chess.com v3 JSON/PGN pair into
+This lane turns an already-preserved, exact Chess.com JSON/PGN bundle into
+typed game inputs and, under a separately supported persistence contract,
 post-game Stockfish measurements. It performs no network requests and does not
 produce a forecast by itself.
 
 ## Source boundary
+
+The immutable registry in `chesscom_bundle_contracts.py` admits exactly two
+four-part tuples: JSON parser, PGN parser, bundle trust contract, and bundle
+assessor. Each entry freezes its replay strategy and whether the existing
+performance persistence schema supports it. Unknown or crossed tuples fail
+closed; consumers do not grow a routing `if` ladder.
 
 `read_validated_performance_games` opens an existing SQLite ledger read-only.
 The caller supplies one canonical username and one monthly **JSON acquisition
@@ -15,16 +22,32 @@ chooses between valid correction lineages silently. It requires exactly one
 selected `chesscom_month_bundles_v3` pair with:
 
 - validated, non-blocked JSON and PGN observations;
-- the exact current parser versions and strict-v3 trust contract;
+- one exact registry parser/trust/assessor tuple;
 - a validated, non-divergent bundle assessment;
 - standard-chess declarations and equal normalized mainlines;
 - the same game ID, URL, players, result, start timestamp, and replayed UCI
   mainline in both members.
 
-Before normalized rows can authorize engine work, the adapter re-opens both
-exact content-addressed raw observations. It requires their canonical paths,
-regular non-symlink files, safe size bounds, and SHA-256 hashes to match.
-Missing, modified, redirected, or path-escaped observations fail closed.
+The legacy full-month strategy preserves the original adapter contract and
+fingerprints: it re-opens both exact content-addressed raw observations and
+requires canonical paths, regular non-symlink files, safe size bounds, and
+matching SHA-256 hashes. Missing, modified, redirected, or path-escaped
+observations fail closed.
+
+The additive standard-subset strategy is stricter. Before it emits one game it
+invokes the complete trusted-inventory replay for the selected month: exact raw
+JSON and PGN are reparsed under their pinned subset parsers; normalized rows,
+typed quarantines, parse receipts, bundle receipts, assessments, admitted game
+identity sets, and count conservation are reconstructed. Only admitted
+standard games within the current start-position adapter become performance
+inputs. `full_month_completeness_claimed` remains false.
+
+`read_validated_performance_source_bundle` selects by exact `bundle_id` and,
+after one replay, partitions every admitted source identity into a typed
+performance input or typed adapter exclusion. This is the efficient read-only
+preflight boundary for large months. The older bounded game reader wraps the
+same boundary, but admits only contracts already supported by the append-only
+performance schema before applying its engine-batch offset and 100-game cap.
 
 The complete acquisition is checked before `game_offset` and `max_games` are
 applied. Duplicate IDs, missing bundle members, ambiguous bundles, nonstandard
@@ -42,6 +65,21 @@ Chess.com's archived per-game rating fields are named
 treated as observed at `end_time_utc`. They are not asserted to be pregame
 ratings and must never be used to predict that same game. The chronological
 reader repeats this boundary as `ratings_observed_for_game_at_utc`.
+
+`ValidatedPerformanceSourceBundle` additionally retains the resolved registry
+contract and separate admitted/raw/quarantined counts. It is an in-memory typed
+result, not a published artifact or engine authorization. A standard-chess game
+with `SetUp`/`FEN` is retained as a typed
+`unsupported_nonstandard_start_position` adapter exclusion because the current
+UCI boundary is pinned to ordinary `startpos`; it is never silently dropped or
+replayed from the wrong board. The bundle also audits exact overlapping/equal
+chronology pairs. The legacy bounded engine reader preserves its stricter
+behavior and refuses a bundle with either exclusions or ambiguous overlaps.
+
+The current append-only performance migration and persisted replay support only the
+legacy full-month contract; the registry therefore marks subset persistence
+unsupported. A subset can pass read-only preflight without unlocking
+Stockfish, database writes, fitting, scoring, or holdout use.
 
 ## Engine boundary and measurements
 

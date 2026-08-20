@@ -9,4 +9,6 @@ dist/
 *.sqlite3-wal
 *.sqlite3.evidence/
 work/
+profile-output/
+benchmark-output/
 .DS_Store

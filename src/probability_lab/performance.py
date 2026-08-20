@@ -21,9 +21,15 @@ from typing import Protocol, Sequence
 
 from probability_lab.canonical import canonical_json, semantic_id
 from probability_lab.chesscom import (
-    CHESSCOM_STRICT_BUNDLE_ASSESSOR_VERSION,
-    CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION,
+    MAX_MONTH_GAMES,
     ChessComResponseError,
+)
+from probability_lab.chesscom_bundle_contracts import (
+    CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1,
+    CHESSCOM_STANDARD_SUBSET_REPLAY_V1,
+    ChessComBundleContract,
+    ChessComBundleContractError,
+    resolve_chesscom_bundle_contract,
 )
 from probability_lab.domain import (
     DomainValidationError,
@@ -176,6 +182,208 @@ class ValidatedPerformanceGame:
             or self.uci_game.black_competitor_id != self.black_username.casefold()
         ):
             raise PerformanceEvidenceError("UCI game does not retain player identities")
+
+
+@dataclass(frozen=True, slots=True)
+class PerformanceSourceExclusion:
+    """One standard source game outside the current start-position adapter."""
+
+    source_game_id: str
+    canonical_game_url: str
+    start_time_utc: datetime
+    end_time_utc: datetime
+    reason_code: str
+
+    def __post_init__(self) -> None:
+        require_nonempty(self.source_game_id, "source_game_id")
+        require_nonempty(self.canonical_game_url, "canonical_game_url")
+        require_utc(self.start_time_utc, "start_time_utc")
+        require_utc(self.end_time_utc, "end_time_utc")
+        if self.start_time_utc >= self.end_time_utc:
+            raise PerformanceTrustError("excluded game chronology is invalid")
+        if self.reason_code != "unsupported_nonstandard_start_position":
+            raise PerformanceTrustError("performance source exclusion is unsupported")
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedPerformanceSourceBundle:
+    """One fully replayed source bundle before any engine work is authorized."""
+
+    contract: ChessComBundleContract
+    bundle_id: str
+    username: str
+    year: int
+    month: int
+    json_acquisition_id: str
+    pgn_acquisition_id: str
+    admitted_standard_game_count: int
+    json_raw_game_count: int
+    pgn_raw_game_count: int
+    json_quarantined_game_count: int
+    pgn_quarantined_game_count: int
+    quarantined_source_game_count: int
+    chronology_overlap_pair_count: int
+    exclusions: tuple[PerformanceSourceExclusion, ...]
+    games: tuple[ValidatedPerformanceGame, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.contract, ChessComBundleContract):
+            raise PerformanceTrustError("source bundle contract is not typed")
+        self.contract.__post_init__()
+        try:
+            registered_contract = resolve_chesscom_bundle_contract(
+                json_parser_version=self.contract.json_parser_version,
+                pgn_parser_version=self.contract.pgn_parser_version,
+                trust_contract_version=self.contract.trust_contract_version,
+                assessor_version=self.contract.assessor_version,
+            )
+        except ChessComBundleContractError as exc:
+            raise PerformanceTrustError(
+                "source bundle contract is not registered"
+            ) from exc
+        if self.contract != registered_contract:
+            raise PerformanceTrustError(
+                "source bundle contract policy differs from the registry"
+            )
+        for value, field_name in (
+            (self.bundle_id, "bundle_id"),
+            (self.username, "username"),
+            (self.json_acquisition_id, "json_acquisition_id"),
+            (self.pgn_acquisition_id, "pgn_acquisition_id"),
+        ):
+            require_nonempty(value, field_name)
+        if (
+            isinstance(self.year, bool)
+            or not isinstance(self.year, int)
+            or not 2007 <= self.year <= 9999
+            or isinstance(self.month, bool)
+            or not isinstance(self.month, int)
+            or not 1 <= self.month <= 12
+        ):
+            raise PerformanceTrustError("source bundle month is invalid")
+        counts = (
+            self.admitted_standard_game_count,
+            self.json_raw_game_count,
+            self.pgn_raw_game_count,
+            self.json_quarantined_game_count,
+            self.pgn_quarantined_game_count,
+            self.quarantined_source_game_count,
+            self.chronology_overlap_pair_count,
+        )
+        if any(type(value) is not int or value < 0 for value in counts):
+            raise PerformanceTrustError("source bundle coverage counts are invalid")
+        if not 1 <= self.admitted_standard_game_count <= MAX_MONTH_GAMES:
+            raise PerformanceTrustError("source bundle admitted game count is invalid")
+        if (
+            self.json_raw_game_count
+            != self.admitted_standard_game_count
+            + self.json_quarantined_game_count
+            or self.pgn_raw_game_count
+            != self.admitted_standard_game_count
+            + self.pgn_quarantined_game_count
+        ):
+            raise PerformanceTrustError("source bundle coverage is not conserved")
+        if not isinstance(self.games, tuple) or not isinstance(self.exclusions, tuple):
+            raise PerformanceTrustError("source bundle evidence must use tuples")
+        if len(self.games) + len(self.exclusions) != self.admitted_standard_game_count:
+            raise PerformanceTrustError("source bundle adaptation is not conserved")
+        if self.contract.source_replay_strategy == CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1:
+            if (
+                self.json_quarantined_game_count != 0
+                or self.pgn_quarantined_game_count != 0
+                or self.quarantined_source_game_count != 0
+            ):
+                raise PerformanceTrustError(
+                    "legacy source bundle cannot contain quarantined games"
+                )
+        elif self.contract.source_replay_strategy == CHESSCOM_STANDARD_SUBSET_REPLAY_V1:
+            if self.quarantined_source_game_count < 1:
+                raise PerformanceTrustError(
+                    "subset source bundle requires typed quarantine evidence"
+                )
+        else:
+            raise PerformanceTrustError("source bundle replay strategy is unsupported")
+        for game in self.games:
+            if isinstance(game, ValidatedPerformanceGame):
+                game.__post_init__()
+        for exclusion in self.exclusions:
+            if isinstance(exclusion, PerformanceSourceExclusion):
+                exclusion.__post_init__()
+        if any(
+            not isinstance(game, ValidatedPerformanceGame)
+            or game.bundle_id != self.bundle_id
+            or game.username != self.username
+            or game.json_acquisition_id != self.json_acquisition_id
+            or game.pgn_acquisition_id != self.pgn_acquisition_id
+            or game.json_parser_version != self.contract.json_parser_version
+            or game.pgn_parser_version != self.contract.pgn_parser_version
+            for game in self.games
+        ):
+            raise PerformanceTrustError("source bundle game lineage is inconsistent")
+        if any(
+            (item.end_time_utc.year, item.end_time_utc.month)
+            != (self.year, self.month)
+            for item in (*self.games, *self.exclusions)
+        ):
+            raise PerformanceTrustError("source bundle game is outside its month")
+        if any(
+            not isinstance(exclusion, PerformanceSourceExclusion)
+            for exclusion in self.exclusions
+        ):
+            raise PerformanceTrustError("source bundle exclusion is not typed")
+        expected = tuple(
+            sorted(
+                self.games,
+                key=lambda game: (
+                    game.start_time_utc,
+                    game.end_time_utc,
+                    game.source_game_id,
+                ),
+            )
+        )
+        if self.games != expected or len(
+            {game.source_game_id for game in self.games}
+        ) != len(self.games):
+            raise PerformanceTrustError("source bundle game order or identity is invalid")
+        expected_exclusions = tuple(
+            sorted(
+                self.exclusions,
+                key=lambda item: (
+                    item.start_time_utc,
+                    item.end_time_utc,
+                    item.source_game_id,
+                ),
+            )
+        )
+        excluded_ids = {item.source_game_id for item in self.exclusions}
+        if (
+            self.exclusions != expected_exclusions
+            or len(excluded_ids) != len(self.exclusions)
+            or excluded_ids & {game.source_game_id for game in self.games}
+        ):
+            raise PerformanceTrustError(
+                "source bundle exclusion order or identity is invalid"
+            )
+        if self.chronology_overlap_pair_count != _chronology_overlap_pair_count(
+            self.games
+        ):
+            raise PerformanceTrustError(
+                "source bundle chronology overlap audit is inconsistent"
+            )
+
+
+def _chronology_overlap_pair_count(
+    games: Sequence[ValidatedPerformanceGame],
+) -> int:
+    """Count exact overlapping/equal-boundary pairs in chronological order."""
+
+    count = 0
+    for index, game in enumerate(games):
+        for later in games[index + 1 :]:
+            if later.start_time_utc > game.end_time_utc:
+                break
+            count += 1
+    return count
 
 
 @dataclass(frozen=True, slots=True)
@@ -560,14 +768,17 @@ def _start_time(headers: dict[str, str]) -> tuple[datetime, str]:
     return parsed, f"UTCDate+{'+'.join(name for name, _ in clock_values)}"
 
 
-def _trusted_bundle(
+def _trusted_bundle_with_contract(
     connection: sqlite3.Connection,
     username: str,
-    acquisition_id: str,
+    acquisition_id: str | None,
     source_selector: PerformanceSourceSelector | None,
-) -> sqlite3.Row:
+) -> tuple[sqlite3.Row, ChessComBundleContract]:
     selector_clauses: list[str] = []
     selector_parameters: list[str] = []
+    if acquisition_id is not None:
+        selector_clauses.append("b.json_acquisition_id = ?")
+        selector_parameters.append(acquisition_id)
     if source_selector is not None:
         if source_selector.bundle_id is not None:
             selector_clauses.append("b.bundle_id = ?")
@@ -602,16 +813,8 @@ def _trusted_bundle(
          AND q.normalized_content_type IN (
              'application/x-chess-pgn', 'application/vnd.chess-pgn'
          )
-        WHERE b.json_acquisition_id = ?
-          AND b.username = ? COLLATE NOCASE
-          AND b.trust_contract_version = ?
+        WHERE b.username = ? COLLATE NOCASE
           {selector_sql}
-          AND EXISTS (
-            SELECT 1 FROM chesscom_month_bundle_assessments_v3 AS a
-            WHERE a.bundle_id = b.bundle_id
-              AND a.disposition = 'validated'
-              AND a.assessor_version = ?
-          )
           AND NOT EXISTS (
             SELECT 1 FROM chesscom_month_bundle_assessments_v3 AS a
             WHERE a.bundle_id = b.bundle_id AND a.disposition = 'divergent'
@@ -640,11 +843,8 @@ def _trusted_bundle(
         LIMIT 2
         """,
         (
-            acquisition_id,
             username,
-            CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION,
             *selector_parameters,
-            CHESSCOM_STRICT_BUNDLE_ASSESSOR_VERSION,
         ),
     ).fetchall()
     if len(rows) != 1:
@@ -656,7 +856,43 @@ def _trusted_bundle(
         raise PerformanceTrustError(
             f"Chess.com {qualifier}"
         )
-    return rows[0]
+    row = rows[0]
+    try:
+        contract = resolve_chesscom_bundle_contract(
+            json_parser_version=str(row["json_parser_version"]),
+            pgn_parser_version=str(row["pgn_parser_version"]),
+            trust_contract_version=str(row["trust_contract_version"]),
+        )
+    except ChessComBundleContractError as exc:
+        raise PerformanceTrustError("Chess.com bundle contract is unsupported") from exc
+    assessments = connection.execute(
+        "SELECT disposition, assessor_version FROM "
+        "chesscom_month_bundle_assessments_v3 WHERE bundle_id = ? ",
+        (str(row["bundle_id"]),),
+    ).fetchall()
+    if not any(
+        str(item["disposition"]) == "validated"
+        and str(item["assessor_version"]) == contract.assessor_version
+        for item in assessments
+    ):
+        raise PerformanceTrustError(
+            "Chess.com bundle lacks its exact validated contract assessment"
+        )
+    return row, contract
+
+
+def _trusted_bundle(
+    connection: sqlite3.Connection,
+    username: str,
+    acquisition_id: str,
+    source_selector: PerformanceSourceSelector | None,
+) -> sqlite3.Row:
+    """Compatibility seam retained for exact legacy persisted-source replay."""
+
+    row, _ = _trusted_bundle_with_contract(
+        connection, username, acquisition_id, source_selector
+    )
+    return row
 
 
 def _verify_raw_observation(
@@ -720,31 +956,116 @@ def _verify_raw_observation(
         raise PerformanceTrustError(error) from None
 
 
-def read_validated_performance_games(
+def _verify_standard_subset_source_bundle(
+    database_path: Path,
+    *,
+    bundle: sqlite3.Row,
+    contract: ChessComBundleContract,
+) -> tuple[int, int, int, int, int]:
+    """Require the full retained-byte inventory replay for a subset bundle."""
+
+    # Lazy import avoids the inventory -> performance_replay -> performance
+    # module cycle while retaining the inventory's complete raw-source replay.
+    from probability_lab.chesscom_inventory import (
+        MAX_CHESSCOM_INVENTORY_BUNDLES,
+        ChessComInventoryError,
+        read_trusted_chesscom_bundle_inventory,
+    )
+
+    year = bundle["year"]
+    month = bundle["month"]
+    if type(year) is not int or type(month) is not int:
+        raise PerformanceTrustError("subset bundle month identity is invalid")
+    try:
+        inventory = read_trusted_chesscom_bundle_inventory(
+            database_path,
+            username=str(bundle["username"]),
+            year=year,
+            month=month,
+            max_bundles=MAX_CHESSCOM_INVENTORY_BUNDLES,
+        )
+    except ChessComInventoryError as exc:
+        raise PerformanceTrustError(
+            "subset bundle failed complete retained-source replay"
+        ) from exc
+    if inventory.truncated:
+        raise PerformanceTrustError(
+            "subset bundle month exceeds the exact replay selection bound"
+        )
+    matches = tuple(
+        item for item in inventory.bundles if item.bundle_id == bundle["bundle_id"]
+    )
+    if len(matches) != 1:
+        raise PerformanceTrustError(
+            "subset bundle was not reproduced by retained-source replay"
+        )
+    trusted = matches[0]
+    expected = (
+        str(bundle["username"]),
+        year,
+        month,
+        str(bundle["json_acquisition_id"]),
+        str(bundle["pgn_acquisition_id"]),
+        str(bundle["json_content_hash"]),
+        str(bundle["pgn_content_hash"]),
+        str(bundle["json_parser_version"]),
+        str(bundle["pgn_parser_version"]),
+        str(bundle["trust_contract_version"]),
+        contract.assessor_version,
+        int(bundle["item_count"]),
+    )
+    actual = (
+        trusted.username,
+        trusted.year,
+        trusted.month,
+        trusted.json_acquisition_id,
+        trusted.pgn_acquisition_id,
+        trusted.json_content_hash,
+        trusted.pgn_content_hash,
+        trusted.json_parser_version,
+        trusted.pgn_parser_version,
+        trusted.trust_contract_version,
+        trusted.assessor_version,
+        trusted.game_count,
+    )
+    if actual != expected:
+        raise PerformanceTrustError(
+            "subset bundle metadata differs from retained-source replay"
+        )
+    coverage = (
+        trusted.json_raw_game_count,
+        trusted.pgn_raw_game_count,
+        trusted.json_quarantined_game_count,
+        trusted.pgn_quarantined_game_count,
+        trusted.quarantined_source_game_count,
+    )
+    if any(type(value) is not int for value in coverage):
+        raise PerformanceTrustError("subset bundle coverage receipt is incomplete")
+    return (
+        int(coverage[0]),
+        int(coverage[1]),
+        int(coverage[2]),
+        int(coverage[3]),
+        int(coverage[4]),
+    )
+
+
+def _read_validated_performance_source_bundle(
     database_path: Path,
     *,
     username: str,
-    acquisition_id: str,
-    source_selector: PerformanceSourceSelector | None = None,
-    game_offset: int = 0,
-    max_games: int = MAX_PERFORMANCE_BATCH_GAMES,
-) -> tuple[ValidatedPerformanceGame, ...]:
-    """Read an exact JSON acquisition without creating or migrating the store."""
+    acquisition_id: str | None,
+    source_selector: PerformanceSourceSelector | None,
+) -> ValidatedPerformanceSourceBundle:
+    """Read and replay one exact source bundle without engine or store writes."""
 
     username = require_nonempty(username, "username")
-    acquisition_id = require_nonempty(acquisition_id, "acquisition_id")
-    if (
-        isinstance(game_offset, bool)
-        or not isinstance(game_offset, int)
-        or not 0 <= game_offset <= MAX_PERFORMANCE_GAME_OFFSET
-    ):
-        raise PerformanceEvidenceError("game_offset is outside the bounded range")
-    if (
-        isinstance(max_games, bool)
-        or not isinstance(max_games, int)
-        or not 1 <= max_games <= MAX_PERFORMANCE_BATCH_GAMES
-    ):
-        raise PerformanceEvidenceError("max_games is outside the bounded range")
+    if acquisition_id is not None:
+        acquisition_id = require_nonempty(acquisition_id, "acquisition_id")
+    elif source_selector is None or source_selector.bundle_id is None:
+        raise PerformanceEvidenceError(
+            "bundle-only source replay requires an exact bundle_id selector"
+        )
     if not database_path.is_file():
         raise ChessComResponseError(f"ledger does not exist: {database_path}")
     uri = database_path.resolve().as_uri() + "?mode=ro"
@@ -752,7 +1073,7 @@ def read_validated_performance_games(
         with closing(sqlite3.connect(uri, uri=True)) as connection:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA query_only = ON")
-            bundle = _trusted_bundle(
+            bundle, contract = _trusted_bundle_with_contract(
                 connection, username, acquisition_id, source_selector
             )
             rows = connection.execute(
@@ -785,25 +1106,42 @@ def read_validated_performance_games(
             ).fetchall()
     except sqlite3.Error:
         raise PerformanceTrustError(
-            "ledger has no readable strict Chess.com v3 performance source"
+            "ledger has no readable exact Chess.com performance source"
         ) from None
-    _verify_raw_observation(
-        database_path,
-        content_hash=bundle["json_content_hash"],
-        recorded_path=bundle["json_raw_content_path"],
-    )
-    _verify_raw_observation(
-        database_path,
-        content_hash=bundle["pgn_content_hash"],
-        recorded_path=bundle["pgn_raw_content_path"],
-    )
+    if contract.source_replay_strategy == CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1:
+        _verify_raw_observation(
+            database_path,
+            content_hash=bundle["json_content_hash"],
+            recorded_path=bundle["json_raw_content_path"],
+        )
+        _verify_raw_observation(
+            database_path,
+            content_hash=bundle["pgn_content_hash"],
+            recorded_path=bundle["pgn_raw_content_path"],
+        )
+        coverage = (
+            int(bundle["item_count"]),
+            int(bundle["item_count"]),
+            0,
+            0,
+            0,
+        )
+    elif contract.source_replay_strategy == CHESSCOM_STANDARD_SUBSET_REPLAY_V1:
+        coverage = _verify_standard_subset_source_bundle(
+            database_path, bundle=bundle, contract=contract
+        )
+    else:
+        raise PerformanceTrustError("bundle replay strategy is unsupported")
     if len(rows) != int(bundle["item_count"]):
-        raise PerformanceTrustError("strict bundle does not cover every JSON game exactly")
+        raise PerformanceTrustError(
+            "source bundle does not cover every admitted game exactly"
+        )
     identities = [str(row["source_game_id"]) for row in rows]
     if len(set(identities)) != len(identities):
-        raise PerformanceTrustError("strict bundle returned duplicate game identities")
+        raise PerformanceTrustError("source bundle returned duplicate game identities")
 
     games: list[ValidatedPerformanceGame] = []
+    exclusions: list[PerformanceSourceExclusion] = []
     for row in rows:
         if (
             row["json_mainline_hash"] != row["pgn_mainline_hash"]
@@ -811,7 +1149,7 @@ def read_validated_performance_games(
             or row["json_variant_semantics"] == "nonstandard"
             or row["pgn_variant_semantics"] == "nonstandard"
         ):
-            raise PerformanceTrustError("strict game row is nonstandard or divergent")
+            raise PerformanceTrustError("source game row is nonstandard or divergent")
         if (
             row["canonical_game_url"] != row["paired_game_url"]
             or row["white_username"].casefold()
@@ -822,11 +1160,42 @@ def read_validated_performance_games(
         ):
             raise PerformanceTrustError("paired game metadata is divergent")
         source_game_id = str(row["source_game_id"])
+        json_headers = _pgn_headers(str(row["pgn_text"]))
+        pgn_headers = _pgn_headers(str(row["paired_pgn_text"]))
+        start, start_source = _start_time(json_headers)
+        paired_start, _ = _start_time(pgn_headers)
+        if paired_start != start:
+            raise PerformanceTrustError("paired PGN start timestamps disagree")
+        end = parse_utc_text(str(row["end_time_utc"]), "end_time_utc")
+        json_start_contract = (
+            json_headers.get("SetUp"),
+            json_headers.get("FEN"),
+        )
+        pgn_start_contract = (
+            pgn_headers.get("SetUp"),
+            pgn_headers.get("FEN"),
+        )
+        if json_start_contract != pgn_start_contract:
+            raise PerformanceTrustError("paired PGN start-position contracts disagree")
+        if json_headers.get("SetUp") == "1" or "FEN" in json_headers:
+            exclusions.append(
+                PerformanceSourceExclusion(
+                    source_game_id=source_game_id,
+                    canonical_game_url=str(row["canonical_game_url"]),
+                    start_time_utc=start,
+                    end_time_utc=end,
+                    reason_code="unsupported_nonstandard_start_position",
+                )
+            )
+            continue
         try:
             json_parsed = parse_tactical_pgn(
                 str(row["pgn_text"]).encode("utf-8"),
                 source_id=source_game_id,
-                resolved_path=f"chesscom-json:{acquisition_id}:{source_game_id}",
+                resolved_path=(
+                    f"chesscom-json:{bundle['json_acquisition_id']}:"
+                    f"{source_game_id}"
+                ),
                 max_games=1,
             )
             pgn_parsed = parse_tactical_pgn(
@@ -838,23 +1207,24 @@ def read_validated_performance_games(
                 max_games=1,
             )
         except TacticalPgnError as exc:
-            raise PerformanceTrustError(f"strict game mainline could not replay: {exc}") from exc
+            raise PerformanceTrustError(
+                f"source game mainline could not replay: {exc}"
+            ) from exc
         json_moves = json_parsed.games[0].moves
         if json_moves != pgn_parsed.games[0].moves:
             raise PerformanceTrustError("paired PGN mainlines replay differently")
-        json_headers = _pgn_headers(str(row["pgn_text"]))
-        pgn_headers = _pgn_headers(str(row["paired_pgn_text"]))
-        start, start_source = _start_time(json_headers)
-        paired_start, _ = _start_time(pgn_headers)
-        if paired_start != start:
-            raise PerformanceTrustError("paired PGN start timestamps disagree")
-        end = parse_utc_text(str(row["end_time_utc"]), "end_time_utc")
         white = str(row["white_username"])
         black = str(row["black_username"])
         canonical_username = username.casefold()
-        if canonical_username == white.casefold() and canonical_username != black.casefold():
+        if (
+            canonical_username == white.casefold()
+            and canonical_username != black.casefold()
+        ):
             player_color = "white"
-        elif canonical_username == black.casefold() and canonical_username != white.casefold():
+        elif (
+            canonical_username == black.casefold()
+            and canonical_username != white.casefold()
+        ):
             player_color = "black"
         else:
             raise PerformanceTrustError("requested player identity is ambiguous in game")
@@ -897,13 +1267,100 @@ def read_validated_performance_games(
                 ),
             )
         )
-    games.sort(key=lambda game: (game.start_time_utc, game.end_time_utc, game.source_game_id))
-    for previous, current in zip(games, games[1:]):
-        if previous.end_time_utc >= current.start_time_utc:
-            raise PerformanceEvidenceError(
-                "player games overlap or have ambiguous chronological order"
-            )
-    return tuple(games[game_offset : game_offset + max_games])
+    games.sort(
+        key=lambda game: (
+            game.start_time_utc,
+            game.end_time_utc,
+            game.source_game_id,
+        )
+    )
+    exclusions.sort(
+        key=lambda item: (
+            item.start_time_utc,
+            item.end_time_utc,
+            item.source_game_id,
+        )
+    )
+    return ValidatedPerformanceSourceBundle(
+        contract=contract,
+        bundle_id=str(bundle["bundle_id"]),
+        username=username.casefold(),
+        year=int(bundle["year"]),
+        month=int(bundle["month"]),
+        json_acquisition_id=str(bundle["json_acquisition_id"]),
+        pgn_acquisition_id=str(bundle["pgn_acquisition_id"]),
+        admitted_standard_game_count=len(rows),
+        json_raw_game_count=coverage[0],
+        pgn_raw_game_count=coverage[1],
+        json_quarantined_game_count=coverage[2],
+        pgn_quarantined_game_count=coverage[3],
+        quarantined_source_game_count=coverage[4],
+        chronology_overlap_pair_count=_chronology_overlap_pair_count(games),
+        exclusions=tuple(exclusions),
+        games=tuple(games),
+    )
+
+
+def read_validated_performance_source_bundle(
+    database_path: Path,
+    *,
+    username: str,
+    bundle_id: str,
+) -> ValidatedPerformanceSourceBundle:
+    """Replay every admitted standard game in one exact selected bundle."""
+
+    return _read_validated_performance_source_bundle(
+        database_path,
+        username=username,
+        acquisition_id=None,
+        source_selector=PerformanceSourceSelector(bundle_id=bundle_id),
+    )
+
+
+def read_validated_performance_games(
+    database_path: Path,
+    *,
+    username: str,
+    acquisition_id: str,
+    source_selector: PerformanceSourceSelector | None = None,
+    game_offset: int = 0,
+    max_games: int = MAX_PERFORMANCE_BATCH_GAMES,
+) -> tuple[ValidatedPerformanceGame, ...]:
+    """Read one bounded engine batch from an exact source-replayed bundle."""
+
+    acquisition_id = require_nonempty(acquisition_id, "acquisition_id")
+    if (
+        isinstance(game_offset, bool)
+        or not isinstance(game_offset, int)
+        or not 0 <= game_offset <= MAX_PERFORMANCE_GAME_OFFSET
+    ):
+        raise PerformanceEvidenceError("game_offset is outside the bounded range")
+    if (
+        isinstance(max_games, bool)
+        or not isinstance(max_games, int)
+        or not 1 <= max_games <= MAX_PERFORMANCE_BATCH_GAMES
+    ):
+        raise PerformanceEvidenceError("max_games is outside the bounded range")
+    source = _read_validated_performance_source_bundle(
+        database_path,
+        username=username,
+        acquisition_id=acquisition_id,
+        source_selector=source_selector,
+    )
+    if not source.contract.performance_persistence_supported:
+        raise PerformanceTrustError(
+            "source contract is read-only preflight; performance persistence "
+            "is not supported"
+        )
+    if source.exclusions:
+        raise PerformanceTrustError(
+            "source bundle contains games unsupported by the engine-batch adapter"
+        )
+    if source.chronology_overlap_pair_count:
+        raise PerformanceEvidenceError(
+            "player games overlap or have ambiguous chronological order"
+        )
+    return source.games[game_offset : game_offset + max_games]
 
 
 def _from_stockfish(position: PositionEvaluation) -> PerformancePosition:
@@ -1274,11 +1731,14 @@ __all__ = [
     "PerformancePosition",
     "PerformancePositionEngine",
     "PerformanceSourceSelector",
+    "PerformanceSourceExclusion",
     "PerformanceTrustError",
     "PlayerGamePerformance",
     "ValidatedPerformanceGame",
+    "ValidatedPerformanceSourceBundle",
     "analyse_performance_games",
     "derive_performance_game",
     "performance_game_fingerprint",
     "read_validated_performance_games",
+    "read_validated_performance_source_bundle",
 ]

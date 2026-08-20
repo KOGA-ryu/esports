@@ -361,3 +361,53 @@ class CandidatePartitionTests(unittest.TestCase):
             empty_receipt.to_mapping()
         with self.assertRaises(CandidatePartitionError):
             empty_audit.to_mapping()
+
+    def test_call_local_partition_reuse_never_trusts_equal_but_distinct_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            inventory = _inventory(Path(directory) / "lab.sqlite3")
+            partition = build_retrospective_candidate_partition(
+                CandidatePartitionPolicy(
+                    source_inventory=inventory,
+                    development_start_utc=_utc(1),
+                    development_end_utc=_utc(2),
+                    holdout_start_utc=_utc(2),
+                    holdout_end_utc=_utc(4),
+                )
+            )
+            audit = build_candidate_dependence_audit(
+                ChessDyadicDependencePolicy(partition=partition)
+            )
+            artifact = build_candidate_partition_planning_artifact(
+                partition,
+                audit,
+            )
+
+        equal_partition = replace(partition)
+        equal_audit = replace(
+            audit,
+            policy=replace(audit.policy, partition=equal_partition),
+        )
+        self.assertEqual(
+            artifact.to_mapping(),
+            build_candidate_partition_planning_artifact(
+                partition,
+                equal_audit,
+            ).to_mapping(),
+        )
+
+        forged_policy = replace(
+            partition.policy,
+            source_inventory=object.__new__(GameCandidateInventory),
+        )
+        forged_partition = replace(partition, policy=forged_policy)
+        forged_audit = replace(
+            audit,
+            policy=replace(audit.policy, partition=forged_partition),
+        )
+        with self.assertRaises(CandidatePartitionError):
+            replace(artifact, dependence_audit=forged_audit).to_mapping()
+        with self.assertRaises(CandidatePartitionError):
+            replace(
+                artifact,
+                decision=replace(artifact.decision, partition=forged_partition),
+            ).to_mapping()

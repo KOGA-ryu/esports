@@ -28,14 +28,15 @@ from probability_lab.candidate_expansion_source_binding import (
     CandidateExpansionSourceBindingPolicy,
     CandidateExpansionSourceBindingResult,
     build_candidate_expansion_source_binding,
-    render_candidate_expansion_source_binding_plan_bytes,
     validate_candidate_expansion_source_binding_result,
     validate_candidate_expansion_source_binding_plan_file_receipt,
     write_candidate_expansion_source_binding_plan,
 )
 from probability_lab.candidate_inventory import GameCandidateInventory
 from probability_lab.cohort import CohortManifest, load_cohort_manifest
-from probability_lab.cohort_candidate_expansion import build_cohort_candidate_expansion
+from probability_lab.cohort_candidate_expansion import (
+    _rebuild_cohort_candidate_expansion,
+)
 from probability_lab.domain import DomainValidationError
 
 
@@ -349,14 +350,13 @@ def build_cohort_candidate_expansion_source_binding(
     if type(write_output) is not bool:
         raise CohortCandidateExpansionSourceBindingError("write_output must be boolean")
     try:
-        expansion = build_cohort_candidate_expansion(
+        inventory, expansion_plan = _rebuild_cohort_candidate_expansion(
             manifest,
             policy=expansion_policy,
             bounds=expansion_bounds,
-            write_output=False,
         )
         binding = build_candidate_expansion_source_binding(
-            expansion.plan,
+            expansion_plan,
             policy=binding_policy,
             operator_store_bindings=operator_store_bindings,
         )
@@ -364,8 +364,14 @@ def build_cohort_candidate_expansion_source_binding(
         raise CohortCandidateExpansionSourceBindingError(
             "manifest-replayed expansion source-binding failed"
         ) from exc
-    raw = render_candidate_expansion_source_binding_plan_bytes(binding.plan)
-    digest = binding.plan._unchecked_artifact_id.rsplit(":", 1)[1]
+    binding_mapping = binding.plan._unchecked_to_mapping()
+    raw = (canonical_json(binding_mapping) + "\n").encode("utf-8")
+    artifact_id = binding_mapping["artifact_id"]
+    if not isinstance(artifact_id, str):
+        raise CohortCandidateExpansionSourceBindingError(
+            "built binding-plan identity is malformed"
+        )
+    digest = artifact_id.rsplit(":", 1)[1]
     output_path = manifest.output_directory / (
         f"candidate-expansion-source-binding-plan-{digest}.json"
     )
@@ -376,9 +382,9 @@ def build_cohort_candidate_expansion_source_binding(
         )
     return CohortCandidateExpansionSourceBindingResult(
         manifest_id=manifest.manifest_id,
-        inventory=expansion.inventory,
-        expansion_policy=expansion.policy,
-        expansion_plan=expansion.plan,
+        inventory=inventory,
+        expansion_policy=expansion_policy,
+        expansion_plan=expansion_plan,
         binding_policy=binding_policy,
         binding_result=binding,
         file_receipt=receipt,

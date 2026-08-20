@@ -6,9 +6,13 @@ import hashlib
 import json
 from typing import Any
 
+from probability_lab.runtime_metrics import record_canonical_encode
+
 
 def canonical_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    record_canonical_encode(encoded)
+    return encoded
 
 
 def semantic_id(prefix: str, value: Any) -> str:

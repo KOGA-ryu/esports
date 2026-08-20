@@ -126,7 +126,8 @@ canonicalized; changed moves therefore cannot inherit an official game identity.
 Append-only v3 assessments record `candidate` then either `validated` or
 `divergent`. Both application logic and database triggers require matching game
 identities, player identities, resolved results, and normalized mainlines for
-the bundle's exact parser versions. The current Stockfish boundary additionally
+the bundle's exact parser versions. Under this legacy full-month contract, the
+current Stockfish boundary additionally
 requires JSON `rules=chess`; an absent PGN `Variant` is the standard default and
 `Variant "Standard"` is an explicit compatible declaration. Any other Variant
 or Chess.com rules value is preserved but makes the entire pair divergent.
@@ -148,6 +149,13 @@ default through that read-only path. `--write` uses the same read-only source
 path plus an atomic destination create, requires the destination directory to
 exist, and refuses to overwrite any path. Only ingestion performs source-ledger
 migrations or writes.
+
+Mixed-variant months have a separate additive boundary documented in
+[`chesscom-variant-quarantine.md`](chesscom-variant-quarantine.md). Its pinned
+parser pair accounts for every raw record, retains nonstandard records in
+content-addressed typed quarantine receipts, and may trust only an exact,
+nonempty standard JSON/PGN set. It never relabels that subset as a complete
+month and does not alter the legacy parser or any existing bundle identity.
 
 ## Acceptance state and licensing boundary
 

@@ -47,7 +47,10 @@ class CohortCandidateInventoryTests(unittest.TestCase):
             manifest_id=manifest_id,
             coverage=SimpleNamespace(to_mapping=lambda: {}),
         )
-        raw = b'{"fixture":true}\n'
+        inventory._unchecked_to_mapping = lambda: {
+            "inventory_id": inventory.inventory_id,
+            "fixture": True,
+        }
         with (
             patch.object(cohort_inventory, "CohortManifest", object),
             patch.object(cohort_inventory, "OpeningBook", object),
@@ -70,9 +73,14 @@ class CohortCandidateInventoryTests(unittest.TestCase):
             patch.object(
                 cohort_inventory,
                 "render_game_candidate_inventory_bytes",
-                return_value=raw,
-            ),
-            patch.object(cohort_inventory, "validate_game_candidate_inventory_bytes"),
+                side_effect=AssertionError("trusted builder must not replay render"),
+            ) as render_inventory,
+            patch.object(cohort_inventory, "validate_game_candidate_inventory"),
+            patch.object(
+                cohort_inventory,
+                "validate_game_candidate_inventory_bytes",
+                side_effect=AssertionError("dry run must not replay serialized bytes"),
+            ) as validate_bytes,
             patch.object(cohort_inventory, "write_game_candidate_inventory") as write,
         ):
             result = cohort_inventory.build_cohort_game_candidate_inventory(
@@ -87,6 +95,8 @@ class CohortCandidateInventoryTests(unittest.TestCase):
         self.assertEqual(2, build_profile.call_count)
         build_inventory.assert_called_once()
         self.assertEqual((), build_inventory.call_args.args[0])
+        render_inventory.assert_not_called()
+        validate_bytes.assert_not_called()
         write.assert_not_called()
 
     def test_file_entrypoint_loads_strict_manifest_and_forwards_explicit_write(self) -> None:
