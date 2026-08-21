@@ -51,6 +51,26 @@ from probability_lab.chesscom_variant_quarantine import (
     ChessComStandardSubsetCollector,
     ChessComStandardSubsetEvidenceStore,
 )
+from probability_lab.clock_evidence import load_clock_evidence_batch
+from probability_lab.game_analysis_report import (
+    GameAnalysisReportError,
+    GameAnalysisReportPolicy,
+    build_game_analysis_report,
+    render_game_analysis_report_json,
+    write_game_analysis_report,
+)
+from probability_lab.game_analysis_workflow import (
+    DEFAULT_GAME_ANALYSIS_WORKFLOW_POLICY,
+    GameAnalysisWorkflowPolicy,
+    build_game_analysis_workflow_plan,
+    render_game_analysis_workflow_plan,
+)
+from probability_lab.game_analysis_execution import (
+    GameAnalysisExecutionPermissions,
+    build_game_analysis_execution_spec,
+    execute_game_analysis_workflow,
+    render_game_analysis_execution_result,
+)
 from probability_lab.cohort_automation import (
     CohortAutomationPermissions,
     automate_chess_cohort,
@@ -261,6 +281,23 @@ def _inspect(args: argparse.Namespace) -> int:
             "match_ids": [item.match_id for item in ordered],
             "source_id": ordered[0].source_id,
             "valid": True,
+        }
+    )
+    return 0
+
+
+def _analyze_chess_clock_pgn(args: argparse.Namespace) -> int:
+    batch = load_clock_evidence_batch(
+        args.pgn,
+        source_id=args.source_id,
+        max_games=args.max_games,
+        game_offset=args.game_offset,
+    )
+    _print_json(
+        {
+            "mode": "read-only-source-neutral-clock-evidence",
+            **batch.to_mapping(),
+            "output_file_writes": 0,
         }
     )
     return 0
@@ -1607,6 +1644,240 @@ def _annotate_chess_game(args: argparse.Namespace) -> int:
     return 0
 
 
+def _game_analysis_output_exists(output_path: Path) -> bool:
+    if not isinstance(output_path, Path) or not output_path.is_absolute():
+        raise GameAnalysisReportError(
+            "game analysis report output path must be absolute"
+        )
+    try:
+        parent_status = output_path.parent.lstat()
+    except FileNotFoundError:
+        raise GameAnalysisReportError(
+            "game analysis report output directory does not exist"
+        ) from None
+    if stat.S_ISLNK(parent_status.st_mode) or not stat.S_ISDIR(parent_status.st_mode):
+        raise GameAnalysisReportError(
+            "game analysis report output directory must be direct"
+        )
+    try:
+        output_path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _report_chess_game(args: argparse.Namespace) -> int:
+    """Join one persisted analysis with exact local PGN clock evidence."""
+
+    bounds = PerformanceReplayBounds(
+        max_games=args.max_games,
+        max_positions=args.max_positions,
+        max_transitions=args.max_transitions,
+    )
+    persisted_runs = read_persisted_performance_runs(
+        args.store,
+        run_ids=(args.run_id,),
+        bounds=bounds,
+    )
+    if len(persisted_runs) != 1 or persisted_runs[0].run_id != args.run_id:
+        raise GameAnalysisReportError(
+            "game analysis report requires exactly one matching performance run"
+        )
+    persisted = persisted_runs[0]
+    selected = tuple(
+        item for item in persisted.games if item.game.source_game_id == args.game_id
+    )
+    if len(selected) != 1:
+        raise GameAnalysisReportError(
+            "game analysis report game ID does not resolve exactly once in the run"
+        )
+    analysis = selected[0]
+    move = derive_move_game_evidence(
+        analysis,
+        source_run_id=persisted.run_id,
+        engine_contract=persisted.engine,
+        derived_at_utc=persisted.recorded_at_utc,
+        vocabulary=DEFAULT_MOVE_VOCABULARY,
+    )
+    classified = derive_game_classification_evidence(
+        analysis,
+        source_run_id=persisted.run_id,
+        engine_contract=persisted.engine,
+        book=load_bundled_lichess_openings(),
+        derived_at_utc=persisted.recorded_at_utc,
+    )
+    clock_batch = load_clock_evidence_batch(
+        args.clock_pgn,
+        source_id=args.clock_source_id,
+        max_games=args.clock_max_games,
+        game_offset=args.clock_game_offset,
+    )
+    replay_policy = AnnotatedReplayPolicy(
+        minimum_variation_severity=MoveSeverity(args.minimum_variation_severity),
+        displayed_variation_plies=args.variation_plies,
+        maximum_variations=args.max_variations,
+    )
+    report_policy = GameAnalysisReportPolicy(
+        minimum_critical_severity=MoveSeverity(args.minimum_critical_severity),
+        maximum_critical_moments=args.max_critical_moments,
+    )
+    report = build_game_analysis_report(
+        analysis.game,
+        move,
+        classified,
+        engine_contract=persisted.engine,
+        clock_batch=clock_batch,
+        policy=report_policy,
+        replay_policy=replay_policy,
+    )
+    encoded = render_game_analysis_report_json(report)
+    mapping = json.loads(encoded)
+    output_exists = _game_analysis_output_exists(args.output)
+    digest = hashlib.sha256(encoded).hexdigest()
+    output_created = False
+    if args.write:
+        byte_count, digest = write_game_analysis_report(args.output, report)
+        if byte_count != len(encoded):
+            raise GameAnalysisReportError(
+                "game analysis report writer byte count changed"
+            )
+        output_created = True
+    critical_summary = [
+        {
+            "elapsed_move_ms": item["clock"]["elapsed_move_ms"],
+            "phase": item["clock"]["phase"],
+            "player_username": item["player_username"],
+            "ply": item["ply"],
+            "san": item["san"],
+            "selection_rank": item["selection_rank"],
+            "severity": item["engine"]["severity"],
+            "wdl_loss_millionths": item["engine"]["wdl_loss_millionths"],
+        }
+        for item in mapping["critical_moment_selection"]["selected_moments"]
+    ]
+    _print_json(
+        {
+            "clock_observed_move_count": sum(
+                player["clock_summary"]["clock_observed_move_count"]
+                for player in mapping["players"]
+            ),
+            "critical_moment_count": mapping["critical_moment_selection"][
+                "selected_count"
+            ],
+            "critical_moments": critical_summary,
+            "database_writes": False,
+            "engine_process_started": False,
+            "game_id": analysis.game.source_game_id,
+            "mode": (
+                "atomic-game-analysis-report"
+                if args.write
+                else "dry-run-read-only-game-analysis-report"
+            ),
+            "move_count": len(mapping["moves"]),
+            "longest_observed_moves_by_player": [
+                {
+                    "player_color": player["player_color"],
+                    "player_username": player["player_username"],
+                    "moves": player["longest_observed_moves"],
+                }
+                for player in mapping["players"]
+            ],
+            "opening": mapping["opening"],
+            "outcome_path_audit": mapping["outcome_path_audit"],
+            "output": str(args.output),
+            "output_already_existed": output_exists,
+            "output_bytes": len(encoded),
+            "output_created": output_created,
+            "output_sha256": digest,
+            "report_id": mapping["report_id"],
+            "source_network_requests": 0,
+            "would_create_output": (not args.write and not output_exists),
+        }
+    )
+    return 0
+
+
+def _plan_game_analysis(args: argparse.Namespace) -> int:
+    """Resolve one exact frozen game into a no-execution readiness plan."""
+
+    policy = GameAnalysisWorkflowPolicy(
+        maximum_candidate_runs=args.max_candidate_runs,
+        maximum_replay_games=args.max_games,
+        maximum_replay_positions=args.max_positions,
+        maximum_replay_transitions=args.max_transitions,
+    )
+    plan = build_game_analysis_workflow_plan(
+        args.store,
+        game_url=args.game_url,
+        policy=policy,
+    )
+    encoded = render_game_analysis_workflow_plan(plan)
+    mapping = json.loads(encoded)
+    candidate_summaries = [
+        {
+            "classification_status": item["stages"]["classification_evidence"][
+                "status"
+            ],
+            "clock_status": item["stages"]["clock_evidence"]["status"],
+            "move_status": item["stages"]["move_evidence"]["status"],
+            "report_id": item["stages"]["report"]["report_id"],
+            "report_status": item["stages"]["report"]["status"],
+            "run_id": item["lineage"]["run_id"],
+            "source_game_id": item["game"]["source_game_id"],
+        }
+        for item in mapping["candidates"]
+    ]
+    _print_json(
+        {
+            "candidate_count": mapping["candidate_count"],
+            "candidates": candidate_summaries,
+            "canonical_game_url": mapping["request"]["canonical_game_url"],
+            "database_writes": False,
+            "engine_processes_started": 0,
+            "mode": "dry-run-read-only-game-analysis-workflow-plan",
+            "network_requests": 0,
+            "plan_bytes": len(encoded),
+            "plan_id": mapping["plan_id"],
+            "plan_sha256": hashlib.sha256(encoded).hexdigest(),
+            "required_actions": mapping["required_actions"],
+            "selection": mapping["selection"],
+            "status": mapping["status"],
+            "store_path_published_in_plan": False,
+        }
+    )
+    return 0
+
+
+def _execute_game_analysis(args: argparse.Namespace) -> int:
+    """Execute only the exact game-local actions explicitly authorized."""
+
+    policy = GameAnalysisWorkflowPolicy(
+        maximum_candidate_runs=args.max_candidate_runs,
+        maximum_replay_games=args.max_games,
+        maximum_replay_positions=args.max_positions,
+        maximum_replay_transitions=args.max_transitions,
+    )
+    spec = build_game_analysis_execution_spec(
+        game_url=args.game_url,
+        workflow_policy=policy,
+        pinned_performance_run_id=args.run_id,
+    )
+    permissions = GameAnalysisExecutionPermissions(
+        allow_source_acquisition=args.allow_source_acquisition,
+        allow_engine_analysis=args.allow_engine_analysis,
+        allow_derived_evidence_write=args.allow_derived_writes,
+        allow_report_publication=args.write_report,
+    )
+    result = execute_game_analysis_workflow(
+        args.store,
+        spec=spec,
+        permissions=permissions,
+        report_output_path=args.output,
+    )
+    _print_json(json.loads(render_game_analysis_execution_result(result)))
+    return 0
+
+
 def _describe_chess_analysis(args: argparse.Namespace) -> int:
     """Read exact derived evidence into a deterministic descriptive report."""
 
@@ -1971,6 +2242,22 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_parser.add_argument("pgn", type=Path)
     inspect_parser.add_argument("--source-id")
     inspect_parser.set_defaults(handler=_inspect)
+
+    clock_parser = subparsers.add_parser(
+        "analyze-chess-clock-pgn",
+        help=(
+            "derive source-neutral server-accounted move timing from an exact "
+            "local PGN without writes"
+        ),
+    )
+    clock_parser.add_argument("pgn", type=Path)
+    clock_parser.add_argument(
+        "--source-id",
+        help="optional portable source label; defaults to the exact PGN hash",
+    )
+    clock_parser.add_argument("--max-games", type=int, default=20)
+    clock_parser.add_argument("--game-offset", type=int, default=0)
+    clock_parser.set_defaults(handler=_analyze_chess_clock_pgn)
 
     backtest_parser = subparsers.add_parser(
         "backtest-pgn", help="ingest and chronologically backtest a local PGN"
@@ -2646,6 +2933,174 @@ def build_parser() -> argparse.ArgumentParser:
         help="atomically create the replay output; never overwrite",
     )
     annotated_replay_parser.set_defaults(handler=_annotate_chess_game)
+
+    game_analysis_parser = subparsers.add_parser(
+        "report-chess-game",
+        help=(
+            "join one persisted game analysis with exact local PGN clock "
+            "evidence into a deterministic postgame report"
+        ),
+    )
+    game_analysis_parser.add_argument("--store", type=Path, required=True)
+    game_analysis_parser.add_argument("--run-id", required=True)
+    game_analysis_parser.add_argument("--game-id", required=True)
+    game_analysis_parser.add_argument(
+        "--clock-pgn",
+        type=Path,
+        required=True,
+        help="exact local PGN response containing the game's canonical Link tag",
+    )
+    game_analysis_parser.add_argument(
+        "--clock-source-id",
+        help="optional portable label for the exact PGN response",
+    )
+    game_analysis_parser.add_argument("--clock-game-offset", type=int, default=0)
+    game_analysis_parser.add_argument("--clock-max-games", type=int, default=20)
+    game_analysis_parser.add_argument("--output", type=Path, required=True)
+    game_analysis_parser.add_argument(
+        "--minimum-critical-severity",
+        choices=("inaccuracy", "mistake", "severe"),
+        default="mistake",
+    )
+    game_analysis_parser.add_argument("--max-critical-moments", type=int, default=12)
+    game_analysis_parser.add_argument(
+        "--minimum-variation-severity",
+        choices=("inaccuracy", "mistake", "severe"),
+        default="mistake",
+    )
+    game_analysis_parser.add_argument("--variation-plies", type=int, default=8)
+    game_analysis_parser.add_argument("--max-variations", type=int, default=16)
+    game_analysis_parser.add_argument("--max-games", type=int, default=100)
+    game_analysis_parser.add_argument("--max-positions", type=int, default=100_000)
+    game_analysis_parser.add_argument(
+        "--max-transitions", type=int, default=100_000
+    )
+    game_analysis_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="atomically create the canonical report; never overwrite",
+    )
+    game_analysis_parser.set_defaults(handler=_report_chess_game)
+
+    game_workflow_parser = subparsers.add_parser(
+        "plan-game-analysis",
+        help=(
+            "resolve one canonical Chess.com game from frozen local evidence "
+            "and report reusable/missing stages without execution"
+        ),
+    )
+    game_workflow_parser.add_argument(
+        "--store",
+        type=Path,
+        required=True,
+        help="absolute canonical path to the frozen read-only evidence store",
+    )
+    game_workflow_parser.add_argument(
+        "--game-url",
+        required=True,
+        help="canonical Chess.com game URL to resolve",
+    )
+    game_workflow_parser.add_argument(
+        "--max-candidate-runs",
+        type=int,
+        default=(
+            DEFAULT_GAME_ANALYSIS_WORKFLOW_POLICY.maximum_candidate_runs
+        ),
+    )
+    game_workflow_parser.add_argument(
+        "--max-games",
+        type=int,
+        default=DEFAULT_GAME_ANALYSIS_WORKFLOW_POLICY.maximum_replay_games,
+    )
+    game_workflow_parser.add_argument(
+        "--max-positions",
+        type=int,
+        default=DEFAULT_GAME_ANALYSIS_WORKFLOW_POLICY.maximum_replay_positions,
+    )
+    game_workflow_parser.add_argument(
+        "--max-transitions",
+        type=int,
+        default=DEFAULT_GAME_ANALYSIS_WORKFLOW_POLICY.maximum_replay_transitions,
+    )
+    game_workflow_parser.set_defaults(handler=_plan_game_analysis)
+
+    game_execution_parser = subparsers.add_parser(
+        "execute-game-analysis",
+        help=(
+            "replan one exact frozen game and execute only explicitly "
+            "authorized game-local evidence/report actions"
+        ),
+    )
+    game_execution_parser.add_argument(
+        "--store",
+        type=Path,
+        required=True,
+        help="absolute canonical path to the retained evidence store",
+    )
+    game_execution_parser.add_argument(
+        "--game-url",
+        required=True,
+        help="canonical Chess.com game URL to resolve",
+    )
+    game_execution_parser.add_argument(
+        "--run-id",
+        help="exact persisted performance run pin required for ambiguous lineages",
+    )
+    game_execution_parser.add_argument(
+        "--allow-source-acquisition",
+        action="store_true",
+        help=(
+            "request source acquisition; currently remains blocked because "
+            "no exact acquisition adapter is bound"
+        ),
+    )
+    game_execution_parser.add_argument(
+        "--allow-engine-analysis",
+        action="store_true",
+        help=(
+            "request performance analysis; currently remains blocked because "
+            "no exact engine adapter is bound"
+        ),
+    )
+    game_execution_parser.add_argument(
+        "--allow-derived-writes",
+        action="store_true",
+        help=(
+            "derive and persist only the selected game's missing deterministic "
+            "move/opening evidence"
+        ),
+    )
+    game_execution_parser.add_argument(
+        "--write-report",
+        action="store_true",
+        help="atomically create the canonical report; never overwrite",
+    )
+    game_execution_parser.add_argument(
+        "--output",
+        type=Path,
+        help="absolute canonical report path; valid only with --write-report",
+    )
+    game_execution_parser.add_argument(
+        "--max-candidate-runs",
+        type=int,
+        default=DEFAULT_GAME_ANALYSIS_WORKFLOW_POLICY.maximum_candidate_runs,
+    )
+    game_execution_parser.add_argument(
+        "--max-games",
+        type=int,
+        default=DEFAULT_GAME_ANALYSIS_WORKFLOW_POLICY.maximum_replay_games,
+    )
+    game_execution_parser.add_argument(
+        "--max-positions",
+        type=int,
+        default=DEFAULT_GAME_ANALYSIS_WORKFLOW_POLICY.maximum_replay_positions,
+    )
+    game_execution_parser.add_argument(
+        "--max-transitions",
+        type=int,
+        default=DEFAULT_GAME_ANALYSIS_WORKFLOW_POLICY.maximum_replay_transitions,
+    )
+    game_execution_parser.set_defaults(handler=_execute_game_analysis)
 
     descriptive_analysis_parser = subparsers.add_parser(
         "describe-chess-analysis",

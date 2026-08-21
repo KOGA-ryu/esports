@@ -243,6 +243,37 @@ def _san_tokens(movetext: str, *, game_number: int, header_result: str) -> tuple
     return tuple(tokens)
 
 
+def tactical_pgn_mainline_san_tokens(
+    movetext: str,
+    *,
+    game_number: int,
+    header_result: str,
+) -> tuple[str, ...]:
+    """Expose the strict mainline token contract without another legal replay."""
+
+    if not isinstance(movetext, str) or not movetext.strip() or "\x00" in movetext:
+        raise TacticalPgnError("PGN movetext must be non-empty text")
+    try:
+        movetext_bytes = len(movetext.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise TacticalPgnError("PGN movetext must be valid Unicode") from None
+    if movetext_bytes > MAX_TACTICAL_PGN_BYTES:
+        raise TacticalPgnError("PGN movetext exceeds the source byte bound")
+    if (
+        isinstance(game_number, bool)
+        or not isinstance(game_number, int)
+        or not 1 <= game_number <= MAX_TACTICAL_PGN_GAMES
+    ):
+        raise TacticalPgnError("game_number is outside the PGN game bound")
+    if header_result not in _RESULTS:
+        raise TacticalPgnError("header_result is unsupported")
+    return _san_tokens(
+        movetext,
+        game_number=game_number,
+        header_result=header_result,
+    )
+
+
 def _competitor_id(name: str) -> str:
     normalized = " ".join(
         unicodedata.normalize("NFKC", require_nonempty(name, "competitor name"))
@@ -295,6 +326,41 @@ def _sanitize_chesscom_link(value: str) -> str | None:
     ):
         return None
     return f"https://www.chess.com{parsed.path}"
+
+
+def tactical_pgn_game_numbers_for_link(
+    raw_content: bytes,
+    *,
+    canonical_game_url: str,
+) -> tuple[int, ...]:
+    """Locate exact one-based PGN record numbers by an untrusted Link claim.
+
+    This is intentionally only a bounded locator.  It validates the complete
+    PGN record framing and canonical Chess.com URL syntax, but it does not
+    authenticate the header or replay any moveline.  A consumer must still
+    source-bind the bytes and legally replay the selected game before making a
+    validated claim.
+    """
+
+    if not isinstance(raw_content, bytes) or not raw_content:
+        raise TacticalPgnError("PGN source is empty")
+    if len(raw_content) > MAX_TACTICAL_PGN_BYTES:
+        raise TacticalPgnError(
+            f"PGN source exceeds the {MAX_TACTICAL_PGN_BYTES}-byte limit"
+        )
+    canonical = _sanitize_chesscom_link(canonical_game_url)
+    if canonical is None or canonical != canonical_game_url:
+        raise TacticalPgnError("canonical game URL is invalid")
+    try:
+        text = raw_content.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise TacticalPgnError("PGN source must be UTF-8") from exc
+    records = _records(text)
+    return tuple(
+        game_number
+        for game_number, (headers, _) in enumerate(records, start=1)
+        if _sanitize_chesscom_link(headers.get("Link", "")) == canonical
+    )
 
 
 def parse_tactical_pgn(
@@ -451,4 +517,6 @@ __all__ = [
     "TacticalPgnLinkClaim",
     "load_tactical_pgn",
     "parse_tactical_pgn",
+    "tactical_pgn_game_numbers_for_link",
+    "tactical_pgn_mainline_san_tokens",
 ]
