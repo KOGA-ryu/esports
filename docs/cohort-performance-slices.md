@@ -109,10 +109,64 @@ completion merely because one slice succeeded.
 Public plan/result IDs and mappings replay retained sources and reject forged
 or stale DTOs. The boundary proves local retained-source equivalence and
 persisted performance state. It does not authenticate who produced an upstream
-manifest unless a stronger wrapper retains that receipt. It reports zero
-network requests and zero writes to origin stores.
+manifest unless a stronger wrapper retains that receipt. The implementation
+contains no network or origin-store writer, but freely constructible DTOs do
+not claim to attest all historical process activity.
+
+The exported origin-snapshot API first replays the complete clone plan,
+including every retained bundle and evidence member. The production runner
+uses a private origin-only observation only after it has just rebuilt that
+same authority, avoiding a redundant evidence-tree hash before and after the
+bounded operation without weakening the public trust boundary.
 
 No source collection, move/classification derivation, candidate-inventory
 rebuild, training-row conversion, coefficient fitting, calibration, matchup
 scoring, or holdout evaluation is part of this module. Those remain later,
 separately permissioned gates.
+
+## Production runner
+
+`probability_lab.cohort_performance_production` is the permanent thin runner
+for the expanded corpus. It is deliberately not a second persistence engine.
+For each invocation it rebuilds the frozen base manifest plus exact binding
+policy/private store bindings, replays expanded-source readiness, derives the
+runtime manifest and clone plan, then authenticates the already materialized
+`analysis-manifest.json` and clones before selecting work. Missing clones are a
+failure, not an implicit clone-write request.
+
+The CLI is dry-run by default:
+
+```text
+probability-lab run-chess-cohort-performance-slice \
+  --manifest /ABS/base-manifest.json \
+  --binding-policy /ABS/exact-binding-policy.json \
+  --store-bindings /ABS/private-store-bindings.json \
+  --clone-root /ABS/private-analysis-copy
+```
+
+It deterministically selects up to 16 pending windows by the established slice
+order, or accepts repeated canonical `--window-id` values for an exact pending
+set. `--allow-engine-writes` is a separate explicit permission; it is the only
+flag that can allow Stockfish to append performance rows, and those writes are
+delegated only to the analysis clones. The runner never materializes clones,
+collects sources, makes network requests, derives evidence, publishes reports,
+or fits/scores a model.
+
+Immediately before and after every invocation it hashes all origin SQLite
+stores and rejects a sidecar, canonical-path rebind, inode/owner/type/mode,
+size, mtime/ctime, or byte-digest change. The compact public receipt exposes
+only username/digest/byte-count so private paths and low-level filesystem
+identity do not leak; the complete binding is retained and compared internally.
+
+The runner deliberately invokes the public slice executor even immediately
+after planning. That repeats a bounded source/clone preflight, but preserves
+the executor's final TOCTOU protection immediately before any engine write.
+A future optimization requires a compact witness that rechecks every manifest,
+origin, clone, evidence-member, and sidecar binding at that boundary; no such
+witness is accepted by this runner today.
+
+The public production result reports the requested permission and the current
+verified origin/analysis-clone state. It explicitly does not attest historical
+absence of network execution, clone materialization, derived-evidence writes,
+report publication, fitting, or scoring. Permissions are configuration, not a
+side-effect receipt.

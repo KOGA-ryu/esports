@@ -178,6 +178,7 @@ def _directory_still_bound(
 class _StoreSnapshot:
     device: int
     inode: int
+    uid: int
     mode: int
     byte_count: int
     mtime_ns: int
@@ -185,10 +186,11 @@ class _StoreSnapshot:
     sha256: str
 
     @property
-    def binding(self) -> tuple[int, int, int, int, int, int]:
+    def binding(self) -> tuple[int, int, int, int, int, int, int]:
         return (
             self.device,
             self.inode,
+            self.uid,
             self.mode,
             self.byte_count,
             self.mtime_ns,
@@ -196,10 +198,11 @@ class _StoreSnapshot:
         )
 
 
-def _metadata_binding(metadata: os.stat_result) -> tuple[int, int, int, int, int, int]:
+def _metadata_binding(metadata: os.stat_result) -> tuple[int, int, int, int, int, int, int]:
     return (
         metadata.st_dev,
         metadata.st_ino,
+        metadata.st_uid,
         metadata.st_mode,
         metadata.st_size,
         metadata.st_mtime_ns,
@@ -291,6 +294,7 @@ def _snapshot_store(
         return _StoreSnapshot(
             device=after.st_dev,
             inode=after.st_ino,
+            uid=after.st_uid,
             mode=after.st_mode,
             byte_count=after.st_size,
             mtime_ns=after.st_mtime_ns,
@@ -564,6 +568,126 @@ class CohortAnalysisStoreClonePlan:
     def to_mapping(self) -> dict[str, object]:
         validate_cohort_analysis_store_clone_plan(self)
         return self._unchecked_mapping()
+
+
+@dataclass(frozen=True, slots=True)
+class CohortAnalysisOriginStoreSnapshot:
+    """One exact source-store receipt, including a sidecar-free observation.
+
+    This is deliberately smaller than the private filesystem snapshot used by
+    clone publication. It is the public orchestration bridge for proving that
+    an engine invocation did not change an origin SQLite store.
+    """
+
+    username: str
+    path: Path = field(repr=False, compare=True)
+    device: int
+    inode: int
+    uid: int
+    file_type: int
+    mode: int
+    sha256: str
+    byte_count: int
+    mtime_ns: int
+    ctime_ns: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.username, str) or not self.username:
+            raise CohortPerformanceSliceError("origin snapshot username is invalid")
+        _canonical_absolute(self.path, "origin snapshot path")
+        if (
+            any(type(item) is not int or item < 0 for item in (
+                self.device,
+                self.inode,
+                self.uid,
+                self.file_type,
+                self.mode,
+                self.mtime_ns,
+                self.ctime_ns,
+            ))
+            or self.file_type != stat.S_IFREG
+            or self.mode != stat.S_IFREG | stat.S_IMODE(self.mode)
+        ):
+            raise CohortPerformanceSliceError("origin snapshot binding is invalid")
+        if (
+            not isinstance(self.sha256, str)
+            or len(self.sha256) != 64
+            or any(character not in "0123456789abcdef" for character in self.sha256)
+        ):
+            raise CohortPerformanceSliceError("origin snapshot digest is invalid")
+        if type(self.byte_count) is not int or not 1 <= self.byte_count <= MAX_ANALYSIS_STORE_BYTES:
+            raise CohortPerformanceSliceError("origin snapshot byte count is invalid")
+
+    def _mapping(self) -> dict[str, object]:
+        self.__post_init__()
+        return {
+            "byte_count": self.byte_count,
+            "sha256": self.sha256,
+            "username": self.username,
+        }
+
+
+def _snapshot_cohort_analysis_store_origins_unchecked(
+    plan: CohortAnalysisStoreClonePlan,
+) -> tuple[CohortAnalysisOriginStoreSnapshot, ...]:
+    """Read every origin store after its clone plan was completely replayed.
+
+    This private hot-path helper intentionally performs structural validation
+    only. Callers must have just built or completely replayed ``plan`` and use
+    it immediately before/after a bounded operation. Public callers use the
+    fail-closed wrapper below instead.
+    """
+
+    try:
+        if not isinstance(plan, CohortAnalysisStoreClonePlan):
+            raise CohortPerformanceSliceError("origin snapshot clone plan is not typed")
+        plan.__post_init__()
+        snapshots: list[CohortAnalysisOriginStoreSnapshot] = []
+        for player, entry in zip(plan.source_manifest.players, plan.entries):
+            current = _snapshot_store(
+                player.store_path,
+                maximum=plan.policy.max_store_bytes,
+                check_sidecars=True,
+            )
+            if (
+                current.sha256 != entry.source_sha256
+                or current.byte_count != entry.source_byte_count
+            ):
+                raise CohortPerformanceSliceError("origin store differs from clone plan")
+            snapshots.append(
+                CohortAnalysisOriginStoreSnapshot(
+                    username=player.username,
+                    path=player.store_path,
+                    device=current.device,
+                    inode=current.inode,
+                    uid=current.uid,
+                    file_type=stat.S_IFMT(current.mode),
+                    mode=current.mode,
+                    sha256=current.sha256,
+                    byte_count=current.byte_count,
+                    mtime_ns=current.mtime_ns,
+                    ctime_ns=current.ctime_ns,
+                )
+            )
+        return tuple(snapshots)
+    except CohortPerformanceSliceError:
+        raise
+    except OSError as exc:
+        raise CohortPerformanceSliceError("origin store snapshot failed") from exc
+
+
+def snapshot_cohort_analysis_store_origins(
+    plan: CohortAnalysisStoreClonePlan,
+) -> tuple[CohortAnalysisOriginStoreSnapshot, ...]:
+    """Replay the complete clone authority, then snapshot every origin store.
+
+    Public origin receipts must not be obtainable from a merely structural
+    clone-plan DTO. Complete replay binds every source bundle and evidence
+    member before the smaller origin-only observation is returned.
+    """
+
+    validate_cohort_analysis_store_clone_plan(plan)
+    return _snapshot_cohort_analysis_store_origins_unchecked(plan)
 
 
 def _build_clone_plan(
@@ -1742,21 +1866,25 @@ def validate_cohort_performance_slice_result(
         raise CohortPerformanceSliceError("slice result must be typed")
     try:
         value.__post_init__()
-        _validate_analysis_workspace(
-            value.slice_plan.clone_plan,
-            value.slice_plan.analysis_manifest_path,
-        )
         if value.mode == "dry-run-read-only":
+            # The complete slice-plan replay below already validates this exact
+            # workspace.  Do not replay it once immediately before that read-only
+            # validation path.
             validate_cohort_performance_slice_plan(value.slice_plan)
             validate_cohort_performance_plan(value.final_performance_plan)
             if value.executions or value.final_performance_plan != value.slice_plan.performance_plan:
                 raise CohortPerformanceSliceError("dry slice result contains execution state")
-        elif value.mode == "verified-no-pending-slice":
+        else:
+            _validate_analysis_workspace(
+                value.slice_plan.clone_plan,
+                value.slice_plan.analysis_manifest_path,
+            )
+        if value.mode == "verified-no-pending-slice":
             validate_cohort_performance_slice_plan(value.slice_plan)
             if value.slice_plan.windows or value.executions:
                 raise CohortPerformanceSliceError("no-pending slice contains work")
             validate_cohort_performance_plan(value.final_performance_plan)
-        else:
+        elif value.mode == "verified-persisted-slice-after-explicit-request":
             _verify_execution_replay(
                 value.slice_plan,
                 value.final_performance_plan,
@@ -1884,6 +2012,7 @@ __all__ = [
     "AnalysisStoreCloneEntry",
     "AnalysisStoreClonePolicy",
     "AnalysisStoreEvidenceMember",
+    "CohortAnalysisOriginStoreSnapshot",
     "CohortAnalysisStoreClonePlan",
     "CohortAnalysisStoreCloneResult",
     "CohortPerformanceSliceError",
@@ -1896,6 +2025,7 @@ __all__ = [
     "build_cohort_performance_slice_plan",
     "execute_cohort_performance_slice",
     "prepare_cohort_analysis_stores",
+    "snapshot_cohort_analysis_store_origins",
     "validate_cohort_analysis_store_clone_plan",
     "validate_cohort_analysis_store_clone_result",
     "validate_cohort_performance_slice_plan",

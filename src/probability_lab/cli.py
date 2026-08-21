@@ -94,6 +94,11 @@ from probability_lab.candidate_expansion_acquisition import (
 from probability_lab.cohort_candidate_expansion_source_binding import (
     build_cohort_candidate_expansion_source_binding_from_file,
 )
+from probability_lab.cohort import load_cohort_manifest
+from probability_lab.cohort_performance_production import (
+    CohortPerformanceProductionSlicePermissions,
+    run_cohort_performance_production_slice_from_frozen_inputs,
+)
 from probability_lab.cohort_candidate_expansion_acquisition import (
     execute_cohort_candidate_expansion_acquisition_from_file,
 )
@@ -773,6 +778,28 @@ def _audit_chess_candidate_expansion_sources(args: argparse.Namespace) -> int:
     result = build_cohort_candidate_expansion_source_binding_from_file(
         manifest_path,
         **kwargs,
+    )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _run_chess_cohort_performance_slice(args: argparse.Namespace) -> int:
+    """Run one rebuilt expanded-cohort slice; dry-run is the default."""
+
+    manifest_path = _absolute_path(args.manifest, "--manifest")
+    binding_policy_path = _absolute_path(args.binding_policy, "--binding-policy")
+    store_bindings_path = _absolute_path(args.store_bindings, "--store-bindings")
+    clone_root = _absolute_path(args.clone_root, "--clone-root")
+    result = run_cohort_performance_production_slice_from_frozen_inputs(
+        load_cohort_manifest(manifest_path),
+        load_candidate_expansion_source_binding_policy(binding_policy_path),
+        load_candidate_expansion_operator_store_bindings(store_bindings_path),
+        clone_root,
+        exact_window_ids=tuple(args.window_id),
+        max_windows=args.max_windows,
+        permissions=CohortPerformanceProductionSlicePermissions(
+            allow_engine_writes=args.allow_engine_writes
+        ),
     )
     _print_json(result.to_mapping())
     return 0
@@ -2537,6 +2564,56 @@ def build_parser() -> argparse.ArgumentParser:
     source_binding_parser.set_defaults(
         handler=_audit_chess_candidate_expansion_sources
     )
+
+    performance_slice_parser = subparsers.add_parser(
+        "run-chess-cohort-performance-slice",
+        help=(
+            "replay frozen expanded sources and dry-run one bounded analysis "
+            "slice; engine writes require separate explicit permission"
+        ),
+    )
+    performance_slice_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 frozen base cohort manifest",
+    )
+    performance_slice_parser.add_argument(
+        "--binding-policy",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 exact source-binding policy JSON",
+    )
+    performance_slice_parser.add_argument(
+        "--store-bindings",
+        type=Path,
+        required=True,
+        help="absolute canonical private player-to-store binding JSON",
+    )
+    performance_slice_parser.add_argument(
+        "--clone-root",
+        type=Path,
+        required=True,
+        help="existing absolute canonical private analysis-clone directory",
+    )
+    performance_slice_parser.add_argument(
+        "--window-id",
+        action="append",
+        default=[],
+        help="exact pending window ID; repeat in canonical sorted order",
+    )
+    performance_slice_parser.add_argument(
+        "--max-windows",
+        type=int,
+        default=16,
+        help="deterministic pending-window cap (1 through 16; default 16)",
+    )
+    performance_slice_parser.add_argument(
+        "--allow-engine-writes",
+        action="store_true",
+        help="explicitly permit Stockfish to append only selected analysis clones",
+    )
+    performance_slice_parser.set_defaults(handler=_run_chess_cohort_performance_slice)
 
     acquisition_parser = subparsers.add_parser(
         "acquire-chess-candidate-expansion-sources",

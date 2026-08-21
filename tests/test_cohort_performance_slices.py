@@ -234,6 +234,99 @@ class CohortPerformanceSlicesTests(unittest.TestCase):
             self.assertEqual(0, len(result.executions))
             self.assertEqual(result.result_id, result.to_mapping()["result_id"])
 
+    def test_dry_result_reuses_its_plan_workspace_validation_without_changing_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            _source, _manifest_value, clone_root, clone_plan = _fixture(root)
+            prepare_cohort_analysis_stores(clone_plan, write_output=True)
+            plan = build_cohort_performance_slice_plan(
+                clone_plan,
+                clone_root / "analysis-manifest.json",
+            )
+            result = execute_cohort_performance_slice(plan)
+            expected_mapping = result.to_mapping()
+            expected_result_id = result.result_id
+            validate_workspace = slice_module._validate_analysis_workspace
+
+            with patch.object(
+                slice_module,
+                "_validate_analysis_workspace",
+                wraps=validate_workspace,
+            ) as workspace_validation:
+                self.assertEqual(expected_mapping, result.to_mapping())
+                self.assertEqual(1, workspace_validation.call_count)
+                workspace_validation.reset_mock()
+                self.assertEqual(expected_result_id, result.result_id)
+                self.assertEqual(1, workspace_validation.call_count)
+
+    def test_dry_result_workspace_mutations_still_fail_closed(self) -> None:
+        for mutation in ("analysis-manifest", "analysis-clone", "origin-source"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                source, _manifest_value, clone_root, clone_plan = _fixture(root)
+                prepare_cohort_analysis_stores(clone_plan, write_output=True)
+                manifest_path = clone_root / "analysis-manifest.json"
+                result = execute_cohort_performance_slice(
+                    build_cohort_performance_slice_plan(clone_plan, manifest_path),
+                )
+                if mutation == "analysis-manifest":
+                    manifest_path.write_text("{}\n", encoding="utf-8")
+                elif mutation == "analysis-clone":
+                    clone = clone_root / f"{USERNAME}.sqlite3"
+                    clone.write_bytes(b"changed")
+                    clone.chmod(0o600)
+                else:
+                    with source.open("ab") as stream:
+                        stream.write(b"changed")
+                with self.assertRaises(CohortPerformanceSliceError):
+                    result.to_mapping()
+
+    def test_no_pending_and_persisted_result_workspace_replays_are_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            _source, _manifest_value, clone_root, clone_plan = _fixture(root)
+            prepare_cohort_analysis_stores(clone_plan, write_output=True)
+            manifest_path = clone_root / "analysis-manifest.json"
+
+            first_plan = build_cohort_performance_slice_plan(clone_plan, manifest_path)
+            persisted = execute_cohort_performance_slice(
+                first_plan,
+                permissions=CohortPerformanceSlicePermissions(allow_engine_writes=True),
+                engine_factory=lambda _: nullcontext(
+                    _FakeEngine(first_plan.analysis_manifest.engine.contract)
+                ),  # type: ignore[arg-type]
+                clock=lambda: RETRIEVED,
+            )
+            validate_workspace = slice_module._validate_analysis_workspace
+            with patch.object(
+                slice_module,
+                "_validate_analysis_workspace",
+                wraps=validate_workspace,
+            ) as workspace_validation:
+                persisted.to_mapping()
+                self.assertEqual(1, workspace_validation.call_count)
+
+            second_plan = build_cohort_performance_slice_plan(clone_plan, manifest_path)
+            execute_cohort_performance_slice(
+                second_plan,
+                permissions=CohortPerformanceSlicePermissions(allow_engine_writes=True),
+                engine_factory=lambda _: nullcontext(
+                    _FakeEngine(second_plan.analysis_manifest.engine.contract)
+                ),  # type: ignore[arg-type]
+                clock=lambda: RETRIEVED,
+            )
+            no_pending = execute_cohort_performance_slice(
+                build_cohort_performance_slice_plan(clone_plan, manifest_path),
+                permissions=CohortPerformanceSlicePermissions(allow_engine_writes=True),
+            )
+            with patch.object(
+                slice_module,
+                "_validate_analysis_workspace",
+                wraps=validate_workspace,
+            ) as workspace_validation:
+                no_pending.to_mapping()
+                self.assertEqual(2, workspace_validation.call_count)
+
     def test_one_ctime_only_clone_churn_replays_again_but_mtime_churn_fails(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
