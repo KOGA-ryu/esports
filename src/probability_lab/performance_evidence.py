@@ -1675,6 +1675,62 @@ def plan_performance_batch(
     )
 
 
+def _plan_performance_batch_from_validated_source(
+    database_path: Path,
+    *,
+    source: ValidatedPerformanceSourceBundle,
+    engine_contract: PerformanceEngineContract,
+    game_offset: int,
+    max_games: int,
+) -> PerformanceBatchPlan:
+    """Plan one legacy window from a source replay owned by this call stack.
+
+    This private seam is not a cache or a public trust witness.  Callers must
+    have just completed the exact retained-source replay themselves.  The
+    standalone public planner above continues to perform its own fresh replay.
+    """
+
+    if not isinstance(source, ValidatedPerformanceSourceBundle):
+        raise PerformanceEvidenceError("legacy source plan requires a typed source")
+    source.__post_init__()
+    if (
+        not source.contract.performance_persistence_supported
+        or source.exclusions
+        or source.chronology_overlap_pair_count
+    ):
+        raise PerformanceEvidenceError(
+            "legacy source is not compatible with strict batch persistence"
+        )
+    if (
+        isinstance(game_offset, bool)
+        or not isinstance(game_offset, int)
+        or not 0 <= game_offset <= MAX_PERFORMANCE_GAME_OFFSET
+        or isinstance(max_games, bool)
+        or not isinstance(max_games, int)
+        or not 1 <= max_games <= MAX_PERFORMANCE_BATCH_GAMES
+    ):
+        raise PerformanceEvidenceError("legacy performance batch window is invalid")
+    selected = source.games[game_offset : game_offset + max_games]
+    completed = _completed_ids(
+        database_path,
+        config_id=engine_contract.config_id,
+        bundle_id=source.bundle_id,
+        source_game_ids=[game.source_game_id for game in selected],
+    )
+    return PerformanceBatchPlan(
+        username=source.username,
+        acquisition_id=source.json_acquisition_id,
+        bundle_id=source.bundle_id,
+        config_id=engine_contract.config_id,
+        game_offset=game_offset,
+        max_games=max_games,
+        selected_games=selected,
+        pending_games=tuple(
+            game for game in selected if game.source_game_id not in completed
+        ),
+    )
+
+
 def run_performance_batch(
     database_path: Path,
     *,
@@ -1753,6 +1809,31 @@ def plan_performance_source_batch(
         bundle_id=bundle_id,
     )
     receipt = build_performance_source_persistence_receipt(source, policy=policy)
+    return _plan_performance_source_batch_from_validated_receipt(
+        database_path,
+        source_receipt=receipt,
+        engine_contract=engine_contract,
+        game_offset=game_offset,
+        max_games=max_games,
+    )
+
+
+def _plan_performance_source_batch_from_validated_receipt(
+    database_path: Path,
+    *,
+    source_receipt: PerformanceSourcePersistenceReceipt,
+    engine_contract: PerformanceEngineContract,
+    game_offset: int,
+    max_games: int,
+) -> PerformanceSourceBatchPlan:
+    """Plan one v2 window from a receipt replayed in this private call stack."""
+
+    if not isinstance(source_receipt, PerformanceSourcePersistenceReceipt):
+        raise PerformanceEvidenceError(
+            "v2 source plan requires a typed persistence receipt"
+        )
+    source_receipt.__post_init__()
+    source = source_receipt.source_bundle
     if (
         isinstance(game_offset, bool)
         or not isinstance(game_offset, int)
@@ -1775,7 +1856,7 @@ def plan_performance_source_batch(
         config_id=engine_contract.config_id,
         game_offset=game_offset,
         max_games=max_games,
-        source_receipt=receipt,
+        source_receipt=source_receipt,
         selected_games=selected,
         pending_games=tuple(
             game for game in selected if game.source_game_id not in completed

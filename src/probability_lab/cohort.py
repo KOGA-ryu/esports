@@ -57,7 +57,7 @@ from probability_lab.performance import (
     PerformanceEngineContract,
     PerformanceSourceSelector,
     ValidatedPerformanceGame,
-    read_validated_performance_games,
+    read_validated_performance_source_bundle,
 )
 from probability_lab.performance_evidence import (
     PerformanceDatasetSelection,
@@ -1360,34 +1360,50 @@ def _manifest_uses_source_replayed_persistence(manifest: CohortManifest) -> bool
                 == CHESSCOM_STANDARD_SUBSET_REPLAY_V1
             ):
                 return True
+            try:
+                replayed = read_validated_performance_source_bundle(
+                    player.store_path,
+                    username=player.username,
+                    bundle_id=source.bundle_id,
+                )
+            except DomainValidationError as exc:
+                raise CohortError(
+                    "resolved cohort source cannot be replayed for routing"
+                ) from exc
+            if replayed.exclusions or replayed.chronology_overlap_pair_count:
+                return True
     return False
 
 
 def _read_source_games(
     player: CohortPlayer, source: CohortSource
 ) -> tuple[ValidatedPerformanceGame, ...]:
-    selector = PerformanceSourceSelector(
+    replayed = read_validated_performance_source_bundle(
+        player.store_path,
+        username=player.username,
         bundle_id=source.bundle_id,
-        pgn_acquisition_id=source.pgn_acquisition_id,
     )
-    output: list[ValidatedPerformanceGame] = []
-    offset = 0
-    while offset < source.game_count:
-        page = read_validated_performance_games(
-            player.store_path,
-            username=player.username,
-            acquisition_id=source.json_acquisition_id,
-            source_selector=selector,
-            game_offset=offset,
-            max_games=min(MAX_PERFORMANCE_BATCH_GAMES, source.game_count - offset),
+    if not replayed.contract.performance_persistence_supported:
+        raise CohortError(
+            "trusted source is read-only preflight and cannot use legacy persistence"
         )
-        if not page:
-            raise CohortError("trusted source ended before its declared game count")
-        output.extend(page)
-        offset += len(page)
-    if len(output) != source.game_count:
-        raise CohortError("trusted source game count is inconsistent")
-    return tuple(output)
+    if replayed.exclusions:
+        raise CohortError(
+            "trusted source contains games unsupported by the legacy batch adapter"
+        )
+    if replayed.chronology_overlap_pair_count:
+        raise CohortError(
+            "trusted source requires source-replayed chronology persistence"
+        )
+    if (
+        replayed.username != player.username
+        or replayed.bundle_id != source.bundle_id
+        or replayed.json_acquisition_id != source.json_acquisition_id
+        or replayed.pgn_acquisition_id != source.pgn_acquisition_id
+        or len(replayed.games) != source.game_count
+    ):
+        raise CohortError("trusted source lineage or game count is inconsistent")
+    return replayed.games
 
 
 def _pack_source_windows(

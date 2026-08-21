@@ -2,9 +2,10 @@
 
 This additive boundary leaves the legacy cohort manifest and plan untouched.
 It resolves every exact manifest source through the registered source adapter,
-then routes full-month sources to the legacy v1 writer and standard-subset
-sources to the source-replayed v2 writer.  Planning is read-only; engine work
-requires a separate explicit permission.
+then routes strict-compatible full-month sources to the legacy v1 writer and
+routes overlap/exclusion full-month sources plus standard subsets to the
+source-replayed v2 writer. Planning is read-only; engine work requires a
+separate explicit permission.
 """
 
 from __future__ import annotations
@@ -49,6 +50,8 @@ from probability_lab.performance import (
 from probability_lab.performance_evidence import (
     PerformanceRecordResult,
     PerformanceSourceRecordResult,
+    _plan_performance_batch_from_validated_source,
+    _plan_performance_source_batch_from_validated_receipt,
     plan_performance_batch,
     plan_performance_source_batch,
     run_performance_batch,
@@ -70,17 +73,26 @@ from probability_lab.stockfish import StockfishConfig
 
 
 COHORT_PERFORMANCE_ROUTING_POLICY_VERSION: Final = (
-    "chess-cohort-performance-routing-policy-v1"
+    "chess-cohort-performance-routing-policy-v2"
 )
 COHORT_PERFORMANCE_PLAN_VERSION: Final = (
-    "chess-cohort-performance-routing-plan-v1"
+    "chess-cohort-performance-routing-plan-v2"
 )
 COHORT_PERFORMANCE_PLAN_ARTIFACT_VERSION: Final = (
-    "chess-cohort-performance-routing-plan-artifact-v1"
+    "chess-cohort-performance-routing-plan-artifact-v2"
 )
 LEGACY_PERFORMANCE_PERSISTENCE_V1: Final = "legacy-performance-persistence-v1"
 SOURCE_REPLAYED_PERFORMANCE_PERSISTENCE_V2: Final = (
     "source-replayed-performance-persistence-v2"
+)
+LEGACY_STRICT_BATCH_COMPATIBLE_V1: Final = (
+    "legacy-strict-batch-compatible-v1"
+)
+LEGACY_SOURCE_REPLAY_REQUIRED_V1: Final = (
+    "legacy-overlap-or-typed-exclusion-v1"
+)
+STANDARD_SUBSET_SOURCE_REPLAY_REQUIRED_V1: Final = (
+    "standard-subset-source-replay-v1"
 )
 MAX_COHORT_ROUTING_SOURCES: Final = 384
 MAX_COHORT_ROUTING_WINDOWS: Final = 1_280
@@ -96,21 +108,37 @@ class CohortPerformanceRoute:
     """One exact source-strategy to persistence-writer decision."""
 
     source_replay_strategy: str
+    selection_condition: str
     persistence_route: str
     run_namespace: str
 
     def __post_init__(self) -> None:
         expected = {
-            CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1: (
+            (
+                CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1,
+                LEGACY_STRICT_BATCH_COMPATIBLE_V1,
+            ): (
                 LEGACY_PERFORMANCE_PERSISTENCE_V1,
                 PERFORMANCE_RUN_V1_NAMESPACE,
             ),
-            CHESSCOM_STANDARD_SUBSET_REPLAY_V1: (
+            (
+                CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1,
+                LEGACY_SOURCE_REPLAY_REQUIRED_V1,
+            ): (
+                SOURCE_REPLAYED_PERFORMANCE_PERSISTENCE_V2,
+                PERFORMANCE_RUN_V2_NAMESPACE,
+            ),
+            (
+                CHESSCOM_STANDARD_SUBSET_REPLAY_V1,
+                STANDARD_SUBSET_SOURCE_REPLAY_REQUIRED_V1,
+            ): (
                 SOURCE_REPLAYED_PERFORMANCE_PERSISTENCE_V2,
                 PERFORMANCE_RUN_V2_NAMESPACE,
             ),
         }
-        if expected.get(self.source_replay_strategy) != (
+        if expected.get(
+            (self.source_replay_strategy, self.selection_condition)
+        ) != (
             self.persistence_route,
             self.run_namespace,
         ):
@@ -122,6 +150,7 @@ class CohortPerformanceRoute:
         return {
             "persistence_route": self.persistence_route,
             "run_namespace": self.run_namespace,
+            "selection_condition": self.selection_condition,
             "source_replay_strategy": self.source_replay_strategy,
         }
 
@@ -129,7 +158,7 @@ class CohortPerformanceRoute:
     def route_id(self) -> str:
         self.__post_init__()
         return semantic_id(
-            "chess-cohort-performance-route-v1",
+            "chess-cohort-performance-route-v2",
             self._unchecked_mapping(),
         )
 
@@ -139,16 +168,27 @@ _FROZEN_ROUTES: Final = tuple(
         (
             CohortPerformanceRoute(
                 source_replay_strategy=CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1,
+                selection_condition=LEGACY_STRICT_BATCH_COMPATIBLE_V1,
                 persistence_route=LEGACY_PERFORMANCE_PERSISTENCE_V1,
                 run_namespace=PERFORMANCE_RUN_V1_NAMESPACE,
             ),
             CohortPerformanceRoute(
+                source_replay_strategy=CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1,
+                selection_condition=LEGACY_SOURCE_REPLAY_REQUIRED_V1,
+                persistence_route=SOURCE_REPLAYED_PERFORMANCE_PERSISTENCE_V2,
+                run_namespace=PERFORMANCE_RUN_V2_NAMESPACE,
+            ),
+            CohortPerformanceRoute(
                 source_replay_strategy=CHESSCOM_STANDARD_SUBSET_REPLAY_V1,
+                selection_condition=STANDARD_SUBSET_SOURCE_REPLAY_REQUIRED_V1,
                 persistence_route=SOURCE_REPLAYED_PERFORMANCE_PERSISTENCE_V2,
                 run_namespace=PERFORMANCE_RUN_V2_NAMESPACE,
             ),
         ),
-        key=lambda item: item.source_replay_strategy,
+        key=lambda item: (
+            item.source_replay_strategy,
+            item.selection_condition,
+        ),
     )
 )
 
@@ -219,15 +259,71 @@ class CohortPerformanceRoutingPolicy:
         }
 
     def route_for(self, source_replay_strategy: str) -> CohortPerformanceRoute:
+        """Return the direct route for one registered source strategy.
+
+        Legacy bundles that need source replay are selected through
+        :meth:`route_for_source`, after their exact source facts are known.
+        """
+
         self.__post_init__()
+        expected_condition = {
+            CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1: (
+                LEGACY_STRICT_BATCH_COMPATIBLE_V1
+            ),
+            CHESSCOM_STANDARD_SUBSET_REPLAY_V1: (
+                STANDARD_SUBSET_SOURCE_REPLAY_REQUIRED_V1
+            ),
+        }.get(source_replay_strategy)
         matches = tuple(
             item
             for item in self.routes
-            if item.source_replay_strategy == source_replay_strategy
+            if (
+                item.source_replay_strategy == source_replay_strategy
+                and item.selection_condition == expected_condition
+            )
         )
         if len(matches) != 1:
             raise CohortPerformanceRoutingError(
                 "source replay strategy has no exact persistence route"
+            )
+        return matches[0]
+
+    def route_for_source(
+        self,
+        source: ValidatedPerformanceSourceBundle,
+    ) -> CohortPerformanceRoute:
+        """Resolve one route from replayed, outcome-independent source facts."""
+
+        self.__post_init__()
+        if not isinstance(source, ValidatedPerformanceSourceBundle):
+            raise CohortPerformanceRoutingError(
+                "cohort performance routing requires a typed source bundle"
+            )
+        source.__post_init__()
+        strategy = source.contract.source_replay_strategy
+        if strategy == CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1:
+            condition = (
+                LEGACY_SOURCE_REPLAY_REQUIRED_V1
+                if source.exclusions or source.chronology_overlap_pair_count
+                else LEGACY_STRICT_BATCH_COMPATIBLE_V1
+            )
+        elif strategy == CHESSCOM_STANDARD_SUBSET_REPLAY_V1:
+            condition = STANDARD_SUBSET_SOURCE_REPLAY_REQUIRED_V1
+        else:
+            raise CohortPerformanceRoutingError(
+                "source replay strategy has no exact persistence route"
+            )
+        matches = tuple(
+            item
+            for item in self.routes
+            if (
+                item.source_replay_strategy == strategy
+                and item.selection_condition == condition
+            )
+        )
+        if len(matches) != 1:
+            raise CohortPerformanceRoutingError(
+                "source facts have no exact persistence route"
             )
         return matches[0]
 
@@ -426,6 +522,22 @@ class CohortPerformanceSourcePlan:
             raise CohortPerformanceRoutingError(
                 "cohort performance source adaptation is not conserved"
             )
+        if self.source_replay_strategy == CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1:
+            expected_condition = (
+                LEGACY_SOURCE_REPLAY_REQUIRED_V1
+                if self.excluded_game_count or self.chronology_overlap_pair_count
+                else LEGACY_STRICT_BATCH_COMPATIBLE_V1
+            )
+        elif self.source_replay_strategy == CHESSCOM_STANDARD_SUBSET_REPLAY_V1:
+            expected_condition = STANDARD_SUBSET_SOURCE_REPLAY_REQUIRED_V1
+        else:
+            raise CohortPerformanceRoutingError(
+                "cohort performance source replay strategy is unsupported"
+            )
+        if self.route.selection_condition != expected_condition:
+            raise CohortPerformanceRoutingError(
+                "cohort performance route differs from exact source adaptation facts"
+            )
         if not isinstance(self.exclusions, tuple) or any(
             not isinstance(item, CohortPerformanceExclusion)
             for item in self.exclusions
@@ -489,6 +601,7 @@ class CohortPerformanceSourcePlan:
             "pgn_acquisition_id": self.pgn_acquisition_id,
             "quarantined_source_game_count": self.quarantined_source_game_count,
             "route_id": self.route.route_id,
+            "route_selection_condition": self.route.selection_condition,
             "selected_game_count": self.selected_game_count,
             "source_contract_id": self.source_contract_id,
             "source_replay_receipt_id": self.source_replay_receipt_id,
@@ -500,7 +613,7 @@ class CohortPerformanceSourcePlan:
     @property
     def _unchecked_source_plan_id(self) -> str:
         return semantic_id(
-            "chess-cohort-routed-performance-source-plan-v1",
+            "chess-cohort-routed-performance-source-plan-v2",
             self._unchecked_selection_mapping(),
         )
 
@@ -845,7 +958,7 @@ def build_cohort_performance_plan(
                 username=player.username,
                 source=source,
             )
-            route = policy.route_for(replayed.contract.source_replay_strategy)
+            route = policy.route_for_source(replayed)
             receipt = build_performance_source_persistence_receipt(
                 replayed,
                 policy=policy.v2_persistence_policy,
@@ -862,15 +975,10 @@ def build_cohort_performance_plan(
                     )
                 player_game_ids[player.username].update(selected_ids)
                 if route.persistence_route == LEGACY_PERFORMANCE_PERSISTENCE_V1:
-                    batch = plan_performance_batch(
+                    batch = _plan_performance_batch_from_validated_source(
                         player.store_path,
-                        username=player.username,
-                        acquisition_id=source.json_acquisition_id,
+                        source=replayed,
                         engine_contract=manifest.engine.contract,
-                        source_selector=PerformanceSourceSelector(
-                            bundle_id=source.bundle_id,
-                            pgn_acquisition_id=source.pgn_acquisition_id,
-                        ),
                         game_offset=offset,
                         max_games=len(selected),
                     )
@@ -878,14 +986,12 @@ def build_cohort_performance_plan(
                     route.persistence_route
                     == SOURCE_REPLAYED_PERFORMANCE_PERSISTENCE_V2
                 ):
-                    batch = plan_performance_source_batch(
+                    batch = _plan_performance_source_batch_from_validated_receipt(
                         player.store_path,
-                        username=player.username,
-                        bundle_id=source.bundle_id,
+                        source_receipt=receipt,
                         engine_contract=manifest.engine.contract,
                         game_offset=offset,
                         max_games=len(selected),
-                        policy=policy.v2_persistence_policy,
                     )
                     if batch.source_receipt != receipt:
                         raise CohortPerformanceRoutingError(
@@ -1562,8 +1668,11 @@ __all__ = [
     "COHORT_PERFORMANCE_PLAN_VERSION",
     "COHORT_PERFORMANCE_ROUTING_POLICY_VERSION",
     "DEFAULT_COHORT_PERFORMANCE_ROUTING_POLICY",
+    "LEGACY_SOURCE_REPLAY_REQUIRED_V1",
+    "LEGACY_STRICT_BATCH_COMPATIBLE_V1",
     "LEGACY_PERFORMANCE_PERSISTENCE_V1",
     "SOURCE_REPLAYED_PERFORMANCE_PERSISTENCE_V2",
+    "STANDARD_SUBSET_SOURCE_REPLAY_REQUIRED_V1",
     "CohortPerformanceExecutionPermissions",
     "CohortPerformanceExecutionResult",
     "CohortPerformanceExclusion",

@@ -754,6 +754,15 @@ that one call. It also reports fixed-month acquisition readiness from the same
 expansion/source-binding witnesses without collecting or writing. See
 [`docs/candidate-master.md`](docs/candidate-master.md).
 
+After every selected player-month is frozen and bound to one exact bundle, the
+typed API in
+[`docs/cohort-expanded-sources.md`](docs/cohort-expanded-sources.md) merges it
+with the base cohort and audits current performance/move/classification
+readiness. This boundary remains read-only: it derives capacity from exact
+source entries, distinguishes pending rows from source-validated evidence, and
+does not start the engine or emit training rows. A manifest-authenticated CLI
+wrapper is intentionally a later gate.
+
 ## Deliberate non-goals
 
 No live odds, wagering, money movement, market comparison, Discord alerts, AI

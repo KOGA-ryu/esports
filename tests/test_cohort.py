@@ -287,6 +287,25 @@ class CohortTests(unittest.TestCase):
                 plan.players[0].windows[0].requested_positions, 5_000
             )
 
+    def test_legacy_cohort_replay_is_bounded_by_sources_not_windows(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = root / "source.sqlite3"
+            _create_source_store(store)
+            manifest = _manifest(root, store, batch_games=1)
+            original = cohort_module.read_validated_performance_source_bundle
+            with patch.object(
+                cohort_module,
+                "read_validated_performance_source_bundle",
+                wraps=original,
+            ) as reader:
+                plan = build_cohort_plan(manifest)
+
+        self.assertEqual(2, len(plan.players[0].windows))
+        # One replay decides whether v2 routing is required; one materializes
+        # the clean legacy source. Window packing never reparses the month.
+        self.assertEqual(2, reader.call_count)
+
     def test_greedy_window_packing_is_deterministic(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

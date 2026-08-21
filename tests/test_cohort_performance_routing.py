@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from probability_lab import cohort_performance_routing as routing_module
 from probability_lab.chesscom import (
     ChessComCollector,
     ChessComEvidenceStore,
@@ -27,6 +28,8 @@ from probability_lab.cohort import (
 )
 from probability_lab.cohort_performance_routing import (
     DEFAULT_COHORT_PERFORMANCE_ROUTING_POLICY,
+    LEGACY_SOURCE_REPLAY_REQUIRED_V1,
+    LEGACY_STRICT_BATCH_COMPATIBLE_V1,
     LEGACY_PERFORMANCE_PERSISTENCE_V1,
     SOURCE_REPLAYED_PERFORMANCE_PERSISTENCE_V2,
     CohortPerformanceExecutionPermissions,
@@ -47,8 +50,10 @@ from test_performance_source_contracts import (
     MONTH_JSON,
     MONTH_PGN,
     _SequenceClient,
+    _custom_start_bodies,
     _first_pgn_only,
     _mixed_json,
+    _overlapping_bodies,
 )
 
 
@@ -56,13 +61,25 @@ def _replace_username(raw: bytes, username: str) -> bytes:
     return raw.replace(USERNAME.encode("utf-8"), username.encode("utf-8"))
 
 
-def _legacy_store(path: Path, username: str = USERNAME) -> str:
+def _legacy_store(
+    path: Path,
+    username: str = USERNAME,
+    *,
+    json_body: bytes | None = None,
+    pgn_body: bytes | None = None,
+) -> str:
     store = ChessComEvidenceStore(path)
     collector = ChessComCollector(
         _SequenceClient(
             [
-                _replace_username(MONTH_JSON.read_bytes(), username),
-                _replace_username(MONTH_PGN.read_bytes(), username),
+                _replace_username(
+                    MONTH_JSON.read_bytes() if json_body is None else json_body,
+                    username,
+                ),
+                _replace_username(
+                    MONTH_PGN.read_bytes() if pgn_body is None else pgn_body,
+                    username,
+                ),
             ]
         ),
         store,
@@ -169,8 +186,8 @@ class CohortPerformanceRoutingTests(unittest.TestCase):
     def test_policy_is_exact_content_addressed_and_forgery_closed(self) -> None:
         policy = DEFAULT_COHORT_PERFORMANCE_ROUTING_POLICY
         self.assertEqual(
-            "chess-cohort-performance-routing-policy-v1:"
-            "b1fb28e8d593b77b336e576bfb94800a87c952f9c3d7450edd3871d3fff6ceac",
+            "chess-cohort-performance-routing-policy-v2:"
+            "343431d8d1a22f5b5cf3bf295be3a85cf3f05a0238707936b11b82bb946c0400",
             policy.policy_id,
         )
         self.assertEqual(policy.policy_id, policy.to_mapping()["policy_id"])
@@ -209,8 +226,141 @@ class CohortPerformanceRoutingTests(unittest.TestCase):
                 LEGACY_PERFORMANCE_PERSISTENCE_V1,
                 first.sources[0].route.persistence_route,
             )
+            self.assertEqual(
+                LEGACY_STRICT_BATCH_COMPATIBLE_V1,
+                first.sources[0].route.selection_condition,
+            )
             self.assertNotIn(str(store).encode("utf-8"), rendered)
             self.assertTrue(rendered.endswith(b"\n"))
+
+    def test_legacy_overlap_routes_to_v2_without_dropping_games(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            store = root / "legacy-overlap.sqlite3"
+            json_body, pgn_body = _overlapping_bodies()
+            bundle_id = _legacy_store(
+                store,
+                json_body=json_body,
+                pgn_body=pgn_body,
+            )
+            manifest = _manifest(root, ((USERNAME, store, bundle_id),))
+            before = _tree_snapshot(root)
+            with patch(
+                "probability_lab.cohort_performance_routing.plan_performance_batch",
+                side_effect=AssertionError("overlap reached legacy planner"),
+            ):
+                plan = build_cohort_performance_plan(manifest)
+                compatibility = build_cohort_plan(manifest)
+            after = _tree_snapshot(root)
+
+        source = plan.sources[0]
+        self.assertEqual(before, after)
+        self.assertEqual(2, source.admitted_standard_game_count)
+        self.assertEqual(2, source.selected_game_count)
+        self.assertEqual(0, source.excluded_game_count)
+        self.assertEqual(1, source.chronology_overlap_pair_count)
+        self.assertEqual(
+            LEGACY_SOURCE_REPLAY_REQUIRED_V1,
+            source.route.selection_condition,
+        )
+        self.assertEqual(
+            SOURCE_REPLAYED_PERFORMANCE_PERSISTENCE_V2,
+            source.route.persistence_route,
+        )
+        self.assertEqual("performance-analysis-run-v2", source.route.run_namespace)
+        self.assertEqual(2, compatibility.total_games)
+        self.assertEqual(
+            source.windows[0].selected_game_ids,
+            compatibility.players[0].windows[0].game_ids,
+        )
+
+    def test_legacy_typed_exclusion_routes_to_v2_and_is_conserved(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            store = root / "legacy-custom-start.sqlite3"
+            json_body, pgn_body = _custom_start_bodies()
+            bundle_id = _legacy_store(
+                store,
+                json_body=json_body,
+                pgn_body=pgn_body,
+            )
+            manifest = _manifest(root, ((USERNAME, store, bundle_id),))
+            with patch(
+                "probability_lab.cohort_performance_routing.plan_performance_batch",
+                side_effect=AssertionError("typed exclusion reached legacy planner"),
+            ):
+                plan = build_cohort_performance_plan(manifest)
+                compatibility = build_cohort_plan(manifest)
+
+        source = plan.sources[0]
+        self.assertEqual(2, source.admitted_standard_game_count)
+        self.assertEqual(1, source.selected_game_count)
+        self.assertEqual(1, source.excluded_game_count)
+        self.assertEqual(0, source.chronology_overlap_pair_count)
+        self.assertEqual(
+            "unsupported_nonstandard_start_position",
+            source.exclusions[0].reason_code,
+        )
+        self.assertEqual(
+            LEGACY_SOURCE_REPLAY_REQUIRED_V1,
+            source.route.selection_condition,
+        )
+        self.assertEqual(
+            SOURCE_REPLAYED_PERFORMANCE_PERSISTENCE_V2,
+            source.route.persistence_route,
+        )
+        self.assertEqual(1, compatibility.total_games)
+
+        with self.assertRaises(CohortPerformanceRoutingError):
+            replace(
+                source,
+                route=DEFAULT_COHORT_PERFORMANCE_ROUTING_POLICY.route_for(
+                    source.source_replay_strategy
+                ),
+            )
+
+    def test_each_routed_source_replays_once_not_once_per_window(self) -> None:
+        fixtures = (("clean", None), ("overlap", _overlapping_bodies()))
+        for label, bodies in fixtures:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                store = root / f"legacy-{label}.sqlite3"
+                bundle_id = _legacy_store(
+                    store,
+                    json_body=None if bodies is None else bodies[0],
+                    pgn_body=None if bodies is None else bodies[1],
+                )
+                manifest = _manifest(
+                    root,
+                    ((USERNAME, store, bundle_id),),
+                    batch_games=1,
+                )
+                original_reader = (
+                    routing_module.read_validated_performance_source_bundle
+                )
+                helper_name = (
+                    "_plan_performance_batch_from_validated_source"
+                    if label == "clean"
+                    else "_plan_performance_source_batch_from_validated_receipt"
+                )
+                original_helper = getattr(routing_module, helper_name)
+                with (
+                    patch.object(
+                        routing_module,
+                        "read_validated_performance_source_bundle",
+                        wraps=original_reader,
+                    ) as reader,
+                    patch.object(
+                        routing_module,
+                        helper_name,
+                        wraps=original_helper,
+                    ) as helper,
+                ):
+                    plan = build_cohort_performance_plan(manifest)
+
+            self.assertEqual(2, len(plan.sources[0].windows))
+            self.assertEqual(1, reader.call_count)
+            self.assertEqual(2, helper.call_count)
 
     def test_subset_route_never_calls_the_legacy_planner(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

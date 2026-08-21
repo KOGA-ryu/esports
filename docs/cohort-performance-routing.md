@@ -4,18 +4,29 @@
 frozen cohort manifest and the two persisted performance-run contracts. It does
 not change `CohortManifest`, `CohortPlan`, or any legacy v1 identity.
 
-The policy is deliberately a closed, content-addressed table:
+The policy is deliberately a closed, content-addressed table. The replay
+strategy alone is not enough for legacy bundles: exact replayed source facts
+also decide whether the strict v1 batch contract is valid.
 
-| Source replay strategy | Persistence route | Run namespace |
-| --- | --- | --- |
-| `legacy-full-month-v1` | `legacy-performance-persistence-v1` | `performance-analysis-run-v1` |
-| `standard-subset-quarantine-v1` | `source-replayed-performance-persistence-v2` | `performance-analysis-run-v2` |
+| Source replay strategy | Exact selection condition | Persistence route | Run namespace |
+| --- | --- | --- | --- |
+| `legacy-full-month-v1` | no typed exclusions and zero overlap/equal-boundary pairs | `legacy-performance-persistence-v1` | `performance-analysis-run-v1` |
+| `legacy-full-month-v1` | at least one typed exclusion or overlap/equal-boundary pair | `source-replayed-performance-persistence-v2` | `performance-analysis-run-v2` |
+| `standard-subset-quarantine-v1` | registered subset source | `source-replayed-performance-persistence-v2` | `performance-analysis-run-v2` |
 
 The frozen policy ID is
-`chess-cohort-performance-routing-policy-v1:b1fb28e8d593b77b336e576bfb94800a87c952f9c3d7450edd3871d3fff6ceac`.
+`chess-cohort-performance-routing-policy-v2:343431d8d1a22f5b5cf3bf295be3a85cf3f05a0238707936b11b82bb946c0400`.
 The old registry field `performance_persistence_supported=false` on a standard
 subset describes the legacy writer only. It does not override this additive v2
 route.
+
+The legacy adaptation is lossless with respect to chronology: overlapping
+games remain selected in their exact canonical order and retain their exact
+start/end clocks. No game wins a tie-break and no result, rating, move, engine
+value, or future label participates in routing. A custom-start game is retained
+as the existing typed `unsupported_nonstandard_start_position` exclusion; the
+source receipt conserves it even though the standard-position engine adapter
+does not analyze it.
 
 ## Planning
 
@@ -27,10 +38,18 @@ manifest source it:
 2. compares content hashes, retrieval clocks, and admitted game count with the
    trusted inventory;
 3. replays the registered source adapter and its retained source evidence;
-4. resolves exactly one route from the frozen table;
+4. resolves exactly one route from the frozen table and the replayed source's
+   typed exclusion/chronology audit;
 5. packs bounded engine windows without changing source chronology;
-6. calls only that route's read-only batch planner; and
+6. derives every read-only window plan from that one lexical source replay and
+   queries only the window's completion IDs (the standalone public batch
+   planners still perform their own fresh replay); and
 7. retains exact selected, pending, excluded, and quarantined coverage.
+
+The lexical source tuple is neither cached nor serialized and cannot be passed
+back into a public claim boundary. A new public plan call always reopens and
+replays the source. This avoids the former `window_count × month_size` PGN
+reparse cost without weakening public validation.
 
 Corrections are never selected by recency. A format-valid but unavailable
 bundle ID fails; an exact selected correction is the only one considered.
@@ -98,10 +117,11 @@ engine or created a row in a particular historical call.
 ## Cohort automation integration
 
 `build_cohort_plan`, `inspect_cohort_status`, `execute_cohort`, profile evidence,
-and `automate-chess-cohort` now enter this router whenever a frozen manifest
-contains a standard-subset source. The router's deterministic compatibility
-view preserves the established `CohortPlan` contract while the retained typed
-routing plan fixes the exact persistence namespace for every source and window.
+and `automate-chess-cohort` enter this router whenever a frozen manifest
+contains a standard-subset source or a legacy source whose replayed facts need
+the v2 adapter. The router's deterministic compatibility view preserves the
+established `CohortPlan` contract while the retained typed routing plan fixes
+the exact persistence namespace for every source and window.
 
 The integrated execution result replays the current typed manifest, retained
 stores, routed runs, and cohort status before it can emit a public mapping. Its
