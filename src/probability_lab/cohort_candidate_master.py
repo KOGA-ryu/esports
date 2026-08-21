@@ -29,6 +29,16 @@ from probability_lab.candidate_expansion import (
     _build_candidate_expansion_plan_from_validated_inventory,
     load_candidate_expansion_policy,
 )
+from probability_lab.candidate_expansion_acquisition import (
+    CANDIDATE_EXPANSION_ACQUISITION_ARTIFACT_VERSION,
+    CANDIDATE_EXPANSION_ACQUISITION_PLAN_VERSION,
+    CandidateExpansionAcquisitionError,
+    CandidateExpansionAcquisitionPolicy,
+    DEFAULT_CANDIDATE_EXPANSION_ACQUISITION_POLICY,
+    _build_candidate_expansion_acquisition_plan_from_validated_sources,
+    _validate_checkpoint_directory,
+    load_candidate_expansion_acquisition_policy,
+)
 from probability_lab.candidate_expansion_source_binding import (
     CANDIDATE_EXPANSION_SOURCE_BINDING_ARTIFACT_VERSION,
     CANDIDATE_EXPANSION_SOURCE_BINDING_PLAN_VERSION,
@@ -68,7 +78,7 @@ from probability_lab.cohort_candidate_partition import (
 from probability_lab.domain import DomainValidationError
 
 
-COHORT_CANDIDATE_MASTER_VERSION: Final = "chess-candidate-master-dry-run-v1"
+COHORT_CANDIDATE_MASTER_VERSION: Final = "chess-candidate-master-dry-run-v2"
 COHORT_CANDIDATE_MASTER_DECISION_VERSION: Final = (
     "chess-candidate-master-decision-v1"
 )
@@ -84,6 +94,7 @@ _MASTER_RESULT_KEYS: Final = frozenset(
         "contract_version",
         "decision_id",
         "dependence",
+        "acquisition_readiness",
         "expansion",
         "inventory",
         "manifest_id",
@@ -426,7 +437,9 @@ def _build_master_content(
     expansion_policy: CandidateExpansionPolicy,
     expansion_bounds: CandidateExpansionBounds,
     binding_policy: CandidateExpansionSourceBindingPolicy,
+    acquisition_policy: CandidateExpansionAcquisitionPolicy,
     operator_store_bindings: Mapping[str, Path] | None,
+    checkpoint_directory: Path,
 ) -> dict[str, object]:
     _validate_manifest(manifest)
     try:
@@ -434,9 +447,11 @@ def _build_master_content(
         expansion_policy.__post_init__()
         expansion_bounds.__post_init__()
         binding_policy.__post_init__()
+        acquisition_policy.__post_init__()
     except (
         AttributeError,
         CandidateExpansionError,
+        CandidateExpansionAcquisitionError,
         CandidateExpansionSourceBindingError,
         CohortCandidatePartitionError,
         TypeError,
@@ -448,6 +463,7 @@ def _build_master_content(
         operator_store_bindings,
         maximum=binding_policy.bounds.max_units,
     )
+    _validate_checkpoint_directory(checkpoint_directory)
     before = _fingerprint_sources(manifest, normalized_bindings)
     inventory = _rebuild_cohort_game_candidate_inventory(manifest)
     inventory_content = inventory._unchecked_content_mapping()
@@ -467,7 +483,6 @@ def _build_master_content(
         policy=binding_policy,
         operator_store_bindings=normalized_bindings,
     )
-
     _partition_policy, dependence_policy = _partition_policies(
         partition_spec,
         witness.inventory,
@@ -519,6 +534,34 @@ def _build_master_content(
     after = _fingerprint_sources(manifest, normalized_bindings)
     if before != after:
         raise CohortCandidateMasterError("frozen source stores changed during master replay")
+    acquisition = (
+        _build_candidate_expansion_acquisition_plan_from_validated_sources(
+            expansion,
+            binding,
+            binding_policy=binding_policy,
+            policy=acquisition_policy,
+            operator_store_bindings=normalized_bindings,
+            checkpoint_directory=checkpoint_directory,
+            source_expansion_plan_id=expansion_plan_id,
+        )
+    )
+    acquisition_decision = acquisition._decision_mapping_from_source_plan_id(
+        expansion_plan_id
+    )
+    acquisition_content = (
+        acquisition._content_mapping_from_validated_source_ids(
+            binding_artifact_id=binding_artifact_id,
+            source_expansion_plan_id=expansion_plan_id,
+        )
+    )
+    acquisition_plan_id = semantic_id(
+        CANDIDATE_EXPANSION_ACQUISITION_PLAN_VERSION,
+        acquisition_decision,
+    )
+    acquisition_artifact_id = semantic_id(
+        CANDIDATE_EXPANSION_ACQUISITION_ARTIFACT_VERSION,
+        acquisition_content,
+    )
 
     partition_receipt = partition_content["partition"]
     dependence_receipt = partition_content["dependence_audit"]
@@ -533,13 +576,42 @@ def _build_master_content(
         status: sum(1 for item in binding.units if item.local_resolution_status == status)
         for status in sorted({item.local_resolution_status for item in binding.units})
     }
+    acquisition_action_counts = {
+        action: sum(1 for item in acquisition.actions if item.action == action)
+        for action in sorted({item.action for item in acquisition.actions})
+    }
+    blocked_acquisition_units = sum(
+        count
+        for action, count in acquisition_action_counts.items()
+        if action.startswith("blocked_")
+    )
     master_decision = {
         "expansion_plan_id": expansion_plan_id,
         "partition_decision_id": partition_content["decision_id"],
         "partition_spec_id": partition_spec.spec_id,
     }
     return {
+        "acquisition_readiness": {
+            "action_counts": acquisition_action_counts,
+            "actionable_unit_count": (
+                len(acquisition.actions) - blocked_acquisition_units
+            ),
+            "artifact_id": acquisition_artifact_id,
+            "blocked_unit_count": blocked_acquisition_units,
+            "checkpoint_verified_count": acquisition_action_counts.get(
+                "checkpoint_verified", 0
+            ),
+            "counterfactual_network_request_count_if_separately_authorized": (
+                acquisition_action_counts.get("collect_fixed_month", 0)
+                * len(acquisition.policy.request_formats)
+            ),
+            "plan_id": acquisition_plan_id,
+            "policy_id": acquisition.policy.policy_id,
+            "selected_unit_count": len(acquisition.actions),
+            "source_and_checkpoint_presence_replayed": True,
+        },
         "claim_boundary": {
+            "acquisition_readiness_replayed": True,
             "acquisition_executed": False,
             "automation_executed": False,
             "candidate_inventory_builds": 1,
@@ -613,9 +685,13 @@ def render_cohort_candidate_master_dry_run_bytes(
     manifest: CohortManifest,
     *,
     partition_spec: CohortCandidatePartitionSpec,
+    checkpoint_directory: Path,
     expansion_policy: CandidateExpansionPolicy = DEFAULT_CANDIDATE_EXPANSION_POLICY,
     expansion_bounds: CandidateExpansionBounds = CandidateExpansionBounds(),
     binding_policy: CandidateExpansionSourceBindingPolicy = CandidateExpansionSourceBindingPolicy(),
+    acquisition_policy: CandidateExpansionAcquisitionPolicy = (
+        DEFAULT_CANDIDATE_EXPANSION_ACQUISITION_POLICY
+    ),
     operator_store_bindings: Mapping[str, Path] | None = None,
 ) -> bytes:
     """Replay once and emit one canonical compact dry-run result."""
@@ -627,7 +703,9 @@ def render_cohort_candidate_master_dry_run_bytes(
             expansion_policy=expansion_policy,
             expansion_bounds=expansion_bounds,
             binding_policy=binding_policy,
+            acquisition_policy=acquisition_policy,
             operator_store_bindings=operator_store_bindings,
+            checkpoint_directory=checkpoint_directory,
         )
         _strict_json(content)
         mapping = {
@@ -640,6 +718,7 @@ def render_cohort_candidate_master_dry_run_bytes(
     except (
         AttributeError,
         CandidateExpansionError,
+        CandidateExpansionAcquisitionError,
         CandidateExpansionSourceBindingError,
         CandidatePartitionError,
         CohortCandidatePartitionError,
@@ -659,12 +738,15 @@ def render_cohort_candidate_master_dry_run_from_files(
     manifest_path: Path,
     *,
     partition_spec_path: Path,
+    checkpoint_directory: Path,
     expansion_policy_path: Path | None = None,
     binding_policy_path: Path | None = None,
+    acquisition_policy_path: Path | None = None,
     operator_store_bindings_path: Path | None = None,
 ) -> bytes:
     """Strict file-input entrypoint; all output remains in memory/stdout."""
 
+    _validate_checkpoint_directory(checkpoint_directory)
     manifest = load_cohort_manifest(manifest_path)
     partition_spec = load_cohort_candidate_partition_spec(partition_spec_path)
     expansion_policy = (
@@ -677,6 +759,11 @@ def render_cohort_candidate_master_dry_run_from_files(
         if binding_policy_path is None
         else load_candidate_expansion_source_binding_policy(binding_policy_path)
     )
+    acquisition_policy = (
+        DEFAULT_CANDIDATE_EXPANSION_ACQUISITION_POLICY
+        if acquisition_policy_path is None
+        else load_candidate_expansion_acquisition_policy(acquisition_policy_path)
+    )
     bindings = (
         None
         if operator_store_bindings_path is None
@@ -687,8 +774,10 @@ def render_cohort_candidate_master_dry_run_from_files(
     return render_cohort_candidate_master_dry_run_bytes(
         manifest,
         partition_spec=partition_spec,
+        checkpoint_directory=checkpoint_directory,
         expansion_policy=expansion_policy,
         binding_policy=binding_policy,
+        acquisition_policy=acquisition_policy,
         operator_store_bindings=bindings,
     )
 
@@ -698,9 +787,13 @@ def validate_cohort_candidate_master_dry_run_bytes(
     manifest: CohortManifest,
     *,
     partition_spec: CohortCandidatePartitionSpec,
+    checkpoint_directory: Path,
     expansion_policy: CandidateExpansionPolicy = DEFAULT_CANDIDATE_EXPANSION_POLICY,
     expansion_bounds: CandidateExpansionBounds = CandidateExpansionBounds(),
     binding_policy: CandidateExpansionSourceBindingPolicy = CandidateExpansionSourceBindingPolicy(),
+    acquisition_policy: CandidateExpansionAcquisitionPolicy = (
+        DEFAULT_CANDIDATE_EXPANSION_ACQUISITION_POLICY
+    ),
     operator_store_bindings: Mapping[str, Path] | None = None,
 ) -> bytes:
     """Independently replay and compare bytes; callers should not double-call it."""
@@ -738,9 +831,11 @@ def validate_cohort_candidate_master_dry_run_bytes(
     replayed = render_cohort_candidate_master_dry_run_bytes(
         manifest,
         partition_spec=partition_spec,
+        checkpoint_directory=checkpoint_directory,
         expansion_policy=expansion_policy,
         expansion_bounds=expansion_bounds,
         binding_policy=binding_policy,
+        acquisition_policy=acquisition_policy,
         operator_store_bindings=operator_store_bindings,
     )
     if raw != replayed:

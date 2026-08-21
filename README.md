@@ -744,12 +744,15 @@ already frozen:
 ```sh
 python -m probability_lab audit-chess-candidate-master \
   --manifest /absolute/path/to/analysis-manifest.json \
-  --partition-spec /absolute/path/to/partition-spec.json
+  --partition-spec /absolute/path/to/partition-spec.json \
+  --checkpoint-directory /absolute/private/mode-0700/checkpoints
 ```
 
 The master command emits one compact canonical JSON line to stdout. It has no
 writer or `--write` option and shares a fresh in-process inventory only within
-that one call. See [`docs/candidate-master.md`](docs/candidate-master.md).
+that one call. It also reports fixed-month acquisition readiness from the same
+expansion/source-binding witnesses without collecting or writing. See
+[`docs/candidate-master.md`](docs/candidate-master.md).
 
 ## Deliberate non-goals
 

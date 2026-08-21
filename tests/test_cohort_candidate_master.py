@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from probability_lab import cohort_candidate_master as master
+from probability_lab import candidate_expansion_acquisition as acquisition_module
 from probability_lab import candidate_expansion_source_binding as binding_module
 from probability_lab.candidate_inventory import build_game_candidate_inventory
 from probability_lab.cohort_candidate_partition import CohortCandidatePartitionSpec
@@ -58,22 +59,31 @@ def _fingerprint(*, inode: int = 11, sha: str = "a" * 64):
     )
 
 
+def _checkpoints(root: Path) -> Path:
+    path = root / "master-checkpoints"
+    path.mkdir(mode=0o700, exist_ok=True)
+    path.chmod(0o700)
+    return path
+
+
 def _render_inventory(inventory, *, fingerprint=None) -> bytes:
     manifest = SimpleNamespace(manifest_id=MANIFEST_ID, players=())
     observed = _fingerprint() if fingerprint is None else fingerprint
-    with (
-        patch.object(master, "_validate_manifest"),
-        patch.object(master, "_fingerprint_sources", return_value=observed),
-        patch.object(
-            master,
-            "_rebuild_cohort_game_candidate_inventory",
-            return_value=inventory,
-        ),
-    ):
-        return master.render_cohort_candidate_master_dry_run_bytes(
-            manifest,
-            partition_spec=_spec(inventory),
-        )
+    with tempfile.TemporaryDirectory() as directory:
+        with (
+            patch.object(master, "_validate_manifest"),
+            patch.object(master, "_fingerprint_sources", return_value=observed),
+            patch.object(
+                master,
+                "_rebuild_cohort_game_candidate_inventory",
+                return_value=inventory,
+            ),
+        ):
+            return master.render_cohort_candidate_master_dry_run_bytes(
+                manifest,
+                partition_spec=_spec(inventory),
+                checkpoint_directory=_checkpoints(Path(directory).resolve()),
+            )
 
 
 class CohortCandidateMasterTests(unittest.TestCase):
@@ -93,6 +103,16 @@ class CohortCandidateMasterTests(unittest.TestCase):
                     manifest_id=MANIFEST_ID,
                 )
 
+            acquisition_plans = []
+            real_acquisition_replay = (
+                master._build_candidate_expansion_acquisition_plan_from_validated_sources
+            )
+
+            def acquisition_rebuild(*args, **kwargs):
+                plan = real_acquisition_replay(*args, **kwargs)
+                acquisition_plans.append(plan)
+                return plan
+
             with (
                 patch.object(master, "_validate_manifest"),
                 patch.object(master, "_fingerprint_sources", return_value=_fingerprint()),
@@ -101,16 +121,38 @@ class CohortCandidateMasterTests(unittest.TestCase):
                     "_rebuild_cohort_game_candidate_inventory",
                     side_effect=rebuild,
                 ) as source_replay,
+                patch.object(
+                    master,
+                    "_build_candidate_expansion_acquisition_plan_from_validated_sources",
+                    side_effect=acquisition_rebuild,
+                ) as acquisition_replay,
+                patch.object(
+                    acquisition_module,
+                    "build_candidate_expansion_source_binding_plan",
+                    side_effect=AssertionError(
+                        "master acquisition readiness must reuse the binding witness"
+                    ),
+                ),
                 RuntimeMetricsSession() as session,
             ):
                 raw = master.render_cohort_candidate_master_dry_run_bytes(
                     manifest,
                     partition_spec=_spec(seed),
+                    checkpoint_directory=_checkpoints(root),
                 )
 
             mapping = json.loads(raw)
             counts = _counts(session)
             self.assertEqual(1, source_replay.call_count)
+            self.assertEqual(1, acquisition_replay.call_count)
+            self.assertEqual(
+                acquisition_plans[0]._unchecked_plan_id,
+                mapping["acquisition_readiness"]["plan_id"],
+            )
+            self.assertEqual(
+                acquisition_plans[0]._unchecked_artifact_id,
+                mapping["acquisition_readiness"]["artifact_id"],
+            )
             self.assertEqual(1, counts["inventory_rebuilds"])
             self.assertEqual(1, counts["expansion_rebuilds"])
             self.assertEqual(1, counts["binding_rebuilds"])
@@ -121,6 +163,17 @@ class CohortCandidateMasterTests(unittest.TestCase):
             self.assertEqual(1, mapping["claim_boundary"]["candidate_inventory_builds"])
             self.assertEqual(0, mapping["claim_boundary"]["output_artifacts_written"])
             self.assertEqual(0, mapping["claim_boundary"]["network_requests"])
+            self.assertTrue(
+                mapping["claim_boundary"]["acquisition_readiness_replayed"]
+            )
+            self.assertEqual(
+                mapping["expansion"]["selected_unit_count"],
+                mapping["acquisition_readiness"]["selected_unit_count"],
+            )
+            self.assertEqual(
+                {"blocked_store_unbound": mapping["expansion"]["selected_unit_count"]},
+                mapping["acquisition_readiness"]["action_counts"],
+            )
             self.assertFalse((root / "master-result.json").exists())
             self.assertEqual(
                 mapping["result_id"],
@@ -155,6 +208,14 @@ class CohortCandidateMasterTests(unittest.TestCase):
             mappings[0]["partition"]["decision_id"],
             mappings[1]["partition"]["decision_id"],
         )
+        self.assertEqual(
+            mappings[0]["acquisition_readiness"]["plan_id"],
+            mappings[1]["acquisition_readiness"]["plan_id"],
+        )
+        self.assertNotEqual(
+            mappings[0]["acquisition_readiness"]["artifact_id"],
+            mappings[1]["acquisition_readiness"]["artifact_id"],
+        )
 
     def test_acquisition_order_is_byte_deterministic_and_no_cache_crosses_calls(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -180,10 +241,12 @@ class CohortCandidateMasterTests(unittest.TestCase):
                 first = master.render_cohort_candidate_master_dry_run_bytes(
                     manifest,
                     partition_spec=_spec(inventories[0]),
+                    checkpoint_directory=_checkpoints(root),
                 )
                 second = master.render_cohort_candidate_master_dry_run_bytes(
                     manifest,
                     partition_spec=_spec(inventories[1]),
+                    checkpoint_directory=_checkpoints(root),
                 )
 
         self.assertEqual(first, second)
@@ -204,6 +267,7 @@ class CohortCandidateMasterTests(unittest.TestCase):
         serialized = json.dumps(first, sort_keys=True)
         self.assertNotIn(str(root), serialized)
         self.assertNotIn("private-store.sqlite3", serialized)
+        self.assertNotIn("master-checkpoints", serialized)
         self.assertNotIn("https://www.chess.com/game/", serialized)
 
     def test_local_bundle_resolution_changes_result_not_master_decision(self) -> None:
@@ -259,6 +323,7 @@ class CohortCandidateMasterTests(unittest.TestCase):
                     master.render_cohort_candidate_master_dry_run_bytes(
                         manifest,
                         partition_spec=_spec(inventory),
+                        checkpoint_directory=_checkpoints(root),
                         operator_store_bindings=paths,
                     )
                 )
@@ -267,6 +332,7 @@ class CohortCandidateMasterTests(unittest.TestCase):
                     master.render_cohort_candidate_master_dry_run_bytes(
                         manifest,
                         partition_spec=_spec(inventory),
+                        checkpoint_directory=_checkpoints(root),
                         operator_store_bindings=paths,
                     )
                 )
@@ -275,6 +341,14 @@ class CohortCandidateMasterTests(unittest.TestCase):
         self.assertNotEqual(
             first["source_binding"]["plan_id"],
             second["source_binding"]["plan_id"],
+        )
+        self.assertEqual(
+            first["acquisition_readiness"]["plan_id"],
+            second["acquisition_readiness"]["plan_id"],
+        )
+        self.assertNotEqual(
+            first["acquisition_readiness"]["artifact_id"],
+            second["acquisition_readiness"]["artifact_id"],
         )
         self.assertNotEqual(first["result_id"], second["result_id"])
 
@@ -294,6 +368,7 @@ class CohortCandidateMasterTests(unittest.TestCase):
                 master.render_cohort_candidate_master_dry_run_bytes(
                     manifest,
                     partition_spec=forged_spec,
+                    checkpoint_directory=_checkpoints(root),
                 )
             with (
                 patch.object(master, "_validate_manifest"),
@@ -312,12 +387,48 @@ class CohortCandidateMasterTests(unittest.TestCase):
                 master.render_cohort_candidate_master_dry_run_bytes(
                     manifest,
                     partition_spec=_spec(inventory),
+                    checkpoint_directory=_checkpoints(root),
                 )
         with self.assertRaisesRegex(master.CohortCandidateMasterError, "typed"):
             master.render_cohort_candidate_master_dry_run_bytes(
                 object(),
                 partition_spec=object(),
+                checkpoint_directory=Path("/tmp"),
             )
+
+    def test_checkpoint_authority_preflight_runs_before_source_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            checkpoint_directory = root / "unsafe-checkpoints"
+            checkpoint_directory.mkdir(mode=0o755)
+            inventory = build_game_candidate_inventory(
+                _acquisitions(root / "fixture.sqlite3"),
+                manifest_id=MANIFEST_ID,
+            )
+            manifest = SimpleNamespace(manifest_id=MANIFEST_ID, players=())
+            with (
+                patch.object(master, "_validate_manifest"),
+                patch.object(
+                    master,
+                    "_fingerprint_sources",
+                    side_effect=AssertionError(
+                        "unsafe checkpoint authority must fail before source hashing"
+                    ),
+                ),
+                patch.object(
+                    master,
+                    "_rebuild_cohort_game_candidate_inventory",
+                    side_effect=AssertionError(
+                        "unsafe checkpoint authority must fail before inventory replay"
+                    ),
+                ),
+                self.assertRaises(master.CohortCandidateMasterError),
+            ):
+                master.render_cohort_candidate_master_dry_run_bytes(
+                    manifest,
+                    partition_spec=_spec(inventory),
+                    checkpoint_directory=checkpoint_directory,
+                )
 
     def test_byte_preflight_rejects_hostile_input_without_replay(self) -> None:
         hostile = (
@@ -342,6 +453,7 @@ class CohortCandidateMasterTests(unittest.TestCase):
                             raw,
                             object(),
                             partition_spec=object(),
+                            checkpoint_directory=object(),
                         )
 
     def test_canonical_bytes_must_equal_a_fresh_source_replay(self) -> None:
@@ -365,6 +477,7 @@ class CohortCandidateMasterTests(unittest.TestCase):
                 raw = master.render_cohort_candidate_master_dry_run_bytes(
                     manifest,
                     partition_spec=spec,
+                    checkpoint_directory=_checkpoints(root),
                 )
                 forged = json.loads(raw)
                 forged["result_id"] = (
@@ -379,6 +492,7 @@ class CohortCandidateMasterTests(unittest.TestCase):
                         forged_raw,
                         manifest,
                         partition_spec=spec,
+                        checkpoint_directory=_checkpoints(root),
                     )
 
     def test_direct_store_fingerprint_rejects_sidecars_symlinks_and_mutation(self) -> None:
@@ -490,36 +604,47 @@ class CohortCandidateMasterTests(unittest.TestCase):
 
     def test_file_entrypoint_loads_every_policy_before_one_render(self) -> None:
         paths = tuple(Path(f"/tmp/{name}.json") for name in (
-            "manifest", "partition", "expansion", "binding", "stores"
+            "manifest", "partition", "expansion", "binding", "acquisition", "stores"
         ))
-        manifest, spec, expansion, binding, stores = (object() for _ in range(5))
+        checkpoint_directory = Path("/tmp/master-checkpoints")
+        manifest, spec, expansion, binding, acquisition, stores = (
+            object() for _ in range(6)
+        )
         expected = b'{"result_id":"master"}\n'
         with (
+            patch.object(master, "_validate_checkpoint_directory") as validate_checkpoints,
             patch.object(master, "load_cohort_manifest", return_value=manifest) as load_manifest,
             patch.object(master, "load_cohort_candidate_partition_spec", return_value=spec) as load_spec,
             patch.object(master, "load_candidate_expansion_policy", return_value=expansion) as load_expansion,
             patch.object(master, "load_candidate_expansion_source_binding_policy", return_value=binding) as load_binding,
+            patch.object(master, "load_candidate_expansion_acquisition_policy", return_value=acquisition) as load_acquisition,
             patch.object(master, "load_candidate_expansion_operator_store_bindings", return_value=stores) as load_stores,
             patch.object(master, "render_cohort_candidate_master_dry_run_bytes", return_value=expected) as render,
         ):
             observed = master.render_cohort_candidate_master_dry_run_from_files(
                 paths[0],
                 partition_spec_path=paths[1],
+                checkpoint_directory=checkpoint_directory,
                 expansion_policy_path=paths[2],
                 binding_policy_path=paths[3],
-                operator_store_bindings_path=paths[4],
+                acquisition_policy_path=paths[4],
+                operator_store_bindings_path=paths[5],
             )
         self.assertEqual(expected, observed)
+        validate_checkpoints.assert_called_once_with(checkpoint_directory)
         load_manifest.assert_called_once_with(paths[0])
         load_spec.assert_called_once_with(paths[1])
         load_expansion.assert_called_once_with(paths[2])
         load_binding.assert_called_once_with(paths[3])
-        load_stores.assert_called_once_with(paths[4])
+        load_acquisition.assert_called_once_with(paths[4])
+        load_stores.assert_called_once_with(paths[5])
         render.assert_called_once_with(
             manifest,
             partition_spec=spec,
+            checkpoint_directory=checkpoint_directory,
             expansion_policy=expansion,
             binding_policy=binding,
+            acquisition_policy=acquisition,
             operator_store_bindings=stores,
         )
 

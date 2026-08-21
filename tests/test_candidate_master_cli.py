@@ -13,7 +13,8 @@ class CandidateMasterCliTests(unittest.TestCase):
     def test_required_inputs_emit_exact_master_bytes_and_no_write_option(self) -> None:
         manifest = Path("/tmp/master-manifest.json")
         spec = Path("/tmp/master-partition.json")
-        raw = b'{"result_id":"chess-candidate-master-dry-run-v1:' + b"a" * 64 + b'"}\n'
+        checkpoints = Path("/tmp/master-checkpoints")
+        raw = b'{"result_id":"chess-candidate-master-dry-run-v2:' + b"a" * 64 + b'"}\n'
         stdout = io.StringIO()
         with (
             patch.object(
@@ -30,6 +31,8 @@ class CandidateMasterCliTests(unittest.TestCase):
                     str(manifest),
                     "--partition-spec",
                     str(spec),
+                    "--checkpoint-directory",
+                    str(checkpoints),
                 ]
             )
         self.assertEqual(0, status)
@@ -37,8 +40,10 @@ class CandidateMasterCliTests(unittest.TestCase):
         render.assert_called_once_with(
             manifest,
             partition_spec_path=spec,
+            checkpoint_directory=checkpoints,
             expansion_policy_path=None,
             binding_policy_path=None,
+            acquisition_policy_path=None,
             operator_store_bindings_path=None,
         )
         with contextlib.redirect_stderr(io.StringIO()):
@@ -50,6 +55,8 @@ class CandidateMasterCliTests(unittest.TestCase):
                         str(manifest),
                         "--partition-spec",
                         str(spec),
+                        "--checkpoint-directory",
+                        str(checkpoints),
                         "--write",
                     ]
                 )
@@ -62,6 +69,7 @@ class CandidateMasterCliTests(unittest.TestCase):
                 "partition",
                 "expansion",
                 "binding",
+                "acquisition",
                 "stores",
             )
         }
@@ -78,10 +86,14 @@ class CandidateMasterCliTests(unittest.TestCase):
                         str(paths["manifest"]),
                         "--partition-spec",
                         str(paths["partition"]),
+                        "--checkpoint-directory",
+                        "/tmp/master-checkpoints",
                         "--expansion-policy",
                         str(paths["expansion"]),
                         "--binding-policy",
                         str(paths["binding"]),
+                        "--acquisition-policy",
+                        str(paths["acquisition"]),
                         "--store-bindings",
                         str(paths["stores"]),
                     ]
@@ -90,8 +102,10 @@ class CandidateMasterCliTests(unittest.TestCase):
         render.assert_called_once_with(
             paths["manifest"],
             partition_spec_path=paths["partition"],
+            checkpoint_directory=Path("/tmp/master-checkpoints"),
             expansion_policy_path=paths["expansion"],
             binding_policy_path=paths["binding"],
+            acquisition_policy_path=paths["acquisition"],
             operator_store_bindings_path=paths["stores"],
         )
 
@@ -108,10 +122,23 @@ class CandidateMasterCliTests(unittest.TestCase):
                     "/tmp/manifest.json",
                     "--partition-spec",
                     "/tmp/partition.json",
+                    "--checkpoint-directory",
+                    "/tmp/master-checkpoints",
                 ]
                 args[args.index(option) + 1] = "relative.json"
                 with self.subTest(option=option):
                     self.assertEqual(2, cli.main(args))
+
+            args = [
+                "audit-chess-candidate-master",
+                "--manifest",
+                "/tmp/manifest.json",
+                "--partition-spec",
+                "/tmp/partition.json",
+                "--checkpoint-directory",
+                "relative-checkpoints",
+            ]
+            self.assertEqual(2, cli.main(args))
 
 
 if __name__ == "__main__":

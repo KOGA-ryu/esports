@@ -567,7 +567,14 @@ class CandidateExpansionAcquisitionPlan:
                 "acquisition store destination parent identity changed"
             )
 
-    def _decision_mapping(self) -> dict[str, object]:
+    def _decision_mapping_from_source_plan_id(
+        self,
+        source_expansion_plan_id: str,
+    ) -> dict[str, object]:
+        _identity(
+            source_expansion_plan_id,
+            "acquisition source expansion plan ID",
+        )
         return {
             "binding_policy_id": self.binding_policy.policy_id,
             "policy_id": self.policy.policy_id,
@@ -578,8 +585,13 @@ class CandidateExpansionAcquisitionPlan:
                 }
                 for item in self.actions
             ],
-            "source_expansion_plan_id": self.source_plan._unchecked_plan_id,
+            "source_expansion_plan_id": source_expansion_plan_id,
         }
+
+    def _decision_mapping(self) -> dict[str, object]:
+        return self._decision_mapping_from_source_plan_id(
+            self.source_plan._unchecked_plan_id
+        )
 
     @property
     def _unchecked_plan_id(self) -> str:
@@ -588,10 +600,16 @@ class CandidateExpansionAcquisitionPlan:
             self._decision_mapping(),
         )
 
-    def _content_mapping(self) -> dict[str, object]:
+    def _content_mapping_from_validated_source_ids(
+        self,
+        *,
+        binding_artifact_id: str,
+        source_expansion_plan_id: str,
+    ) -> dict[str, object]:
+        _identity(binding_artifact_id, "acquisition binding artifact ID")
         return {
             "actions": [item._unchecked_mapping() for item in self.actions],
-            "binding_artifact_id": self.binding_plan._unchecked_artifact_id,
+            "binding_artifact_id": binding_artifact_id,
             "claim_boundary": {
                 "automatic_bundle_selection": False,
                 "cohort_source_intent_emitted": False,
@@ -601,8 +619,16 @@ class CandidateExpansionAcquisitionPlan:
                 "latest_month_request_used": False,
                 "source_store_writes_claimed": False,
             },
-            **self._decision_mapping(),
+            **self._decision_mapping_from_source_plan_id(
+                source_expansion_plan_id
+            ),
         }
+
+    def _content_mapping(self) -> dict[str, object]:
+        return self._content_mapping_from_validated_source_ids(
+            binding_artifact_id=self.binding_plan._unchecked_artifact_id,
+            source_expansion_plan_id=self.source_plan._unchecked_plan_id,
+        )
 
     @property
     def _unchecked_artifact_id(self) -> str:
@@ -925,6 +951,8 @@ def _plan_decision_id(
     source_plan: CandidateExpansionPlan,
     binding_policy: CandidateExpansionSourceBindingPolicy,
     policy: CandidateExpansionAcquisitionPolicy,
+    *,
+    source_expansion_plan_id: str | None = None,
 ) -> str:
     selected = tuple(
         sorted(
@@ -947,7 +975,14 @@ def _plan_decision_id(
                 }
                 for player, month in selected
             ],
-            "source_expansion_plan_id": source_plan._unchecked_plan_id,
+            "source_expansion_plan_id": (
+                source_plan._unchecked_plan_id
+                if source_expansion_plan_id is None
+                else _identity(
+                    source_expansion_plan_id,
+                    "acquisition source expansion plan ID",
+                )
+            ),
         },
     )
 
@@ -1240,6 +1275,148 @@ def _action_from_binding(
     )
 
 
+def _derive_candidate_expansion_acquisition_plan_from_validated_sources(
+    source_plan: CandidateExpansionPlan,
+    binding_plan: CandidateExpansionSourceBindingPlan,
+    *,
+    binding_policy: CandidateExpansionSourceBindingPolicy,
+    policy: CandidateExpansionAcquisitionPolicy,
+    bindings: tuple[tuple[str, Path], ...],
+    store_parent_identities: tuple[tuple[str, _DirectoryAuthority], ...],
+    checkpoint_directory: Path,
+    source_expansion_plan_id: str | None = None,
+) -> CandidateExpansionAcquisitionPlan:
+    if not isinstance(source_plan, CandidateExpansionPlan):
+        raise CandidateExpansionAcquisitionError(
+            "acquisition source plan must be typed"
+        )
+    if not isinstance(binding_policy, CandidateExpansionSourceBindingPolicy):
+        raise CandidateExpansionAcquisitionError(
+            "acquisition binding policy must be typed"
+        )
+    if not isinstance(policy, CandidateExpansionAcquisitionPolicy):
+        raise CandidateExpansionAcquisitionError(
+            "acquisition policy must be typed"
+        )
+    if not isinstance(binding_plan, CandidateExpansionSourceBindingPlan):
+        raise CandidateExpansionAcquisitionError(
+            "acquisition binding plan must be typed"
+        )
+    binding_policy.__post_init__()
+    policy.__post_init__()
+    try:
+        binding_plan.__post_init__()
+    except CandidateExpansionSourceBindingError as exc:
+        raise CandidateExpansionAcquisitionError(
+            "acquisition binding witness is structurally forged"
+        ) from exc
+    if (
+        binding_plan.source_plan is not source_plan
+        or binding_plan.policy != binding_policy
+    ):
+        raise CandidateExpansionAcquisitionError(
+            "acquisition binding witness is detached from its validated source"
+        )
+    expected_existing = _existing_store_bindings(bindings)
+    retained_existing = {
+        item.player_id: item.path
+        for item in binding_plan._operator_store_bindings
+    }
+    if retained_existing != expected_existing:
+        raise CandidateExpansionAcquisitionError(
+            "acquisition binding witness differs from its operator stores"
+        )
+    if len(binding_plan.units) > policy.bounds.max_units:
+        raise CandidateExpansionAcquisitionError(
+            "acquisition units exceed policy preflight"
+        )
+    if len(binding_plan.units) * 2 > policy.bounds.max_total_requests:
+        raise CandidateExpansionAcquisitionError(
+            "acquisition requests exceed policy preflight"
+        )
+    directory, checkpoint_directory_identity = _validate_checkpoint_directory(
+        checkpoint_directory
+    )
+    destination_states = {
+        player: _store_destination_state(path)
+        for player, path in bindings
+    }
+    acquisition_plan_id = _plan_decision_id(
+        source_plan,
+        binding_policy,
+        policy,
+        source_expansion_plan_id=source_expansion_plan_id,
+    )
+    actions = tuple(
+        _action_from_binding(
+            unit,
+            acquisition_plan_id=acquisition_plan_id,
+            checkpoint_directory=directory,
+            bounds=policy.bounds,
+            destination_state=destination_states.get(unit.player_id),
+        )
+        for unit in binding_plan.units
+    )
+    plan = CandidateExpansionAcquisitionPlan(
+        source_plan=source_plan,
+        binding_policy=binding_policy,
+        policy=policy,
+        binding_plan=binding_plan,
+        actions=actions,
+        _operator_store_bindings=bindings,
+        _operator_store_parent_identities=store_parent_identities,
+        _checkpoint_directory=directory,
+        _checkpoint_directory_identity=checkpoint_directory_identity,
+    )
+    compared_plan_id = semantic_id(
+        CANDIDATE_EXPANSION_ACQUISITION_PLAN_VERSION,
+        (
+            plan._decision_mapping()
+            if source_expansion_plan_id is None
+            else plan._decision_mapping_from_source_plan_id(
+                source_expansion_plan_id
+            )
+        ),
+    )
+    if compared_plan_id != acquisition_plan_id:
+        raise CandidateExpansionAcquisitionError(
+            "acquisition decision identity is inconsistent"
+        )
+    return plan
+
+
+def _build_candidate_expansion_acquisition_plan_from_validated_sources(
+    source_plan: CandidateExpansionPlan,
+    binding_plan: CandidateExpansionSourceBindingPlan,
+    *,
+    binding_policy: CandidateExpansionSourceBindingPolicy,
+    policy: CandidateExpansionAcquisitionPolicy,
+    operator_store_bindings: Mapping[str, Path] | None,
+    checkpoint_directory: Path,
+    source_expansion_plan_id: str | None = None,
+) -> CandidateExpansionAcquisitionPlan:
+    """Derive readiness from fresh lexical expansion/binding witnesses.
+
+    This private seam intentionally skips their expensive public source replay.
+    It still validates local destination authority and checkpoint bytes, and it
+    requires the exact attached binding object produced for ``source_plan``.
+    """
+
+    bindings, store_parent_identities = _normalize_operator_bindings(
+        source_plan, operator_store_bindings
+    )
+    return _derive_candidate_expansion_acquisition_plan_from_validated_sources(
+        source_plan,
+        binding_plan,
+        binding_policy=binding_policy,
+        policy=policy,
+        bindings=bindings,
+        store_parent_identities=store_parent_identities,
+        checkpoint_directory=checkpoint_directory,
+        source_expansion_plan_id=source_expansion_plan_id,
+    )
+
+
 def _build_candidate_expansion_acquisition_plan(
     source_plan: CandidateExpansionPlan,
     *,
@@ -1275,50 +1452,15 @@ def _build_candidate_expansion_acquisition_plan(
         raise CandidateExpansionAcquisitionError(
             "acquisition source/binding replay failed"
         ) from exc
-    if len(binding_plan.units) > policy.bounds.max_units:
-        raise CandidateExpansionAcquisitionError(
-            "acquisition units exceed policy preflight"
-        )
-    if len(binding_plan.units) * 2 > policy.bounds.max_total_requests:
-        raise CandidateExpansionAcquisitionError(
-            "acquisition requests exceed policy preflight"
-        )
-    directory, checkpoint_directory_identity = _validate_checkpoint_directory(
-        checkpoint_directory
-    )
-    destination_states = {
-        player: _store_destination_state(path)
-        for player, path in bindings
-    }
-    acquisition_plan_id = _plan_decision_id(
-        source_plan, binding_policy, policy
-    )
-    actions = tuple(
-        _action_from_binding(
-            unit,
-            acquisition_plan_id=acquisition_plan_id,
-            checkpoint_directory=directory,
-            bounds=policy.bounds,
-            destination_state=destination_states.get(unit.player_id),
-        )
-        for unit in binding_plan.units
-    )
-    plan = CandidateExpansionAcquisitionPlan(
-        source_plan=source_plan,
+    return _derive_candidate_expansion_acquisition_plan_from_validated_sources(
+        source_plan,
+        binding_plan,
         binding_policy=binding_policy,
         policy=policy,
-        binding_plan=binding_plan,
-        actions=actions,
-        _operator_store_bindings=bindings,
-        _operator_store_parent_identities=store_parent_identities,
-        _checkpoint_directory=directory,
-        _checkpoint_directory_identity=checkpoint_directory_identity,
+        bindings=bindings,
+        store_parent_identities=store_parent_identities,
+        checkpoint_directory=checkpoint_directory,
     )
-    if plan._unchecked_plan_id != acquisition_plan_id:
-        raise CandidateExpansionAcquisitionError(
-            "acquisition decision identity is inconsistent"
-        )
-    return plan
 
 
 def plan_candidate_expansion_acquisition(

@@ -110,6 +110,12 @@ Public result modes are current-state claims only:
 - `source-checkpoints-verified-after-explicit-request`; or
 - `source-checkpoint-progress-blocked-after-explicit-request`.
 
+The planning master can project the same current-state readiness as a compact
+aggregate by reusing its freshly built expansion and source-binding witnesses.
+That route accepts existing evidence bindings only, performs no collection or
+write, and deliberately has no permission flags. Absent writable-destination
+planning remains here in the dedicated acquisition command.
+
 The result explicitly declines historical network/source-write claims and
 external manifest/store-origin authentication. Every public plan/result
 mapping or ID reruns candidate, expansion, binding, source-inventory, and

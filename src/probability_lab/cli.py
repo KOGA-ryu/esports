@@ -832,6 +832,10 @@ def _audit_chess_candidate_master(args: argparse.Namespace) -> int:
     raw = render_cohort_candidate_master_dry_run_from_files(
         _absolute_path(args.manifest, "--manifest"),
         partition_spec_path=_absolute_path(args.partition_spec, "--partition-spec"),
+        checkpoint_directory=_absolute_path(
+            args.checkpoint_directory,
+            "--checkpoint-directory",
+        ),
         expansion_policy_path=(
             None
             if args.expansion_policy is None
@@ -841,6 +845,11 @@ def _audit_chess_candidate_master(args: argparse.Namespace) -> int:
             None
             if args.binding_policy is None
             else _absolute_path(args.binding_policy, "--binding-policy")
+        ),
+        acquisition_policy_path=(
+            None
+            if args.acquisition_policy is None
+            else _absolute_path(args.acquisition_policy, "--acquisition-policy")
         ),
         operator_store_bindings_path=(
             None
@@ -2324,7 +2333,8 @@ def build_parser() -> argparse.ArgumentParser:
         "audit-chess-candidate-master",
         help=(
             "replay the frozen inventory once and emit the expansion, source-binding, "
-            "partition, and dependence dry audit without writing or executing"
+            "acquisition-readiness, partition, and dependence dry audit without "
+            "writing or executing"
         ),
     )
     candidate_master_parser.add_argument(
@@ -2340,6 +2350,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="absolute canonical direct mode-0600 partition spec JSON",
     )
     candidate_master_parser.add_argument(
+        "--checkpoint-directory",
+        type=Path,
+        required=True,
+        help="absolute canonical private mode-0700 acquisition checkpoint directory",
+    )
+    candidate_master_parser.add_argument(
         "--expansion-policy",
         type=Path,
         help="optional absolute canonical direct mode-0600 expansion policy JSON",
@@ -2348,6 +2364,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--binding-policy",
         type=Path,
         help="optional absolute canonical direct mode-0600 source-binding policy JSON",
+    )
+    candidate_master_parser.add_argument(
+        "--acquisition-policy",
+        type=Path,
+        help="optional absolute canonical direct mode-0600 acquisition policy JSON",
     )
     candidate_master_parser.add_argument(
         "--store-bindings",

@@ -2,7 +2,7 @@
 
 `cohort_candidate_master` is the atomic, dry orchestration boundary for the
 game-candidate planning DAG. It rebuilds the frozen game inventory once, then
-uses that fresh in-process result for both branches:
+uses that fresh in-process result across the planning branches:
 
 ```text
 frozen manifest + direct stores
@@ -12,6 +12,8 @@ frozen manifest + direct stores
  expansion plan     retrospective partition
        |                    |
  source binding       dependence audit
+       |
+ acquisition readiness
           \           /
         compact master result
 ```
@@ -20,6 +22,11 @@ This removes repeated manifest/store reconstruction between independently
 invoked cohort commands. It does not weaken any standalone public contract:
 inventory, expansion, binding, partition, and dependence APIs still perform
 their normal complete replay when called directly.
+
+The acquisition-readiness branch consumes the exact expansion and source-
+binding objects built in that call. It derives readiness once without invoking
+the standalone public expansion or binding builders again; inexpensive path and
+directory authority checks are repeated at their trust boundaries.
 
 ## One-call witness boundary
 
@@ -65,6 +72,7 @@ change the master decision, expansion plan, or neutral partition decision. The
 result always states that:
 
 - acquisition and automation were not executed;
+- acquisition readiness is a present-state audit, not permission to collect;
 - network requests, engine processes, database writes, and output writes are
   zero;
 - no training rows, fitting, calibration, scoring, or holdout evaluation ran;
@@ -80,12 +88,16 @@ their own canonical, direct mode-0600 contracts.
 python -m probability_lab audit-chess-candidate-master \
   --manifest /absolute/path/to/analysis-manifest.json \
   --partition-spec /absolute/path/to/partition-spec.json \
+  --checkpoint-directory /absolute/private/mode-0700/checkpoints \
   --expansion-policy /absolute/path/to/expansion-policy.json \
   --binding-policy /absolute/path/to/source-binding-policy.json \
+  --acquisition-policy /absolute/path/to/acquisition-policy.json \
   --store-bindings /absolute/path/to/private-store-bindings.json
 ```
 
-Only `--manifest` and `--partition-spec` are required. The other arguments use
-the already-defined default planning policies or leave local source bindings
-unbound. There is deliberately no `--write` flag: stdout is the only output,
-and callers decide whether to retain it outside this boundary.
+`--manifest`, `--partition-spec`, and an existing private mode-0700
+`--checkpoint-directory` are required. The policy arguments use the already-
+defined defaults when omitted. `--store-bindings` names existing local evidence
+only; it is not writable-destination authority. Absent destination planning and
+live collection remain confined to the separate permission-gated acquisition
+command. There is deliberately no `--write` flag: stdout is the only output.
