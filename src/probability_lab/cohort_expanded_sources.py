@@ -9,7 +9,8 @@ starting an engine or writing any source or output artifact.
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import json
 import math
@@ -17,7 +18,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-from typing import Final, Mapping
+from typing import Final, Iterator, Mapping
 
 from probability_lab.canonical import canonical_json, semantic_id
 from probability_lab.candidate_expansion_source_binding import (
@@ -465,6 +466,95 @@ class ExpandedCohortSourceContract:
         return witness._unchecked_public_mapping()
 
 
+@dataclass(frozen=True, slots=True)
+class _FreshExpandedSourceContractWitness:
+    """Private one-use identity proof for a just-derived source contract."""
+
+    contract: ExpandedCohortSourceContract
+    contract_id: str
+    base_manifest: CohortManifest
+    binding_plan: CandidateExpansionSourceBindingPlan
+
+    def __post_init__(self) -> None:
+        if type(self.contract) is not ExpandedCohortSourceContract:
+            raise ExpandedCohortError("fresh expanded contract is not exact")
+        if (
+            self.contract.base_manifest is not self.base_manifest
+            or self.contract.binding_plan is not self.binding_plan
+            or self.contract._unchecked_contract_id != self.contract_id
+        ):
+            raise ExpandedCohortError(
+                "fresh expanded contract source identities disagree"
+            )
+
+
+_FRESH_EXPANDED_SOURCE_CONTRACT_CAPTURE: ContextVar[
+    list[_FreshExpandedSourceContractWitness] | None
+] = ContextVar("fresh_expanded_source_contract_capture", default=None)
+
+
+@contextmanager
+def _capture_built_expanded_source_contract_witnesses() -> Iterator[
+    list[_FreshExpandedSourceContractWitness]
+]:
+    """Capture exact contracts only inside one private lexical call stack."""
+
+    captured: list[_FreshExpandedSourceContractWitness] = []
+    token = _FRESH_EXPANDED_SOURCE_CONTRACT_CAPTURE.set(captured)
+    try:
+        yield captured
+    finally:
+        _FRESH_EXPANDED_SOURCE_CONTRACT_CAPTURE.reset(token)
+
+
+def _record_fresh_expanded_source_contract(
+    contract: ExpandedCohortSourceContract,
+) -> None:
+    captured = _FRESH_EXPANDED_SOURCE_CONTRACT_CAPTURE.get()
+    if captured is None:
+        return
+    captured.append(
+        _FreshExpandedSourceContractWitness(
+            contract=contract,
+            contract_id=contract._unchecked_contract_id,
+            base_manifest=contract.base_manifest,
+            binding_plan=contract.binding_plan,
+        )
+    )
+
+
+def _consume_fresh_expanded_source_contract(
+    contract: ExpandedCohortSourceContract,
+) -> bool:
+    captured = _FRESH_EXPANDED_SOURCE_CONTRACT_CAPTURE.get()
+    if captured is None or any(
+        not isinstance(item, _FreshExpandedSourceContractWitness)
+        for item in captured
+    ):
+        return False
+    try:
+        matching = tuple(
+            (index, witness)
+            for index, witness in enumerate(captured)
+            if witness.contract is contract
+        )
+    except AttributeError:
+        return False
+    if len(matching) > 1:
+        raise ExpandedCohortError(
+            "fresh expanded contract emitted multiple lexical witnesses"
+        )
+    if not matching:
+        return False
+    index, witness = matching[0]
+    del captured[index]
+    try:
+        witness.__post_init__()
+    except (AttributeError, DomainValidationError, TypeError, ValueError):
+        return False
+    return True
+
+
 def _cohort_source_from_bundle(bundle: TrustedChessComMonthBundle) -> CohortSource:
     return CohortSource(
         year=bundle.year,
@@ -555,13 +645,19 @@ def _require_candidate_inventory_base_scope(
                 )
 
 
-def build_expanded_cohort_source_contract(
+def _build_expanded_cohort_source_contract_from_validated_binding(
     base_manifest: CohortManifest,
     binding_plan: CandidateExpansionSourceBindingPlan,
     *,
     bounds: ExpandedCohortBounds = ExpandedCohortBounds(),
 ) -> ExpandedCohortSourceContract:
-    """Replay and merge base plus exact-selected sources without writing."""
+    """Merge one same-call validated binding without a second local replay.
+
+    This private seam does not make the returned DTO publicly trustworthy:
+    every ordinary public ID, mapping, renderer, and readiness call still
+    performs complete replay. It exists only for an immediate lexical handoff
+    from the frozen-input cohort builder.
+    """
 
     if not isinstance(base_manifest, CohortManifest):
         raise ExpandedCohortError("base manifest must be CohortManifest")
@@ -572,9 +668,8 @@ def build_expanded_cohort_source_contract(
     bounds.__post_init__()
     try:
         build_cohort_plan(base_manifest)
-        validate_candidate_expansion_source_binding_plan(binding_plan)
-    except (CohortError, CandidateExpansionSourceBindingError, DomainValidationError) as exc:
-        raise ExpandedCohortError("expanded source replay failed") from exc
+    except (CohortError, DomainValidationError) as exc:
+        raise ExpandedCohortError("expanded base-manifest replay failed") from exc
     _require_candidate_inventory_base_scope(base_manifest, binding_plan)
     if any(
         item.local_resolution_status != "exact_bundle_selected"
@@ -653,7 +748,34 @@ def build_expanded_cohort_source_contract(
     ).encode("utf-8")
     if len(raw) > bounds.max_artifact_bytes:
         raise ExpandedCohortError("expanded source contract exceeds its byte bound")
+    _record_fresh_expanded_source_contract(contract)
     return contract
+
+
+def build_expanded_cohort_source_contract(
+    base_manifest: CohortManifest,
+    binding_plan: CandidateExpansionSourceBindingPlan,
+    *,
+    bounds: ExpandedCohortBounds = ExpandedCohortBounds(),
+) -> ExpandedCohortSourceContract:
+    """Replay and merge base plus exact-selected sources without writing."""
+
+    if not isinstance(base_manifest, CohortManifest):
+        raise ExpandedCohortError("base manifest must be CohortManifest")
+    if not isinstance(binding_plan, CandidateExpansionSourceBindingPlan):
+        raise ExpandedCohortError("binding plan must be typed")
+    if not isinstance(bounds, ExpandedCohortBounds):
+        raise ExpandedCohortError("expanded bounds must be typed")
+    bounds.__post_init__()
+    try:
+        validate_candidate_expansion_source_binding_plan(binding_plan)
+    except (CandidateExpansionSourceBindingError, DomainValidationError) as exc:
+        raise ExpandedCohortError("expanded source replay failed") from exc
+    return _build_expanded_cohort_source_contract_from_validated_binding(
+        base_manifest,
+        binding_plan,
+        bounds=bounds,
+    )
 
 
 def validate_expanded_cohort_source_contract(
@@ -1275,7 +1397,11 @@ def build_expanded_cohort_analysis_readiness(
 ) -> ExpandedCohortAnalysisReadiness:
     """Audit current persisted/derived coverage without executing any writer."""
 
-    contract = validate_expanded_cohort_source_contract(source_contract)
+    contract = (
+        source_contract
+        if _consume_fresh_expanded_source_contract(source_contract)
+        else validate_expanded_cohort_source_contract(source_contract)
+    )
     source_plans: dict[tuple[str, str, str], object] = {}
     blocked_source_ids: set[str] = set()
     for source_player in contract.players:

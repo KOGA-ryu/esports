@@ -8,11 +8,13 @@ turns an unresolved historical month into a live ``latest`` request.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 import re
-from typing import Mapping
+from typing import Iterator, Mapping
 
 from probability_lab.canonical import canonical_json, semantic_id
 from probability_lab.candidate_expansion import (
@@ -27,7 +29,7 @@ from probability_lab.candidate_expansion_source_binding import (
     CandidateExpansionSourceBindingPlan,
     CandidateExpansionSourceBindingPolicy,
     CandidateExpansionSourceBindingResult,
-    build_candidate_expansion_source_binding,
+    _build_candidate_expansion_source_binding_plan_from_validated_source,
     validate_candidate_expansion_source_binding_result,
     validate_candidate_expansion_source_binding_plan_file_receipt,
     write_candidate_expansion_source_binding_plan,
@@ -304,6 +306,108 @@ class CohortCandidateExpansionSourceBindingResult:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _FreshCohortSourceBindingWitness:
+    """Private one-use proof of a normally constructed, replayed result."""
+
+    result: CohortCandidateExpansionSourceBindingResult
+    binding_plan: CandidateExpansionSourceBindingPlan
+
+    def __post_init__(self) -> None:
+        if type(self.result) is not CohortCandidateExpansionSourceBindingResult:
+            raise CohortCandidateExpansionSourceBindingError(
+                "fresh source-binding witness result is not exact"
+            )
+        if (
+            not isinstance(self.binding_plan, CandidateExpansionSourceBindingPlan)
+            or self.binding_plan is not self.result.binding_result.plan
+        ):
+            raise CohortCandidateExpansionSourceBindingError(
+                "fresh source-binding witness plan identity disagrees"
+            )
+        if (
+            self.result.expansion_plan is not self.binding_plan.source_plan
+            or self.result.binding_policy != self.binding_plan.policy
+            or self.result.inventory is not self.result.expansion_plan.source_inventory
+        ):
+            raise CohortCandidateExpansionSourceBindingError(
+                "fresh source-binding witness source identities disagree"
+            )
+
+
+_FRESH_COHORT_SOURCE_BINDING_CAPTURE: ContextVar[
+    list[_FreshCohortSourceBindingWitness] | None
+] = ContextVar("fresh_cohort_source_binding_capture", default=None)
+
+
+@contextmanager
+def _capture_built_cohort_candidate_expansion_source_binding_witnesses() -> Iterator[
+    list[_FreshCohortSourceBindingWitness]
+]:
+    """Capture only results built inside one private lexical call stack."""
+
+    captured: list[_FreshCohortSourceBindingWitness] = []
+    token = _FRESH_COHORT_SOURCE_BINDING_CAPTURE.set(captured)
+    try:
+        yield captured
+    finally:
+        _FRESH_COHORT_SOURCE_BINDING_CAPTURE.reset(token)
+
+
+def _record_fresh_cohort_source_binding(
+    result: CohortCandidateExpansionSourceBindingResult,
+) -> None:
+    captured = _FRESH_COHORT_SOURCE_BINDING_CAPTURE.get()
+    if captured is None:
+        return
+    plan = result.binding_result.plan
+    captured.append(
+        _FreshCohortSourceBindingWitness(
+            result=result,
+            binding_plan=plan,
+        )
+    )
+
+
+def _consume_fresh_cohort_source_binding(
+    result: CohortCandidateExpansionSourceBindingResult,
+) -> CandidateExpansionSourceBindingPlan | None:
+    """Consume one exact witness or require the caller to use public replay."""
+
+    captured = _FRESH_COHORT_SOURCE_BINDING_CAPTURE.get()
+    if captured is None or not all(
+        isinstance(item, _FreshCohortSourceBindingWitness) for item in captured
+    ):
+        return None
+    try:
+        matching = tuple(
+            (index, witness)
+            for index, witness in enumerate(captured)
+            if witness.result is result
+        )
+    except AttributeError:
+        return None
+    if len(matching) > 1:
+        raise CohortCandidateExpansionSourceBindingError(
+            "fresh source-binding result emitted multiple lexical witnesses"
+        )
+    if not matching:
+        return None
+    index, witness = matching[0]
+    del captured[index]
+    try:
+        witness.__post_init__()
+    except (
+        AttributeError,
+        CohortCandidateExpansionSourceBindingError,
+        CandidateExpansionSourceBindingError,
+        TypeError,
+        ValueError,
+    ):
+        return None
+    return witness.binding_plan
+
+
 def _planned_receipt(
     path: Path,
     raw: bytes,
@@ -355,10 +459,12 @@ def build_cohort_candidate_expansion_source_binding(
             policy=expansion_policy,
             bounds=expansion_bounds,
         )
-        binding = build_candidate_expansion_source_binding(
-            expansion_plan,
-            policy=binding_policy,
-            operator_store_bindings=operator_store_bindings,
+        binding = CandidateExpansionSourceBindingResult(
+            _build_candidate_expansion_source_binding_plan_from_validated_source(
+                expansion_plan,
+                policy=binding_policy,
+                operator_store_bindings=operator_store_bindings,
+            )
         )
     except (CandidateExpansionError, CandidateExpansionSourceBindingError, DomainValidationError) as exc:
         raise CohortCandidateExpansionSourceBindingError(
@@ -380,7 +486,7 @@ def build_cohort_candidate_expansion_source_binding(
         receipt = _completed_receipt(
             write_candidate_expansion_source_binding_plan(output_path, binding.plan)
         )
-    return CohortCandidateExpansionSourceBindingResult(
+    result = CohortCandidateExpansionSourceBindingResult(
         manifest_id=manifest.manifest_id,
         inventory=inventory,
         expansion_policy=expansion_policy,
@@ -390,6 +496,8 @@ def build_cohort_candidate_expansion_source_binding(
         file_receipt=receipt,
         write_output=write_output,
     )
+    _record_fresh_cohort_source_binding(result)
+    return result
 
 
 def build_cohort_candidate_expansion_source_binding_from_file(

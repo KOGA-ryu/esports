@@ -15,6 +15,7 @@ from probability_lab.candidate_expansion import (
     CandidateExpansionPolicy,
     DEFAULT_CANDIDATE_EXPANSION_POLICY,
     _ExpansionPlanWriteOutcome,
+    _build_candidate_expansion_plan_from_validated_inventory,
     build_candidate_expansion_plan,
     load_candidate_expansion_policy,
     validate_candidate_expansion_plan,
@@ -22,7 +23,10 @@ from probability_lab.candidate_expansion import (
     validate_expansion_plan_file_receipt,
     write_candidate_expansion_plan,
 )
-from probability_lab.candidate_inventory import GameCandidateInventory
+from probability_lab.candidate_inventory import (
+    GameCandidateInventory,
+    _capture_built_inventory_witnesses,
+)
 from probability_lab.cohort import CohortManifest, load_cohort_manifest
 from probability_lab.cohort_candidate_inventory import (
     _rebuild_cohort_game_candidate_inventory,
@@ -320,10 +324,27 @@ def _rebuild_cohort_candidate_expansion(
     policy: CandidateExpansionPolicy,
     bounds: CandidateExpansionBounds,
 ) -> tuple[GameCandidateInventory, CandidateExpansionPlan]:
-    """Build inventory and plan without an unobserved wrapper-result replay."""
+    """Build inventory and plan while consuming only same-call source work.
 
-    inventory = _rebuild_cohort_game_candidate_inventory(manifest)
-    return inventory, build_candidate_expansion_plan(
+    The cohort inventory builder already completes the expensive manifest/store
+    replay.  Its lexical witness authorizes exactly this private downstream
+    derivation.  A test double or any other builder that emits no exact witness
+    falls back to the public complete inventory replay.
+    """
+
+    with _capture_built_inventory_witnesses() as captured:
+        inventory = _rebuild_cohort_game_candidate_inventory(manifest)
+    matching = tuple(item for item in captured if item.inventory is inventory)
+    if len(matching) > 1:
+        raise CohortCandidateExpansionError(
+            "cohort inventory rebuild emitted multiple lexical witnesses"
+        )
+    builder = (
+        _build_candidate_expansion_plan_from_validated_inventory
+        if matching
+        else build_candidate_expansion_plan
+    )
+    return inventory, builder(
         inventory,
         policy=policy,
         bounds=bounds,

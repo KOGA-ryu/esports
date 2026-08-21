@@ -49,6 +49,42 @@ def _result(root: Path):
 
 
 class CohortCandidateExpansionSourceBindingTests(unittest.TestCase):
+    def test_fresh_result_witness_is_identity_bound_single_use_and_poison_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            baseline = _result(root)
+            manifest = SimpleNamespace(
+                manifest_id=MANIFEST_ID,
+                output_directory=root,
+            )
+            with (
+                patch.object(wrapper, "CohortManifest", object),
+                patch.object(
+                    wrapper,
+                    "_rebuild_cohort_candidate_expansion",
+                    return_value=(baseline.inventory, baseline.expansion_plan),
+                ),
+                wrapper._capture_built_cohort_candidate_expansion_source_binding_witnesses(),
+            ):
+                fresh = wrapper.build_cohort_candidate_expansion_source_binding(
+                    manifest
+                )
+                self.assertIs(
+                    fresh.binding_result.plan,
+                    wrapper._consume_fresh_cohort_source_binding(fresh),
+                )
+                self.assertIsNone(
+                    wrapper._consume_fresh_cohort_source_binding(fresh)
+                )
+
+            with wrapper._capture_built_cohort_candidate_expansion_source_binding_witnesses() as captured:
+                captured.append(
+                    object.__new__(wrapper._FreshCohortSourceBindingWitness)
+                )
+                self.assertIsNone(
+                    wrapper._consume_fresh_cohort_source_binding(baseline)
+                )
+
     def test_dry_run_rebuild_orchestration_never_publishes_or_collects(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

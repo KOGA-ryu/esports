@@ -9,7 +9,8 @@ to the analysis copies and may truthfully finish with additional work pending.
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -17,7 +18,7 @@ import os
 from pathlib import Path
 import secrets
 import stat
-from typing import Callable, Final
+from typing import Callable, Final, Iterator
 
 from probability_lab.canonical import canonical_json, semantic_id
 from probability_lab.cohort import (
@@ -1572,6 +1573,247 @@ class CohortPerformanceSlicePlan:
         return self._unchecked_mapping()
 
 
+_FileMetadataBinding = tuple[int, int, int, int, int, int, int]
+_WorkspaceFileBinding = tuple[Path, bool, bool, _FileMetadataBinding]
+
+
+def _direct_file_metadata_binding(
+    path: Path,
+    *,
+    require_private: bool,
+    check_sidecars: bool,
+) -> _FileMetadataBinding:
+    """Return one cheap direct-file generation receipt without rehashing."""
+
+    parent_fd, parent_authority = _open_direct_parent(path)
+    descriptor: int | None = None
+    try:
+        if check_sidecars and not _sidecars_absent(parent_fd, path.name):
+            raise CohortPerformanceSliceError(
+                "fresh slice workspace has a live SQLite sidecar"
+            )
+        descriptor = os.open(
+            path.name,
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=parent_fd,
+        )
+        metadata = os.fstat(descriptor)
+        mode = stat.S_IMODE(metadata.st_mode)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.geteuid()
+            or (mode != 0o600 if require_private else bool(mode & 0o022))
+            or not 1 <= metadata.st_size <= MAX_ANALYSIS_STORE_BYTES
+            or not _path_binding_matches(
+                path,
+                parent_fd,
+                parent_authority,
+                metadata,
+            )
+        ):
+            raise CohortPerformanceSliceError(
+                "fresh slice workspace file binding is invalid"
+            )
+        return _metadata_binding(metadata)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        os.close(parent_fd)
+
+
+def _slice_workspace_file_specs_from_clone_plan(
+    clone_plan: CohortAnalysisStoreClonePlan,
+    analysis_manifest_path: Path,
+) -> tuple[tuple[Path, bool, bool], ...]:
+    """List every file whose exact generation was replayed for one slice plan."""
+
+    clone_plan.__post_init__()
+    specs: dict[Path, tuple[bool, bool]] = {}
+
+    def add(path: Path, *, require_private: bool, check_sidecars: bool) -> None:
+        path = _canonical_absolute(path, "fresh slice workspace file")
+        value = (require_private, check_sidecars)
+        if path in specs and specs[path] != value:
+            raise CohortPerformanceSliceError(
+                "fresh slice workspace repeats a file with conflicting policy"
+            )
+        specs[path] = value
+
+    add(analysis_manifest_path, require_private=True, check_sidecars=False)
+    for origin, analysis, entry in zip(
+        clone_plan.source_manifest.players,
+        clone_plan.analysis_manifest.players,
+        clone_plan.entries,
+    ):
+        add(origin.store_path, require_private=False, check_sidecars=True)
+        add(analysis.store_path, require_private=True, check_sidecars=True)
+        for member in entry.evidence_members:
+            add(
+                origin.store_path.parent
+                / f"{origin.store_path.name}.evidence"
+                / member.relative_path,
+                require_private=False,
+                check_sidecars=False,
+            )
+            add(
+                clone_plan.clone_root
+                / f"{entry.destination_name}.evidence"
+                / member.relative_path,
+                require_private=True,
+                check_sidecars=False,
+            )
+    return tuple(
+        (path, *specs[path])
+        for path in sorted(specs, key=lambda item: str(item))
+    )
+
+
+def _slice_workspace_file_specs(
+    plan: CohortPerformanceSlicePlan,
+) -> tuple[tuple[Path, bool, bool], ...]:
+    return _slice_workspace_file_specs_from_clone_plan(
+        plan.clone_plan,
+        plan.analysis_manifest_path,
+    )
+
+
+def _slice_workspace_binding_from_clone_plan(
+    clone_plan: CohortAnalysisStoreClonePlan,
+    analysis_manifest_path: Path,
+) -> tuple[_WorkspaceFileBinding, ...]:
+    return tuple(
+        (
+            path,
+            require_private,
+            check_sidecars,
+            _direct_file_metadata_binding(
+                path,
+                require_private=require_private,
+                check_sidecars=check_sidecars,
+            ),
+        )
+        for path, require_private, check_sidecars in (
+            _slice_workspace_file_specs_from_clone_plan(
+                clone_plan,
+                analysis_manifest_path,
+            )
+        )
+    )
+
+
+def _slice_workspace_binding(
+    plan: CohortPerformanceSlicePlan,
+) -> tuple[_WorkspaceFileBinding, ...]:
+    return _slice_workspace_binding_from_clone_plan(
+        plan.clone_plan,
+        plan.analysis_manifest_path,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _FreshSlicePlanWitness:
+    """Private one-use receipt for a plan built in this lexical call stack."""
+
+    plan: CohortPerformanceSlicePlan
+    plan_id: str
+    workspace: tuple[_WorkspaceFileBinding, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.plan, CohortPerformanceSlicePlan):
+            raise CohortPerformanceSliceError("fresh slice witness plan is not typed")
+        self.plan.__post_init__()
+        if (
+            not isinstance(self.plan_id, str)
+            or not self.plan_id.startswith(f"{PERFORMANCE_SLICE_PLAN_VERSION}:")
+        ):
+            raise CohortPerformanceSliceError(
+                "fresh slice witness plan identity is invalid"
+            )
+        if (
+            type(self.workspace) is not tuple
+            or tuple(item[:3] for item in self.workspace)
+            != _slice_workspace_file_specs(self.plan)
+            or any(
+                type(item[3]) is not tuple
+                or len(item[3]) != 7
+                or any(type(value) is not int for value in item[3])
+                for item in self.workspace
+            )
+        ):
+            raise CohortPerformanceSliceError(
+                "fresh slice witness workspace is invalid"
+            )
+
+
+_FRESH_SLICE_PLAN_CAPTURE: ContextVar[list[_FreshSlicePlanWitness] | None] = (
+    ContextVar("cohort_performance_fresh_slice_plan_capture", default=None)
+)
+
+
+@contextmanager
+def _capture_built_cohort_performance_slice_plan_witnesses() -> Iterator[
+    list[_FreshSlicePlanWitness]
+]:
+    """Capture exact freshly built plans only within one private lexical stack."""
+
+    captured: list[_FreshSlicePlanWitness] = []
+    token = _FRESH_SLICE_PLAN_CAPTURE.set(captured)
+    try:
+        yield captured
+    finally:
+        _FRESH_SLICE_PLAN_CAPTURE.reset(token)
+
+
+def _record_fresh_slice_plan(
+    plan: CohortPerformanceSlicePlan,
+    workspace: tuple[_WorkspaceFileBinding, ...],
+) -> None:
+    captured = _FRESH_SLICE_PLAN_CAPTURE.get()
+    if captured is None:
+        return
+    captured.append(
+        _FreshSlicePlanWitness(
+            plan=plan,
+            plan_id=plan._unchecked_plan_id,
+            workspace=workspace,
+        )
+    )
+
+
+def _consume_fresh_slice_plan(plan: CohortPerformanceSlicePlan) -> bool:
+    captured = _FRESH_SLICE_PLAN_CAPTURE.get()
+    if captured is None:
+        return False
+    if any(not isinstance(witness, _FreshSlicePlanWitness) for witness in captured):
+        return False
+    try:
+        matching = tuple(
+            (index, witness)
+            for index, witness in enumerate(captured)
+            if witness.plan is plan
+        )
+    except AttributeError:
+        return False
+    if len(matching) > 1:
+        raise CohortPerformanceSliceError(
+            "fresh slice plan emitted multiple lexical witnesses"
+        )
+    if not matching:
+        return False
+    index, witness = matching[0]
+    del captured[index]
+    try:
+        witness.__post_init__()
+        return (
+            witness.plan_id == plan._unchecked_plan_id
+            and witness.workspace == _slice_workspace_binding(plan)
+        )
+    except (AttributeError, CohortPerformanceSliceError, OSError, TypeError, ValueError):
+        return False
+
+
 def _build_slice_plan(
     clone_plan: CohortAnalysisStoreClonePlan,
     analysis_manifest_path: Path,
@@ -1624,12 +1866,38 @@ def build_cohort_performance_slice_plan(
     """Replay current analysis copies and select a bounded pending window slice."""
 
     try:
-        return _build_slice_plan(
+        capturing = _FRESH_SLICE_PLAN_CAPTURE.get() is not None
+        workspace_before = (
+            _slice_workspace_binding_from_clone_plan(
+                clone_plan,
+                analysis_manifest_path,
+            )
+            if capturing
+            else ()
+        )
+        plan = _build_slice_plan(
             clone_plan,
             analysis_manifest_path,
             slice_policy=slice_policy,
             routing_policy=routing_policy,
         )
+        if capturing:
+            workspace_after = _slice_workspace_binding(plan)
+            if workspace_before != workspace_after:
+                plan = _build_slice_plan(
+                    clone_plan,
+                    analysis_manifest_path,
+                    slice_policy=slice_policy,
+                    routing_policy=routing_policy,
+                )
+                workspace_stable = _slice_workspace_binding(plan)
+                if workspace_after != workspace_stable:
+                    raise CohortPerformanceSliceError(
+                        "fresh slice workspace did not stabilize after replay"
+                    )
+                workspace_after = workspace_stable
+            _record_fresh_slice_plan(plan, workspace_after)
+        return plan
     except CohortPerformanceSliceError:
         raise
     except Exception as exc:
@@ -1906,7 +2174,8 @@ def execute_cohort_performance_slice(
 ) -> CohortPerformanceSliceResult:
     """Dry-run or explicitly persist only the exact selected pending windows."""
 
-    validate_cohort_performance_slice_plan(plan)
+    if not _consume_fresh_slice_plan(plan):
+        validate_cohort_performance_slice_plan(plan)
     if not isinstance(permissions, CohortPerformanceSlicePermissions):
         raise CohortPerformanceSliceError("slice permissions are not typed")
     permissions.__post_init__()

@@ -53,6 +53,57 @@ def _fixture(root: Path):
 
 
 class CohortPerformanceSlicesTests(unittest.TestCase):
+    def test_fresh_plan_witness_is_lexical_single_use_and_drift_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            _source, _manifest_value, clone_root, clone_plan = _fixture(root)
+            prepare_cohort_analysis_stores(clone_plan, write_output=True)
+
+            with slice_module._capture_built_cohort_performance_slice_plan_witnesses():
+                fresh = build_cohort_performance_slice_plan(
+                    clone_plan,
+                    clone_root / "analysis-manifest.json",
+                )
+                with patch.object(
+                    slice_module,
+                    "validate_cohort_performance_slice_plan",
+                    side_effect=AssertionError("fresh plan replayed twice"),
+                ):
+                    observed = execute_cohort_performance_slice(fresh)
+            self.assertEqual("dry-run-read-only", observed.mode)
+
+            with patch.object(
+                slice_module,
+                "validate_cohort_performance_slice_plan",
+                wraps=slice_module.validate_cohort_performance_slice_plan,
+            ) as replay:
+                execute_cohort_performance_slice(fresh)
+            replay.assert_called_once_with(fresh)
+
+            with slice_module._capture_built_cohort_performance_slice_plan_witnesses() as captured:
+                poisoned = build_cohort_performance_slice_plan(
+                    clone_plan,
+                    clone_root / "analysis-manifest.json",
+                )
+                captured.append(object.__new__(slice_module._FreshSlicePlanWitness))
+                with patch.object(
+                    slice_module,
+                    "validate_cohort_performance_slice_plan",
+                    wraps=slice_module.validate_cohort_performance_slice_plan,
+                ) as replay:
+                    execute_cohort_performance_slice(poisoned)
+                replay.assert_called_once_with(poisoned)
+
+            with slice_module._capture_built_cohort_performance_slice_plan_witnesses():
+                drifted = build_cohort_performance_slice_plan(
+                    clone_plan,
+                    clone_root / "analysis-manifest.json",
+                )
+                clone = clone_root / f"{USERNAME}.sqlite3"
+                Path(f"{clone}-wal").write_bytes(b"forbidden live sidecar")
+                with self.assertRaises(CohortPerformanceSliceError):
+                    execute_cohort_performance_slice(drifted)
+
     def test_pending_delta_is_route_qualified_for_reciprocal_game_ids(self) -> None:
         shared = "chesscom-game-v1:" + "a" * 64
         player_a = SimpleNamespace(

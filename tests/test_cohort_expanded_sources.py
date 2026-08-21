@@ -202,6 +202,93 @@ def _contract_fixture(root: Path):
 
 
 class ExpandedCohortSourcesTests(unittest.TestCase):
+    def test_fresh_contract_readiness_handoff_is_single_use_and_poison_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            with _contract_fixture(root) as (manifest, binding, _contract):
+                with (
+                    patch.object(
+                        expanded_module,
+                        "build_cohort_performance_plan",
+                        side_effect=_pending_performance_plan,
+                    ),
+                    patch.object(
+                        expanded_module,
+                        "_provenance_run_ids",
+                        return_value=(),
+                    ),
+                ):
+                    with expanded_module._capture_built_expanded_source_contract_witnesses():
+                        fresh = expanded_module._build_expanded_cohort_source_contract_from_validated_binding(
+                            manifest,
+                            binding,
+                        )
+                        with patch.object(
+                            expanded_module,
+                            "validate_expanded_cohort_source_contract",
+                            side_effect=AssertionError(
+                                "fresh expanded contract replayed twice"
+                            ),
+                        ):
+                            readiness = build_expanded_cohort_analysis_readiness(
+                                fresh
+                            )
+                    self.assertEqual("cohort_routing_ready", readiness.routing_status)
+
+                    original = expanded_module.validate_expanded_cohort_source_contract
+                    with patch.object(
+                        expanded_module,
+                        "validate_expanded_cohort_source_contract",
+                        wraps=original,
+                    ) as replay:
+                        build_expanded_cohort_analysis_readiness(fresh)
+                    replay.assert_called_once_with(fresh)
+
+                    with expanded_module._capture_built_expanded_source_contract_witnesses() as captured:
+                        poisoned = expanded_module._build_expanded_cohort_source_contract_from_validated_binding(
+                            manifest,
+                            binding,
+                        )
+                        captured.append(
+                            object.__new__(
+                                expanded_module._FreshExpandedSourceContractWitness
+                            )
+                        )
+                        with patch.object(
+                            expanded_module,
+                            "validate_expanded_cohort_source_contract",
+                            wraps=original,
+                        ) as replay:
+                            build_expanded_cohort_analysis_readiness(poisoned)
+                        replay.assert_called_once_with(poisoned)
+
+        self.assertNotIn(
+            "_capture_built_expanded_source_contract_witnesses",
+            expanded_module.__all__,
+        )
+
+    def test_public_source_contract_builder_keeps_complete_binding_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            with _contract_fixture(root) as (manifest, binding, _contract):
+                original = (
+                    expanded_module.validate_candidate_expansion_source_binding_plan
+                )
+                with patch.object(
+                    expanded_module,
+                    "validate_candidate_expansion_source_binding_plan",
+                    wraps=original,
+                ) as replay:
+                    observed = build_expanded_cohort_source_contract(
+                        manifest,
+                        binding,
+                    )
+                observed_id = observed._unchecked_contract_id
+                expected_id = _contract._unchecked_contract_id
+
+        self.assertEqual(expected_id, observed_id)
+        replay.assert_called_once_with(binding)
+
     def test_exact_selected_sources_merge_and_public_identity_is_private(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

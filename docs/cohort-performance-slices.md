@@ -164,11 +164,10 @@ larger pending-game-ID arrays; the window ID content-addresses the complete
 slice-plan entry and can be passed back through repeated `--window-id` flags.
 
 The runner deliberately invokes the public slice executor even immediately
-after planning. That repeats a bounded source/clone preflight, but preserves
-the executor's final TOCTOU protection immediately before any engine write.
-A future optimization requires a compact witness that rechecks every manifest,
-origin, clone, evidence-member, and sidecar binding at that boundary; no such
-witness is accepted by this runner today.
+after planning. A compact one-use lexical witness now avoids repeating the
+entire source/clone replay while preserving the executor's final TOCTOU check:
+it rechecks the plan identity plus direct generation metadata for the manifest,
+every origin and clone, every evidence member, and SQLite sidecar absence.
 
 The public production result reports the requested permission and the current
 verified origin/analysis-clone state. It explicitly does not attest historical
@@ -182,3 +181,25 @@ time solely to serialize stdout. The capture accepts no preconstructed result,
 is identity-bound to the returned object, and is discarded when the call
 returns. Public result IDs and `to_mapping()` remain fail-closed full replays;
 there is no cross-call or filesystem-state cache.
+
+The production runner also consumes a one-use lexical witness for the slice
+plan it has just built. The witness binds the plan identity and direct metadata
+generation of the manifest, every origin/clone store, and every retained raw
+evidence member. An ordinary caller, a second execution, a replaced DTO, or any
+intervening file change falls back to complete public replay. This removes the
+immediate duplicate pre-engine replay without creating a reusable validation
+cache or an alternate executor.
+
+The frozen-input wrapper likewise composes the inventory, outcome-blind
+expansion, and local exact-bundle binding from their same-call lexical replay
+witnesses. Its normally constructed binding result still completes one full
+public replay. A second one-use, identity-bound witness lets the immediately
+following expanded-source derivation reuse that proof; missing, replaced,
+reused, or poisoned witnesses fall back to the public binding validator. The
+expanded contract's public mapping, renderer, IDs, and ordinary readiness
+entry keep their complete source replay. In the frozen-input production call,
+the just-derived contract can pass one more single-use identity witness into
+readiness; the subsequent exact routing, clone-plan, origin, evidence-member,
+and sidecar checks remain mandatory. A detached, reused, replaced, or poisoned
+contract therefore falls back to full replay and cannot act as a persistent
+cache.

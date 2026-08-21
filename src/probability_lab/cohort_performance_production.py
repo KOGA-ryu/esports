@@ -19,12 +19,16 @@ from probability_lab.candidate_expansion_source_binding import (
 from probability_lab.canonical import semantic_id
 from probability_lab.cohort import CohortManifest
 from probability_lab.cohort_candidate_expansion_source_binding import (
+    _capture_built_cohort_candidate_expansion_source_binding_witnesses,
+    _consume_fresh_cohort_source_binding,
     build_cohort_candidate_expansion_source_binding,
 )
 from probability_lab.cohort_expanded_sources import (
     ExpandedCohortAnalysisReadiness,
     ExpandedCohortError,
     ExpandedCohortSourceContract,
+    _build_expanded_cohort_source_contract_from_validated_binding,
+    _capture_built_expanded_source_contract_witnesses,
     build_expanded_cohort_analysis_readiness,
     build_expanded_cohort_source_contract,
 )
@@ -36,6 +40,7 @@ from probability_lab.cohort_performance_slices import (
     CohortPerformanceSlicePermissions,
     CohortPerformanceSlicePolicy,
     CohortPerformanceSliceResult,
+    _capture_built_cohort_performance_slice_plan_witnesses,
     _snapshot_cohort_analysis_store_origins_unchecked,
     build_cohort_analysis_store_clone_plan,
     build_cohort_performance_slice_plan,
@@ -411,17 +416,18 @@ def run_cohort_performance_production_slice(
             max_windows_per_invocation=max_windows,
             exact_window_ids=exact_window_ids,
         )
-        slice_plan = build_cohort_performance_slice_plan(
-            clone_plan,
-            clone_root / "analysis-manifest.json",
-            slice_policy=policy,
-        )
-        slice_result = execute_cohort_performance_slice(
-            slice_plan,
-            permissions=CohortPerformanceSlicePermissions(
-                allow_engine_writes=permissions.allow_engine_writes
-            ),
-        )
+        with _capture_built_cohort_performance_slice_plan_witnesses():
+            slice_plan = build_cohort_performance_slice_plan(
+                clone_plan,
+                clone_root / "analysis-manifest.json",
+                slice_policy=policy,
+            )
+            slice_result = execute_cohort_performance_slice(
+                slice_plan,
+                permissions=CohortPerformanceSlicePermissions(
+                    allow_engine_writes=permissions.allow_engine_writes
+                ),
+            )
     except Exception as exc:
         primary_failure = exc
     try:
@@ -516,16 +522,25 @@ def _build_source_contract_from_frozen_inputs(
     if not isinstance(binding_policy, CandidateExpansionSourceBindingPolicy):
         raise CohortPerformanceProductionSliceError("binding policy is not typed")
     try:
-        binding = build_cohort_candidate_expansion_source_binding(
-            base_manifest,
-            binding_policy=binding_policy,
-            operator_store_bindings=operator_store_bindings,
-            write_output=False,
-        )
-        source_contract = build_expanded_cohort_source_contract(
-            base_manifest,
-            binding.binding_result.plan,
-        )
+        with _capture_built_cohort_candidate_expansion_source_binding_witnesses():
+            binding = build_cohort_candidate_expansion_source_binding(
+                base_manifest,
+                binding_policy=binding_policy,
+                operator_store_bindings=operator_store_bindings,
+                write_output=False,
+            )
+            fresh_plan = _consume_fresh_cohort_source_binding(binding)
+            source_contract = (
+                _build_expanded_cohort_source_contract_from_validated_binding(
+                    base_manifest,
+                    fresh_plan,
+                )
+                if fresh_plan is not None
+                else build_expanded_cohort_source_contract(
+                    base_manifest,
+                    binding.binding_result.plan,
+                )
+            )
     except (DomainValidationError, ValueError, TypeError) as exc:
         raise CohortPerformanceProductionSliceError(
             "base manifest/binding replay failed"
@@ -547,18 +562,19 @@ def run_cohort_performance_production_slice_from_frozen_inputs(
 ) -> CohortPerformanceProductionSliceResult:
     """Rebuild the exact binding contract before one production invocation."""
 
-    source_contract = _build_source_contract_from_frozen_inputs(
-        base_manifest,
-        binding_policy,
-        operator_store_bindings,
-    )
-    return run_cohort_performance_production_slice(
-        source_contract,
-        clone_root,
-        exact_window_ids=exact_window_ids,
-        max_windows=max_windows,
-        permissions=permissions,
-    )
+    with _capture_built_expanded_source_contract_witnesses():
+        source_contract = _build_source_contract_from_frozen_inputs(
+            base_manifest,
+            binding_policy,
+            operator_store_bindings,
+        )
+        return run_cohort_performance_production_slice(
+            source_contract,
+            clone_root,
+            exact_window_ids=exact_window_ids,
+            max_windows=max_windows,
+            permissions=permissions,
+        )
 
 
 def _run_cohort_performance_production_slice_mapping_from_frozen_inputs(
@@ -575,18 +591,19 @@ def _run_cohort_performance_production_slice_mapping_from_frozen_inputs(
 ) -> Mapping[str, object]:
     """Rebuild frozen bindings and emit one same-call production mapping."""
 
-    source_contract = _build_source_contract_from_frozen_inputs(
-        base_manifest,
-        binding_policy,
-        operator_store_bindings,
-    )
-    return _run_cohort_performance_production_slice_mapping(
-        source_contract,
-        clone_root,
-        exact_window_ids=exact_window_ids,
-        max_windows=max_windows,
-        permissions=permissions,
-    )
+    with _capture_built_expanded_source_contract_witnesses():
+        source_contract = _build_source_contract_from_frozen_inputs(
+            base_manifest,
+            binding_policy,
+            operator_store_bindings,
+        )
+        return _run_cohort_performance_production_slice_mapping(
+            source_contract,
+            clone_root,
+            exact_window_ids=exact_window_ids,
+            max_windows=max_windows,
+            permissions=permissions,
+        )
 
 
 __all__ = [

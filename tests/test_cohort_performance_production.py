@@ -8,6 +8,8 @@ import unittest
 from unittest.mock import PropertyMock, patch
 
 from probability_lab import cli
+from probability_lab import cohort_candidate_expansion_source_binding as binding_wrapper
+from probability_lab import cohort_expanded_sources as expanded_sources
 from probability_lab import cohort_performance_slices as slices
 from probability_lab import cohort_performance_production as production
 from probability_lab.cohort_expanded_sources import (
@@ -29,6 +31,7 @@ from probability_lab.cohort_performance_slices import (
 )
 
 from test_cohort_performance_slices import _fixture
+from test_cohort_expanded_sources import _contract_fixture
 from test_performance_evidence import RETRIEVED, _FakeEngine
 
 
@@ -36,6 +39,10 @@ class CohortPerformanceProductionTests(unittest.TestCase):
     def test_no_unvalidated_executor_bypass_is_exposed(self) -> None:
         self.assertFalse(
             hasattr(slices, "_execute_cohort_performance_slice_after_fresh_plan")
+        )
+        self.assertNotIn(
+            "_capture_built_cohort_performance_slice_plan_witnesses",
+            slices.__all__,
         )
 
     def _synthetic_ready_chain(self, root: Path):
@@ -66,6 +73,92 @@ class CohortPerformanceProductionTests(unittest.TestCase):
             result.mode,
         )
         return result
+
+    def test_frozen_input_builder_consumes_fresh_binding_without_second_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            with _contract_fixture(root) as (manifest, binding, _contract):
+                paths = {
+                    item.player_id: item.path
+                    for item in binding._operator_store_bindings
+                }
+                with (
+                    patch.object(
+                        binding_wrapper,
+                        "_rebuild_cohort_candidate_expansion",
+                        return_value=(
+                            binding.source_plan.source_inventory,
+                            binding.source_plan,
+                        ),
+                    ),
+                    patch.object(
+                        production,
+                        "build_expanded_cohort_source_contract",
+                        side_effect=AssertionError(
+                            "fresh binding replayed before expanded derivation"
+                        ),
+                    ),
+                ):
+                    observed = production._build_source_contract_from_frozen_inputs(
+                        manifest,
+                        binding.policy,
+                        paths,
+                    )
+                expected_id = _contract._unchecked_contract_id
+                observed_id = observed._unchecked_contract_id
+
+        self.assertEqual(expected_id, observed_id)
+        self.assertNotIn(
+            "_build_expanded_cohort_source_contract_from_validated_binding",
+            expanded_sources.__all__,
+        )
+
+    def test_frozen_input_builder_missing_witness_falls_back_to_public_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            with _contract_fixture(root) as (manifest, binding, _contract):
+                paths = {
+                    item.player_id: item.path
+                    for item in binding._operator_store_bindings
+                }
+                with patch.object(
+                    binding_wrapper,
+                    "_rebuild_cohort_candidate_expansion",
+                    return_value=(
+                        binding.source_plan.source_inventory,
+                        binding.source_plan,
+                    ),
+                ):
+                    detached = (
+                        binding_wrapper.build_cohort_candidate_expansion_source_binding(
+                            manifest,
+                            binding_policy=binding.policy,
+                            operator_store_bindings=paths,
+                        )
+                    )
+                original = production.build_expanded_cohort_source_contract
+                with (
+                    patch.object(
+                        production,
+                        "build_cohort_candidate_expansion_source_binding",
+                        return_value=detached,
+                    ),
+                    patch.object(
+                        production,
+                        "build_expanded_cohort_source_contract",
+                        wraps=original,
+                    ) as replay,
+                ):
+                    observed = production._build_source_contract_from_frozen_inputs(
+                        manifest,
+                        binding.policy,
+                        paths,
+                    )
+                observed_id = observed._unchecked_contract_id
+                expected_id = _contract._unchecked_contract_id
+
+        self.assertEqual(expected_id, observed_id)
+        replay.assert_called_once_with(manifest, detached.binding_result.plan)
 
     def test_synthetic_runner_dry_run_and_explicit_permission_forwarding(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -137,6 +230,13 @@ class CohortPerformanceProductionTests(unittest.TestCase):
                     slices,
                     "run_performance_source_batch",
                     side_effect=AssertionError("dry runner reached v2 writer"),
+                ),
+                patch.object(
+                    slices,
+                    "validate_cohort_performance_slice_plan",
+                    side_effect=AssertionError(
+                        "production runner replayed its freshly built slice plan"
+                    ),
                 ),
             ):
                 result = production.run_cohort_performance_production_slice(

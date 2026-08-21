@@ -369,10 +369,50 @@ class RuntimeMetricsTests(unittest.TestCase):
         self.assertIsNotNone(session.report)
         assert session.report is not None
         counts = _counts(session.report)
-        # One initial plan and binding build, one ordinary result validation,
-        # and one public emission validation.  No intermediate cohort inventory
-        # or expansion result is constructed merely to be discarded.
+        # One initial plan/binding derivation, one ordinary result validation,
+        # and one public emission validation. Freshly validated source work is
+        # not replayed between those adjacent private derivations.
         self.assertEqual(3, counts["binding_rebuilds"])
-        self.assertEqual(4, counts["expansion_rebuilds"])
-        self.assertEqual(4, counts["inventory_rebuilds"])
-        self.assertEqual(9, counts["validate_calls"])
+        self.assertEqual(3, counts["expansion_rebuilds"])
+        self.assertEqual(3, counts["inventory_rebuilds"])
+        self.assertEqual(7, counts["validate_calls"])
+
+    def test_cohort_expansion_consumes_only_an_exact_fresh_inventory_witness(self) -> None:
+        from types import SimpleNamespace
+
+        from probability_lab import candidate_expansion as expansion_module
+        from probability_lab import cohort_candidate_expansion as wrapper
+        from probability_lab.candidate_inventory import build_game_candidate_inventory
+        from test_candidate_inventory import MANIFEST_ID, _acquisitions
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            values = _acquisitions(root / "fixture.sqlite3")
+            manifest = SimpleNamespace(manifest_id=MANIFEST_ID)
+
+            def fresh_inventory(_manifest):
+                return build_game_candidate_inventory(
+                    values,
+                    manifest_id=MANIFEST_ID,
+                )
+
+            with (
+                patch.object(wrapper, "CohortManifest", object),
+                patch.object(
+                    wrapper,
+                    "_rebuild_cohort_game_candidate_inventory",
+                    side_effect=fresh_inventory,
+                ),
+                patch.object(
+                    expansion_module,
+                    "validate_game_candidate_inventory",
+                    side_effect=AssertionError("fresh inventory replayed twice"),
+                ),
+            ):
+                inventory, plan = wrapper._rebuild_cohort_candidate_expansion(
+                    manifest,
+                    policy=expansion_module.DEFAULT_CANDIDATE_EXPANSION_POLICY,
+                    bounds=expansion_module.CandidateExpansionBounds(),
+                )
+
+        self.assertIs(plan.source_inventory, inventory)
