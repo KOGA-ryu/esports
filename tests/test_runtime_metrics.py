@@ -9,7 +9,11 @@ import unittest
 from unittest.mock import patch
 
 from probability_lab import runtime_metrics as metrics
-from probability_lab.canonical import canonical_json, semantic_id
+from probability_lab.canonical import (
+    _identified_canonical_json_bytes,
+    canonical_json,
+    semantic_id,
+)
 from probability_lab.runtime_metrics import (
     RuntimeMetricsError,
     RuntimeMetricsReport,
@@ -26,6 +30,39 @@ def _counts(report: RuntimeMetricsReport) -> dict[str, int]:
 
 
 class RuntimeMetricsTests(unittest.TestCase):
+    def test_identified_canonical_composition_is_byte_exact(self) -> None:
+        content = {
+            "alpha": {"snow": "雪", "values": [1, True, None]},
+            "inventory_journal": "é",
+            "zeta": [{"nested": 3.25}],
+        }
+        for id_key in ("aardvark_id", "inventory_id", "zzzz_id"):
+            with self.subTest(id_key=id_key):
+                expected_id = semantic_id("canonical-compose-v1", content)
+                expected = (
+                    canonical_json({id_key: expected_id, **content}) + "\n"
+                ).encode("utf-8")
+                observed_id, observed = _identified_canonical_json_bytes(
+                    "canonical-compose-v1",
+                    id_key,
+                    content,
+                )
+                self.assertEqual(expected_id, observed_id)
+                self.assertEqual(expected, observed)
+                _, no_lf = _identified_canonical_json_bytes(
+                    "canonical-compose-v1",
+                    id_key,
+                    content,
+                    trailing_lf=False,
+                )
+                self.assertEqual(expected.removesuffix(b"\n"), no_lf)
+        with self.assertRaises(ValueError):
+            _identified_canonical_json_bytes(
+                "canonical-compose-v1",
+                "alpha",
+                content,
+            )
+
     def test_disabled_path_has_no_session_state_or_semantic_change(self) -> None:
         original = {"alpha": [1, 2], "beta": "é"}
         before_bytes = canonical_json(original)
@@ -130,6 +167,64 @@ class RuntimeMetricsTests(unittest.TestCase):
         self.assertGreaterEqual(counts["render_calls"], 1)
         self.assertGreater(counts["content_mapping_materializations"], 0)
         self.assertGreater(counts["canonical_encodes"], 0)
+
+    def test_inventory_constructor_witness_is_lexical_and_path_private(self) -> None:
+        from test_candidate_inventory import MANIFEST_ID, _acquisitions
+        from probability_lab.candidate_inventory import (
+            _capture_built_inventory_witnesses,
+            build_game_candidate_inventory,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            values = _acquisitions(Path(directory) / "lab.sqlite3")
+            with _capture_built_inventory_witnesses() as captured:
+                inventory = build_game_candidate_inventory(
+                    values,
+                    manifest_id=MANIFEST_ID,
+                )
+            self.assertEqual(1, len(captured))
+            witness = captured[0]
+            self.assertIs(inventory, witness.inventory)
+            self.assertIsNone(witness.raw)
+            self.assertEqual(
+                semantic_id("chess-game-candidate-inventory-v1", witness.content),
+                witness.inventory_id,
+            )
+            self.assertNotIn(str(Path(directory)), canonical_json(witness.content))
+
+            build_game_candidate_inventory(values, manifest_id=MANIFEST_ID)
+            self.assertEqual(1, len(captured), "closed capture must not retain later work")
+
+    def test_private_validated_acquisition_rebuild_skips_duplicate_replay(self) -> None:
+        from test_candidate_inventory import MANIFEST_ID, _acquisitions
+        from probability_lab import candidate_inventory as inventory_module
+        from probability_lab.candidate_inventory import (
+            CandidateInventoryBounds,
+            _rebuild_game_candidate_inventory_from_validated_acquisitions,
+            build_game_candidate_inventory,
+            render_game_candidate_inventory_bytes,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            values = _acquisitions(Path(directory) / "lab.sqlite3")
+            baseline = build_game_candidate_inventory(values, manifest_id=MANIFEST_ID)
+            with patch.object(
+                inventory_module,
+                "_validate_acquisition",
+                side_effect=AssertionError(
+                    "same-call validated acquisitions must not replay twice"
+                ),
+            ):
+                observed = _rebuild_game_candidate_inventory_from_validated_acquisitions(
+                    values,
+                    manifest_id=MANIFEST_ID,
+                    bounds=CandidateInventoryBounds(),
+                )
+            self.assertEqual(baseline, observed)
+            self.assertEqual(
+                render_game_candidate_inventory_bytes(baseline),
+                render_game_candidate_inventory_bytes(observed),
+            )
 
     def test_binding_replay_reuses_the_compared_content_mapping(self) -> None:
         from test_candidate_inventory import MANIFEST_ID, _acquisitions

@@ -20,6 +20,125 @@ from test_candidate_inventory import MANIFEST_ID, _acquisitions
 
 
 class CohortCandidateInventoryTests(unittest.TestCase):
+    def test_profile_content_ids_are_materialized_once_per_player(self) -> None:
+        counters = {
+            "artifact_id": 0,
+            "batch_id": 0,
+            "partition_id": 0,
+            "selection_id": 0,
+        }
+        lineages = tuple(
+            SimpleNamespace(
+                source_game_id=game_id,
+                move_evidence_id=f"move:{index:064x}",
+                classification_evidence_id=f"classification:{index:064x}",
+            )
+            for index, game_id in enumerate(("game:a", "game:b"), start=1)
+        )
+        partitions = tuple(
+            SimpleNamespace(source_game_id=item.source_game_id)
+            for item in lineages
+        )
+
+        class Selection:
+            source_run_ids = ("run:a",)
+
+            @property
+            def selection_id(self):
+                counters["selection_id"] += 1
+                return "selection:" + "1" * 64
+
+        class RatedPartition:
+            entries = partitions
+
+            @property
+            def partition_id(self):
+                counters["partition_id"] += 1
+                return "partition:" + "2" * 64
+
+        class Batch:
+            verified_lineage = lineages
+            rated_partition = RatedPartition()
+            selection = Selection()
+            bounds = SimpleNamespace(replay_bounds=lambda: Mock())
+
+            @property
+            def batch_id(self):
+                counters["batch_id"] += 1
+                return "batch:" + "3" * 64
+
+        class Artifact:
+            profile_batch = Batch()
+
+            @property
+            def artifact_id(self):
+                counters["artifact_id"] += 1
+                return "artifact:" + "4" * 64
+
+        analyses = tuple(
+            SimpleNamespace(game=SimpleNamespace(source_game_id=item.source_game_id))
+            for item in lineages
+        )
+        manifest = SimpleNamespace(
+            manifest_id=MANIFEST_ID,
+            analysis=SimpleNamespace(opening_corpus_id="corpus:a"),
+            players=(
+                SimpleNamespace(username="alpha", store_path=Path("/tmp/alpha.sqlite3")),
+            ),
+        )
+        book = SimpleNamespace(corpus_id="corpus:a")
+        expected = object()
+        with (
+            patch.object(cohort_inventory, "CohortManifest", object),
+            patch.object(cohort_inventory, "OpeningBook", object),
+            patch.object(
+                cohort_inventory,
+                "build_cohort_player_profile_evidence",
+                return_value=Artifact(),
+            ),
+            patch.object(
+                cohort_inventory,
+                "read_persisted_performance_runs",
+                return_value=(SimpleNamespace(games=analyses),),
+            ),
+            patch.object(cohort_inventory, "read_move_game_evidence", return_value=object()),
+            patch.object(
+                cohort_inventory,
+                "read_classification_evidence",
+                return_value=object(),
+            ),
+            patch.object(
+                cohort_inventory,
+                "CandidateAcquisition",
+                side_effect=lambda **kwargs: SimpleNamespace(**kwargs),
+            ) as acquisition,
+            patch.object(
+                cohort_inventory,
+                "_rebuild_game_candidate_inventory_from_validated_acquisitions",
+                return_value=expected,
+            ),
+        ):
+            observed = cohort_inventory._rebuild_cohort_game_candidate_inventory(
+                manifest,
+                opening_book=book,
+            )
+
+        self.assertIs(expected, observed)
+        self.assertEqual(
+            {
+                "artifact_id": 1,
+                "batch_id": 1,
+                "partition_id": 1,
+                "selection_id": 1,
+            },
+            counters,
+        )
+        self.assertEqual(2, acquisition.call_count)
+        self.assertEqual(
+            acquisition.call_args_list[0].kwargs["source_profile_artifact_id"],
+            acquisition.call_args_list[1].kwargs["source_profile_artifact_id"],
+        )
+
     def test_dry_run_rebuilds_profiles_and_performs_zero_publication_writes(self) -> None:
         manifest_id = semantic_id("chess-cohort-manifest-v1", {"fixture": True})
         corpus_id = semantic_id("opening-corpus-v1", {"fixture": True})
@@ -67,7 +186,7 @@ class CohortCandidateInventoryTests(unittest.TestCase):
             ),
             patch.object(
                 cohort_inventory,
-                "build_game_candidate_inventory",
+                "_rebuild_game_candidate_inventory_from_validated_acquisitions",
                 return_value=inventory,
             ) as build_inventory,
             patch.object(

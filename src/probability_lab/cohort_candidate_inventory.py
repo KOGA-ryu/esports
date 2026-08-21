@@ -20,8 +20,8 @@ from probability_lab.candidate_inventory import (
     CandidateInventoryBounds,
     CandidateInventoryError,
     _CandidateWriteOutcome,
+    _rebuild_game_candidate_inventory_from_validated_acquisitions,
     GameCandidateInventory,
-    build_game_candidate_inventory,
     render_game_candidate_inventory_bytes,
     validate_candidate_publication_receipt,
     validate_game_candidate_inventory,
@@ -284,6 +284,7 @@ def _rebuild_cohort_game_candidate_inventory(
         raise CohortCandidateInventoryError("manifest must be CohortManifest")
     if not isinstance(bounds, CandidateInventoryBounds):
         raise CohortCandidateInventoryError("bounds must be CandidateInventoryBounds")
+    bounds.__post_init__()
     book = opening_book or load_bundled_lichess_openings()
     if book.corpus_id != manifest.analysis.opening_corpus_id:
         raise CohortCandidateInventoryError("opening corpus differs from frozen manifest")
@@ -308,8 +309,25 @@ def _rebuild_cohort_game_candidate_inventory(
             run_ids=artifact.profile_batch.selection.source_run_ids,
             bounds=artifact.profile_batch.bounds.replay_bounds(),
         )
+        profile_receipt_ids: tuple[str, str, str, str] | None = None
         for run in runs:
             for analysis in run.games:
+                if profile_receipt_ids is None:
+                    # These content IDs bind the same immutable player-profile
+                    # artifact for every game in this source.  Recomputing the
+                    # full profile mapping per game was pure duplicate work.
+                    profile_receipt_ids = (
+                        artifact.artifact_id,
+                        artifact.profile_batch.batch_id,
+                        artifact.profile_batch.selection.selection_id,
+                        artifact.profile_batch.rated_partition.partition_id,
+                    )
+                (
+                    source_profile_artifact_id,
+                    source_profile_batch_id,
+                    source_profile_selection_id,
+                    source_rated_partition_id,
+                ) = profile_receipt_ids
                 game_id = analysis.game.source_game_id
                 try:
                     lineage = lineage_by_game[game_id]
@@ -332,14 +350,10 @@ def _rebuild_cohort_game_candidate_inventory(
                         manifest_id=manifest.manifest_id,
                         cohort_username=player.username,
                         store_path=player.store_path,
-                        source_profile_artifact_id=artifact.artifact_id,
-                        source_profile_batch_id=artifact.profile_batch.batch_id,
-                        source_profile_selection_id=(
-                            artifact.profile_batch.selection.selection_id
-                        ),
-                        source_rated_partition_id=(
-                            artifact.profile_batch.rated_partition.partition_id
-                        ),
+                        source_profile_artifact_id=source_profile_artifact_id,
+                        source_profile_batch_id=source_profile_batch_id,
+                        source_profile_selection_id=source_profile_selection_id,
+                        source_rated_partition_id=source_rated_partition_id,
                         run=run,
                         analysis=analysis,
                         profile_lineage=lineage,
@@ -352,7 +366,11 @@ def _rebuild_cohort_game_candidate_inventory(
                     raise CohortCandidateInventoryError(
                         "manifest acquisitions exceed the selected bound"
                     )
-    return build_game_candidate_inventory(
+    # Every item was constructed as a frozen CandidateAcquisition in this
+    # lexical call and therefore completed its full post-init source replay.
+    # The private inventory derivation preserves one physical rebuild without
+    # repeating that same expensive validation immediately afterward.
+    return _rebuild_game_candidate_inventory_from_validated_acquisitions(
         tuple(acquisitions),
         manifest_id=manifest.manifest_id,
         bounds=bounds,

@@ -50,7 +50,11 @@ from probability_lab.candidate_expansion_source_binding import (
     load_candidate_expansion_operator_store_bindings,
     load_candidate_expansion_source_binding_policy,
 )
-from probability_lab.candidate_inventory import GameCandidateInventory
+from probability_lab.candidate_inventory import (
+    GameCandidateInventory,
+    _CapturedInventoryWitness,
+    _capture_built_inventory_witnesses,
+)
 from probability_lab.candidate_partition import (
     CANDIDATE_DEPENDENCE_AUDIT_VERSION,
     CANDIDATE_PARTITION_DECISION_VERSION,
@@ -132,22 +136,6 @@ class _StoreFingerprint:
             "size": self.size,
             "source_roles": list(self.source_roles),
         }
-
-
-@dataclass(frozen=True, slots=True)
-class _ValidatedInventoryWitness:
-    """Private lexical witness; never accepted, returned, mapped, or persisted."""
-
-    inventory: GameCandidateInventory
-    inventory_id: str
-    content: Mapping[str, object]
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.inventory, GameCandidateInventory):
-            raise CohortCandidateMasterError("inventory witness must be typed")
-        expected = semantic_id("chess-game-candidate-inventory-v1", self.content)
-        if self.inventory_id != expected:
-            raise CohortCandidateMasterError("inventory witness identity is inconsistent")
 
 
 def _strict_json(value: object, *, depth: int = 0) -> None:
@@ -465,13 +453,29 @@ def _build_master_content(
     )
     _validate_checkpoint_directory(checkpoint_directory)
     before = _fingerprint_sources(manifest, normalized_bindings)
-    inventory = _rebuild_cohort_game_candidate_inventory(manifest)
-    inventory_content = inventory._unchecked_content_mapping()
-    witness = _ValidatedInventoryWitness(
-        inventory=inventory,
-        inventory_id=semantic_id("chess-game-candidate-inventory-v1", inventory_content),
-        content=inventory_content,
+    with _capture_built_inventory_witnesses() as captured_inventory_witnesses:
+        inventory = _rebuild_cohort_game_candidate_inventory(manifest)
+    matching_inventory_witnesses = tuple(
+        item for item in captured_inventory_witnesses if item.inventory is inventory
     )
+    if len(matching_inventory_witnesses) == 1:
+        witness = matching_inventory_witnesses[0]
+    elif not matching_inventory_witnesses:
+        # Test doubles and other private seams may return a DTO built before
+        # this call.  They keep the old complete materialization behavior.
+        inventory_content = inventory._unchecked_content_mapping()
+        witness = _CapturedInventoryWitness(
+            inventory=inventory,
+            inventory_id=semantic_id(
+                "chess-game-candidate-inventory-v1",
+                inventory_content,
+            ),
+            content=inventory_content,
+        )
+    else:
+        raise CohortCandidateMasterError(
+            "inventory rebuild emitted multiple witnesses for one object"
+        )
 
     expansion = _build_candidate_expansion_plan_from_validated_inventory(
         witness.inventory,

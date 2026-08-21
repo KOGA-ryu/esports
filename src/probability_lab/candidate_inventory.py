@@ -14,6 +14,8 @@ facts.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -25,9 +27,13 @@ from pathlib import Path
 import re
 import secrets
 import stat
-from typing import Mapping
+from typing import Iterator, Mapping
 
-from probability_lab.canonical import canonical_json, semantic_id
+from probability_lab.canonical import (
+    _identified_canonical_json_bytes,
+    canonical_json,
+    semantic_id,
+)
 from probability_lab.runtime_metrics import record_content_mapping_materialization, runtime_operation
 from probability_lab.classification_evidence import GameClassificationEvidence
 from probability_lab.domain import DomainValidationError, require_utc, utc_text
@@ -1715,7 +1721,7 @@ class GameCandidateInventory:
     entries: tuple[CandidateGameEntry, ...]
     coverage: CandidateCoverageAudit
 
-    def __post_init__(self) -> None:
+    def _validate_structure(self) -> None:
         if self.contract_version != CANDIDATE_INVENTORY_CONTRACT_VERSION:
             raise CandidateInventoryError("candidate inventory contract is unsupported")
         _identifier(self.manifest_id, "inventory manifest_id")
@@ -1746,25 +1752,23 @@ class GameCandidateInventory:
             raise CandidateInventoryError("candidate coverage must be typed")
         if self.coverage != _coverage(entries):
             raise CandidateInventoryError("candidate coverage is not the exact recomputation")
+
+    def __post_init__(self) -> None:
+        self._validate_structure()
         content = self._unchecked_content_mapping()
         _strict_json_value(content, "candidate inventory")
-        inventory_id = semantic_id(
+        inventory_id, raw = _identified_canonical_json_bytes(
             "chess-game-candidate-inventory-v1",
+            "inventory_id",
             content,
         )
-        raw = (
-            canonical_json(
-                {"inventory_id": inventory_id, **content}
-            )
-            + "\n"
-        ).encode("utf-8")
         if len(raw) > self.bounds.max_artifact_bytes:
             raise CandidateInventoryError("candidate artifact exceeds its byte bound")
+        _record_built_inventory_witness(self, inventory_id, content, raw)
 
     @property
     def inventory_id(self) -> str:
-        validate_game_candidate_inventory(self)
-        return self._unchecked_inventory_id
+        return _validate_game_candidate_inventory_replay(self).inventory_id
 
     @property
     def _unchecked_inventory_id(self) -> str:
@@ -1803,8 +1807,8 @@ class GameCandidateInventory:
         }
 
     def to_mapping(self) -> dict[str, object]:
-        validate_game_candidate_inventory(self)
-        return self._unchecked_to_mapping()
+        witness = _validate_game_candidate_inventory_replay(self)
+        return {"inventory_id": witness.inventory_id, **witness.content}
 
     def _unchecked_to_mapping(self) -> dict[str, object]:
         content = self._unchecked_content_mapping()
@@ -1815,6 +1819,81 @@ class GameCandidateInventory:
             ),
             **content,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class _CapturedInventoryWitness:
+    """Private same-call result of successful inventory construction."""
+
+    inventory: GameCandidateInventory
+    inventory_id: str
+    content: Mapping[str, object]
+    raw: bytes | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.inventory, GameCandidateInventory):
+            raise CandidateInventoryError("captured inventory witness must be typed")
+        _identifier(self.inventory_id, "captured inventory_id")
+        if not isinstance(self.content, Mapping):
+            raise CandidateInventoryError("captured inventory content must be a mapping")
+        if self.raw is not None and (
+            not isinstance(self.raw, bytes)
+            or not self.raw.endswith(b"\n")
+            or len(self.raw) > self.inventory.bounds.max_artifact_bytes
+        ):
+            raise CandidateInventoryError("captured inventory bytes are invalid")
+
+
+_INVENTORY_WITNESS_CAPTURE: ContextVar[
+    tuple[list[_CapturedInventoryWitness], bool] | None
+] = ContextVar("candidate_inventory_witness_capture", default=None)
+
+
+def _record_built_inventory_witness(
+    inventory: GameCandidateInventory,
+    inventory_id: str,
+    content: Mapping[str, object],
+    raw: bytes,
+) -> None:
+    capture = _INVENTORY_WITNESS_CAPTURE.get()
+    if capture is not None:
+        captured, include_raw = capture
+        captured.append(
+            _CapturedInventoryWitness(
+                inventory=inventory,
+                inventory_id=inventory_id,
+                content=content,
+                raw=raw if include_raw else None,
+            )
+        )
+
+
+@contextmanager
+def _capture_built_inventory_witnesses() -> Iterator[
+    list[_CapturedInventoryWitness]
+]:
+    """Capture constructor work only within one private lexical call stack."""
+
+    captured: list[_CapturedInventoryWitness] = []
+    token = _INVENTORY_WITNESS_CAPTURE.set((captured, False))
+    try:
+        yield captured
+    finally:
+        _INVENTORY_WITNESS_CAPTURE.reset(token)
+
+
+@contextmanager
+def _capture_built_inventory_replay_witnesses() -> Iterator[
+    list[_CapturedInventoryWitness]
+]:
+    """Capture canonical bytes for one complete private replay."""
+
+    captured: list[_CapturedInventoryWitness] = []
+    token = _INVENTORY_WITNESS_CAPTURE.set((captured, True))
+    try:
+        yield captured
+    finally:
+        _INVENTORY_WITNESS_CAPTURE.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2045,6 +2124,21 @@ def build_game_candidate_inventory(
         _validate_acquisition(item)
         if item.manifest_id != manifest_id:
             raise CandidateInventoryError("acquisition belongs to another manifest")
+    return _derive_game_candidate_inventory_from_validated_acquisitions(
+        values,
+        manifest_id=manifest_id,
+        bounds=bounds,
+    )
+
+
+def _derive_game_candidate_inventory_from_validated_acquisitions(
+    values: tuple[CandidateAcquisition, ...],
+    *,
+    manifest_id: str,
+    bounds: CandidateInventoryBounds,
+) -> GameCandidateInventory:
+    """Derive from acquisitions validated in this same private call stack."""
+
     lineage_ids = tuple(item.lineage_id for item in values)
     if len(set(lineage_ids)) != len(lineage_ids):
         raise CandidateInventoryError("candidate input repeats an acquisition lineage")
@@ -2379,6 +2473,20 @@ def build_game_candidate_inventory(
     return inventory
 
 
+@runtime_operation("inventory_rebuild", "inventory_rebuilds")
+def _rebuild_game_candidate_inventory_from_validated_acquisitions(
+    values: tuple[CandidateAcquisition, ...],
+    *,
+    manifest_id: str,
+    bounds: CandidateInventoryBounds,
+) -> GameCandidateInventory:
+    return _derive_game_candidate_inventory_from_validated_acquisitions(
+        values,
+        manifest_id=manifest_id,
+        bounds=bounds,
+    )
+
+
 def _validate_rating_resolution(value: CompactPregameRatingResolution) -> None:
     value.target.scope.__post_init__()
     value.target.__post_init__()
@@ -2393,15 +2501,17 @@ def _validate_rating_resolution(value: CompactPregameRatingResolution) -> None:
 
 
 @runtime_operation("validate", "validate_calls")
-def validate_game_candidate_inventory(value: GameCandidateInventory) -> None:
-    """Recursively revalidate and rebuild every claim from retained sources."""
+def _validate_game_candidate_inventory_replay(
+    value: GameCandidateInventory,
+) -> _CapturedInventoryWitness:
+    """Return one lexical witness after complete retained-source replay."""
 
     if not isinstance(value, GameCandidateInventory):
         raise CandidateInventoryError("candidate inventory must be typed")
     if not isinstance(value.bounds, CandidateInventoryBounds):
         raise CandidateInventoryError("candidate inventory bounds must be typed")
     value.bounds.__post_init__()
-    value.__post_init__()
+    value._validate_structure()
     acquisitions: list[CandidateAcquisition] = []
     for entry in value.entries:
         entry.__post_init__()
@@ -2424,28 +2534,39 @@ def validate_game_candidate_inventory(value: GameCandidateInventory) -> None:
                 if resolution is not None:
                     _validate_rating_resolution(resolution)
     value.coverage.__post_init__()
-    rebuilt = build_game_candidate_inventory(
-        tuple(acquisitions),
-        manifest_id=value.manifest_id,
-        bounds=value.bounds,
-    )
+    with _capture_built_inventory_replay_witnesses() as captured:
+        rebuilt = _rebuild_game_candidate_inventory_from_validated_acquisitions(
+            tuple(acquisitions),
+            manifest_id=value.manifest_id,
+            bounds=value.bounds,
+        )
     if value != rebuilt:
         raise CandidateInventoryError(
             "candidate inventory differs from complete retained-source replay"
         )
-    mapping = value._unchecked_to_mapping()
+    matching = tuple(item for item in captured if item.inventory is rebuilt)
+    if len(matching) != 1 or matching[0].raw is None:
+        raise CandidateInventoryError(
+            "candidate inventory replay did not emit one canonical witness"
+        )
+    witness = matching[0]
+    mapping = {"inventory_id": witness.inventory_id, **witness.content}
     _strict_json_value(mapping, "candidate inventory")
+    return witness
+
+
+def validate_game_candidate_inventory(value: GameCandidateInventory) -> None:
+    """Recursively revalidate and rebuild every claim from retained sources."""
+
+    _validate_game_candidate_inventory_replay(value)
 
 
 @runtime_operation("render", "render_calls")
 def render_game_candidate_inventory_bytes(value: GameCandidateInventory) -> bytes:
-    validate_game_candidate_inventory(value)
-    mapping = value._unchecked_to_mapping()
-    _strict_json_value(mapping, "candidate inventory")
-    raw = (canonical_json(mapping) + "\n").encode("utf-8")
-    if len(raw) > value.bounds.max_artifact_bytes:
-        raise CandidateInventoryError("candidate artifact exceeds its byte bound")
-    return raw
+    witness = _validate_game_candidate_inventory_replay(value)
+    if witness.raw is None:
+        raise CandidateInventoryError("candidate replay bytes are unavailable")
+    return witness.raw
 
 
 def _reject_constant(value: str) -> object:
@@ -2471,7 +2592,6 @@ def _json_depth(value: object, depth: int = 0) -> int:
     return depth
 
 
-@runtime_operation("validate", "validate_calls")
 def validate_game_candidate_inventory_bytes(
     raw: bytes,
     *,
@@ -2504,8 +2624,8 @@ def validate_game_candidate_inventory_bytes(
     ) as exc:
         raise CandidateInventoryError("candidate artifact is not strict JSON") from exc
     _json_depth(parsed)
-    expected = render_game_candidate_inventory_bytes(replayed)
-    if raw != expected:
+    witness = _validate_game_candidate_inventory_replay(replayed)
+    if witness.raw is None or raw != witness.raw:
         raise CandidateInventoryError(
             "candidate artifact differs from canonical source replay"
         )

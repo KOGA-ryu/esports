@@ -158,6 +158,7 @@ class CohortCandidateMasterTests(unittest.TestCase):
             self.assertEqual(1, counts["binding_rebuilds"])
             self.assertEqual(1, counts["partition_rebuilds"])
             self.assertEqual(1, counts["dependence_rebuilds"])
+            self.assertEqual(7, counts["content_mapping_materializations"])
             self.assertEqual(0, counts["validate_calls"])
             self.assertEqual(0, counts["render_calls"])
             self.assertEqual(1, mapping["claim_boundary"]["candidate_inventory_builds"])

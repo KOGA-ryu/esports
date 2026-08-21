@@ -23,10 +23,13 @@ must select a non-source-store destination and create it explicitly with mode
 
 Counters count attempted instrumented operations. Rebuild counters count each
 physical DTO reconstruction. Their phase interval follows the instrumented
-reconstruction boundary: inventory, expansion, and binding include their
-source checks, while partition/dependence can reuse a source replay completed
-immediately beforehand in the enclosing validation phase. Validation and
-render counters count calls to their public boundaries. `canonical_encodes`
+reconstruction boundary: a direct inventory build includes its source checks,
+while an inventory rebuilt from acquisitions already checked in the enclosing
+validation records those checks in the validation phase. Partition/dependence
+can likewise reuse a source replay completed immediately beforehand.
+`validate_calls` counts complete retained-source replays reached by a public
+validation or emission; malformed bytes rejected during bounded preflight do
+not increment it. `render_calls` counts public renderer entries. `canonical_encodes`
 counts `canonical_json` calls; its paired `canonical_bytes` counts the UTF-8
 JSON payload only, excluding later trailing newlines.
 `content_mapping_materializations` counts retained-source root content mappings
@@ -76,3 +79,31 @@ and bytes before a report is written. The output root and per-run directory are
 mode 0700; the bounded canonical diagnostic report is mode 0600. Reports are
 performance diagnostics only and cannot authenticate a source corpus or unlock
 training, scoring, calibration, or a holdout.
+
+## Canonical JSON stays at the boundary
+
+Canonical JSON remains the contract format for manifests, policies, portable
+receipts, and published planning artifacts. It is inspectable,
+content-addressable, and covered by strict duplicate-key, finite-value, depth,
+collection, and byte bounds. It is not used as an internal database or
+analytical table format.
+
+The inventory constructor composes its identified outer object from one
+canonical traversal of the nested content. A private context-local witness may
+reuse that exact content and identifier farther up the same master call stack.
+The witness is never stored on a DTO, returned publicly, persisted, or accepted
+by a later call; standalone public mappings, IDs, renderers, byte validators,
+and writers still perform complete retained-source replay. This is lexical
+work reuse, not a cache or a substitute for source validation.
+
+The cohort adapter also materializes immutable player-profile artifact, batch,
+selection, and rated-partition IDs once per player, then reuses those values for
+that player's game acquisitions. Each acquisition still validates its complete
+typed source evidence at construction. The private same-call inventory builder
+does not immediately repeat that validation; any later public inventory claim
+still performs its normal complete replay.
+
+Future game-level analytical tables should use a typed columnar or relational
+format such as Arrow/Parquet or SQLite after a separate schema milestone.
+Changing the accepted v1 canonical JSON bytes or semantic IDs is not part of
+runtime optimization work.
