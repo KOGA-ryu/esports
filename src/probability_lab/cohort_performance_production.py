@@ -168,6 +168,21 @@ class CohortPerformanceProductionSliceResult:
                     item.requested_positions_upper_bound for item in plan.windows
                 ),
                 "window_count": len(plan.windows),
+                "windows": [
+                    {
+                        "bundle_id": item.bundle_id,
+                        "game_count": len(item.pending_game_ids),
+                        "game_offset": item.game_offset,
+                        "month": item.month,
+                        "persistence_route": item.persistence_route,
+                        "position_upper_bound": (
+                            item.requested_positions_upper_bound
+                        ),
+                        "username": item.username,
+                        "window_id": item.window_id,
+                    }
+                    for item in plan.windows
+                ],
             },
             "slice_plan_id": plan._unchecked_plan_id,
             "slice_result_id": semantic_id(

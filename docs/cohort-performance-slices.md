@@ -157,6 +157,11 @@ stores and rejects a sidecar, canonical-path rebind, inode/owner/type/mode,
 size, mtime/ctime, or byte-digest change. The compact public receipt exposes
 only username/digest/byte-count so private paths and low-level filesystem
 identity do not leak; the complete binding is retained and compared internally.
+Its bounded selection summary exposes the canonical player/month/bundle,
+offset, persistence route, game count, position cap, and exact window ID for
+at most 16 selected windows. It omits local paths and the potentially much
+larger pending-game-ID arrays; the window ID content-addresses the complete
+slice-plan entry and can be passed back through repeated `--window-id` flags.
 
 The runner deliberately invokes the public slice executor even immediately
 after planning. That repeats a bounded source/clone preflight, but preserves

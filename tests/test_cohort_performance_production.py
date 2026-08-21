@@ -506,6 +506,16 @@ class CohortPerformanceProductionTests(unittest.TestCase):
                 )
                 mapping = result.to_mapping()
                 self.assertEqual("dry-run-read-only", mapping["mode"])
+                selected = mapping["selected"]
+                expected_windows = result.slice_result.slice_plan.windows
+                self.assertEqual(len(expected_windows), selected["window_count"])
+                self.assertEqual(len(expected_windows), len(selected["windows"]))
+                self.assertEqual(
+                    [item.window_id for item in expected_windows],
+                    [item["window_id"] for item in selected["windows"]],
+                )
+                self.assertNotIn("pending_game_ids", selected["windows"][0])
+                self.assertNotIn(str(root), str(selected["windows"]))
                 boundary = mapping["claim_boundary"]
                 self.assertTrue(boundary["current_origin_store_bindings_verified"])
                 self.assertTrue(
