@@ -763,6 +763,14 @@ source entries, distinguishes pending rows from source-validated evidence, and
 does not start the engine or emit training rows. A manifest-authenticated CLI
 wrapper is intentionally a later gate.
 
+The next typed boundary creates separate-inode, private analysis copies of the
+exact SQLite plus JSON/PGN source evidence and plans one canonical pending
+Stockfish window by default. Clone creation and engine execution have separate
+explicit permissions; dry run performs neither. Successful windows commit
+atomically and a later failure remains resumable without changing the frozen
+acquisition stores. See
+[`docs/cohort-performance-slices.md`](docs/cohort-performance-slices.md).
+
 ## Deliberate non-goals
 
 No live odds, wagering, money movement, market comparison, Discord alerts, AI

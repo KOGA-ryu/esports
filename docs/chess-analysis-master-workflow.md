@@ -235,7 +235,30 @@ Collection or cohort automation requires a separate authorization. After new
 source evidence is frozen, restart at P1 and rebuild the inventory; never
 append evidence directly to an accepted artifact.
 
-## P9: partition, dependence, and model lock
+## P9: immutable analysis workspace and bounded engine slices
+
+Once expanded-source readiness reports one exact routable runtime manifest,
+engine work still does not target the acquisition stores. The operator first
+plans byte-exact, separate-inode analysis copies of each SQLite store and its
+selected content-addressed JSON/PGN evidence. Dry-run clone planning writes
+nothing. Explicit clone materialization requires a pre-existing private
+mode-0700 root and may create or exactly reuse only mode-0600 copies plus the
+analysis manifest.
+
+Performance execution is then divided into canonical bounded slices. The
+default slice contains one pending routed window, ordered by player, month,
+bundle, offset, and window ID. A second explicit permission is required to
+start the frozen engine and append that slice to the analysis copies. Each
+window commits atomically; after failure or success, rebuild the plan from the
+current stores rather than editing pending counts in place. Record origin
+fingerprints and sidecar absence before and after every real slice.
+
+The slice result may prove a persisted pending-set delta, but it does not prove
+whole-cohort completion, derived move/classification completion, model
+readiness, or effective sample size. See
+[`cohort-performance-slices.md`](cohort-performance-slices.md).
+
+## P10: partition, dependence, and model lock
 
 Before training rows can exist, freeze content-addressed development,
 embargo, holdout, estimand, and dependence policies. Retrospectively observed
