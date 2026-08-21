@@ -7,9 +7,11 @@ the only possible writer to the existing bounded slice contract.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Mapping
+from typing import Final, Iterator, Mapping
 
 from probability_lab.candidate_expansion_source_binding import (
     CandidateExpansionSourceBindingPolicy,
@@ -199,24 +201,7 @@ class CohortPerformanceProductionSliceResult:
             return "no-pending-state-verified"
         return "persisted-runs-replayed-and-verified"
 
-    @property
-    def result_id(self) -> str:
-        validate_cohort_performance_production_slice_result(self)
-        return semantic_id(
-            COHORT_PERFORMANCE_PRODUCTION_SLICE_VERSION,
-            self._content_mapping(),
-        )
-
-    def to_mapping(self) -> dict[str, object]:
-        """Return the receipt already replayed by :func:`run_*`.
-
-        Public emission is intentionally expensive: it replays the complete
-        retained-source/clone/slice chain and rechecks live origin bindings.
-        Internal runner code uses private unchecked fields only after that
-        boundary has been established.
-        """
-
-        validate_cohort_performance_production_slice_result(self)
+    def _unchecked_mapping(self) -> dict[str, object]:
         content = self._content_mapping()
         return {
             "claim_boundary": {
@@ -238,6 +223,75 @@ class CohortPerformanceProductionSliceResult:
             ),
             **content,
         }
+
+    @property
+    def result_id(self) -> str:
+        validate_cohort_performance_production_slice_result(self)
+        return semantic_id(
+            COHORT_PERFORMANCE_PRODUCTION_SLICE_VERSION,
+            self._content_mapping(),
+        )
+
+    def to_mapping(self) -> dict[str, object]:
+        """Return the receipt already replayed by :func:`run_*`.
+
+        Public emission is intentionally expensive: it replays the complete
+        retained-source/clone/slice chain and rechecks live origin bindings.
+        Internal runner code uses private unchecked fields only after that
+        boundary has been established.
+        """
+
+        validate_cohort_performance_production_slice_result(self)
+        return self._unchecked_mapping()
+
+
+@dataclass(frozen=True, slots=True)
+class _CapturedProductionResult:
+    """One same-call public mapping from a freshly completed invocation."""
+
+    result: CohortPerformanceProductionSliceResult
+    mapping: Mapping[str, object]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.result, CohortPerformanceProductionSliceResult):
+            raise CohortPerformanceProductionSliceError(
+                "captured production result is not typed"
+            )
+        self.result.__post_init__()
+        if not isinstance(self.mapping, Mapping):
+            raise CohortPerformanceProductionSliceError(
+                "captured production mapping is invalid"
+            )
+
+
+_PRODUCTION_RESULT_CAPTURE: ContextVar[list[_CapturedProductionResult] | None] = (
+    ContextVar("cohort_performance_production_result_capture", default=None)
+)
+
+
+@contextmanager
+def _capture_production_results() -> Iterator[list[_CapturedProductionResult]]:
+    """Capture fresh result mappings only within one private lexical stack."""
+
+    captured: list[_CapturedProductionResult] = []
+    token = _PRODUCTION_RESULT_CAPTURE.set(captured)
+    try:
+        yield captured
+    finally:
+        _PRODUCTION_RESULT_CAPTURE.reset(token)
+
+
+def _record_production_result(
+    result: CohortPerformanceProductionSliceResult,
+) -> None:
+    captured = _PRODUCTION_RESULT_CAPTURE.get()
+    if captured is not None:
+        captured.append(
+            _CapturedProductionResult(
+                result=result,
+                mapping=result._unchecked_mapping(),
+            )
+        )
 
 
 def _require_ready_runtime(
@@ -407,7 +461,7 @@ def run_cohort_performance_production_slice(
         raise CohortPerformanceProductionSliceError(
             "production operation produced no result"
         )
-    return CohortPerformanceProductionSliceResult(
+    result = CohortPerformanceProductionSliceResult(
         source_contract=contract,
         readiness=readiness,
         clone_plan=clone_plan,
@@ -416,12 +470,12 @@ def run_cohort_performance_production_slice(
         origins_after=after,
         engine_write_permission_requested=permissions.allow_engine_writes,
     )
+    _record_production_result(result)
+    return result
 
 
-def run_cohort_performance_production_slice_from_frozen_inputs(
-    base_manifest: CohortManifest,
-    binding_policy: CandidateExpansionSourceBindingPolicy,
-    operator_store_bindings: Mapping[str, Path],
+def _run_cohort_performance_production_slice_mapping(
+    source_contract: ExpandedCohortSourceContract,
     clone_root: Path,
     *,
     exact_window_ids: tuple[str, ...] = (),
@@ -429,9 +483,34 @@ def run_cohort_performance_production_slice_from_frozen_inputs(
     permissions: CohortPerformanceProductionSlicePermissions = (
         CohortPerformanceProductionSlicePermissions()
     ),
-) -> CohortPerformanceProductionSliceResult:
-    """Rebuild the exact binding contract before one production invocation."""
+) -> Mapping[str, object]:
+    """Return the mapping captured by this exact completed invocation.
 
+    This private CLI seam avoids a second immediate full replay. It accepts no
+    preconstructed result and retains no witness after the lexical call.
+    """
+
+    with _capture_production_results() as captured:
+        result = run_cohort_performance_production_slice(
+            source_contract,
+            clone_root,
+            exact_window_ids=exact_window_ids,
+            max_windows=max_windows,
+            permissions=permissions,
+        )
+    matching = tuple(item for item in captured if item.result is result)
+    if len(matching) != 1:
+        raise CohortPerformanceProductionSliceError(
+            "production invocation did not emit one lexical result witness"
+        )
+    return matching[0].mapping
+
+
+def _build_source_contract_from_frozen_inputs(
+    base_manifest: CohortManifest,
+    binding_policy: CandidateExpansionSourceBindingPolicy,
+    operator_store_bindings: Mapping[str, Path],
+) -> ExpandedCohortSourceContract:
     if not isinstance(base_manifest, CohortManifest):
         raise CohortPerformanceProductionSliceError("base manifest is not typed")
     if not isinstance(binding_policy, CandidateExpansionSourceBindingPolicy):
@@ -451,7 +530,57 @@ def run_cohort_performance_production_slice_from_frozen_inputs(
         raise CohortPerformanceProductionSliceError(
             "base manifest/binding replay failed"
         ) from exc
+    return source_contract
+
+
+def run_cohort_performance_production_slice_from_frozen_inputs(
+    base_manifest: CohortManifest,
+    binding_policy: CandidateExpansionSourceBindingPolicy,
+    operator_store_bindings: Mapping[str, Path],
+    clone_root: Path,
+    *,
+    exact_window_ids: tuple[str, ...] = (),
+    max_windows: int = MAX_SLICE_WINDOWS,
+    permissions: CohortPerformanceProductionSlicePermissions = (
+        CohortPerformanceProductionSlicePermissions()
+    ),
+) -> CohortPerformanceProductionSliceResult:
+    """Rebuild the exact binding contract before one production invocation."""
+
+    source_contract = _build_source_contract_from_frozen_inputs(
+        base_manifest,
+        binding_policy,
+        operator_store_bindings,
+    )
     return run_cohort_performance_production_slice(
+        source_contract,
+        clone_root,
+        exact_window_ids=exact_window_ids,
+        max_windows=max_windows,
+        permissions=permissions,
+    )
+
+
+def _run_cohort_performance_production_slice_mapping_from_frozen_inputs(
+    base_manifest: CohortManifest,
+    binding_policy: CandidateExpansionSourceBindingPolicy,
+    operator_store_bindings: Mapping[str, Path],
+    clone_root: Path,
+    *,
+    exact_window_ids: tuple[str, ...] = (),
+    max_windows: int = MAX_SLICE_WINDOWS,
+    permissions: CohortPerformanceProductionSlicePermissions = (
+        CohortPerformanceProductionSlicePermissions()
+    ),
+) -> Mapping[str, object]:
+    """Rebuild frozen bindings and emit one same-call production mapping."""
+
+    source_contract = _build_source_contract_from_frozen_inputs(
+        base_manifest,
+        binding_policy,
+        operator_store_bindings,
+    )
+    return _run_cohort_performance_production_slice_mapping(
         source_contract,
         clone_root,
         exact_window_ids=exact_window_ids,

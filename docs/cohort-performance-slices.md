@@ -175,3 +175,10 @@ verified origin/analysis-clone state. It explicitly does not attest historical
 absence of network execution, clone materialization, derived-evidence writes,
 report publication, fitting, or scoring. Permissions are configuration, not a
 side-effect receipt.
+
+The CLI emits a private lexical mapping captured from the exact invocation it
+just completed. That avoids immediately replaying the entire corpus a second
+time solely to serialize stdout. The capture accepts no preconstructed result,
+is identity-bound to the returned object, and is discarded when the call
+returns. Public result IDs and `to_mapping()` remain fail-closed full replays;
+there is no cross-call or filesystem-state cache.

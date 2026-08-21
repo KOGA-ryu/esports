@@ -411,10 +411,6 @@ class CohortPerformanceProductionTests(unittest.TestCase):
                 snapshot_cohort_analysis_store_origins(plan)
 
     def test_cli_dry_run_passes_no_engine_permission_and_writes_nothing(self) -> None:
-        class FakeResult:
-            def to_mapping(self) -> dict[str, object]:
-                return {"mode": "dry-run-read-only"}
-
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             manifest = root / "manifest.json"
@@ -437,8 +433,8 @@ class CohortPerformanceProductionTests(unittest.TestCase):
                 ),
                 patch.object(
                     cli,
-                    "run_cohort_performance_production_slice_from_frozen_inputs",
-                    return_value=FakeResult(),
+                    "_run_cohort_performance_production_slice_mapping_from_frozen_inputs",
+                    return_value={"mode": "dry-run-read-only"},
                 ) as run,
             ):
                 status = cli.main(
@@ -457,6 +453,50 @@ class CohortPerformanceProductionTests(unittest.TestCase):
             self.assertEqual(0, status)
             self.assertEqual(before, tuple(root.iterdir()))
             self.assertFalse(run.call_args.kwargs["permissions"].allow_engine_writes)
+
+    def test_same_call_mapping_matches_public_replay_without_replaying_twice(self) -> None:
+        self.assertIsNone(production._PRODUCTION_RESULT_CAPTURE.get())
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            _source, manifest, clone_root, contract, readiness = self._synthetic_ready_chain(root)
+            with (
+                patch.object(
+                    production,
+                    "_require_ready_runtime",
+                    return_value=(contract, readiness, manifest),
+                ),
+                patch.object(
+                    ExpandedCohortSourceContract,
+                    "_content_mapping",
+                    return_value={"synthetic": "contract"},
+                ),
+                patch.object(
+                    ExpandedCohortSourceContract,
+                    "_unchecked_contract_id",
+                    new_callable=PropertyMock,
+                    return_value="synthetic-contract-id",
+                ),
+                patch.object(
+                    ExpandedCohortAnalysisReadiness,
+                    "_content_mapping",
+                    return_value={"synthetic": "readiness"},
+                ),
+            ):
+                expected = production.run_cohort_performance_production_slice(
+                    contract,
+                    clone_root,
+                ).to_mapping()
+                with patch.object(
+                    production,
+                    "validate_cohort_performance_production_slice_result",
+                    side_effect=AssertionError("same-call mapping replayed result"),
+                ):
+                    actual = production._run_cohort_performance_production_slice_mapping(
+                        contract,
+                        clone_root,
+                    )
+            self.assertEqual(expected, actual)
+        self.assertIsNone(production._PRODUCTION_RESULT_CAPTURE.get())
 
     def test_forged_origin_snapshot_cannot_pass_its_typed_validation(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

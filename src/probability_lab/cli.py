@@ -97,7 +97,7 @@ from probability_lab.cohort_candidate_expansion_source_binding import (
 from probability_lab.cohort import load_cohort_manifest
 from probability_lab.cohort_performance_production import (
     CohortPerformanceProductionSlicePermissions,
-    run_cohort_performance_production_slice_from_frozen_inputs,
+    _run_cohort_performance_production_slice_mapping_from_frozen_inputs,
 )
 from probability_lab.cohort_candidate_expansion_acquisition import (
     execute_cohort_candidate_expansion_acquisition_from_file,
@@ -790,7 +790,7 @@ def _run_chess_cohort_performance_slice(args: argparse.Namespace) -> int:
     binding_policy_path = _absolute_path(args.binding_policy, "--binding-policy")
     store_bindings_path = _absolute_path(args.store_bindings, "--store-bindings")
     clone_root = _absolute_path(args.clone_root, "--clone-root")
-    result = run_cohort_performance_production_slice_from_frozen_inputs(
+    mapping = _run_cohort_performance_production_slice_mapping_from_frozen_inputs(
         load_cohort_manifest(manifest_path),
         load_candidate_expansion_source_binding_policy(binding_policy_path),
         load_candidate_expansion_operator_store_bindings(store_bindings_path),
@@ -801,7 +801,7 @@ def _run_chess_cohort_performance_slice(args: argparse.Namespace) -> int:
             allow_engine_writes=args.allow_engine_writes
         ),
     )
-    _print_json(result.to_mapping())
+    _print_json(mapping)
     return 0
 
 
