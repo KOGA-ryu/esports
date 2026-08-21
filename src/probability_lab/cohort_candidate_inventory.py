@@ -28,19 +28,19 @@ from probability_lab.candidate_inventory import (
     validate_game_candidate_inventory_bytes,
     write_game_candidate_inventory,
 )
-from probability_lab.classification_evidence import read_classification_evidence
 from probability_lab.cohort import (
     CohortManifest,
     build_cohort_player_profile_evidence,
     load_cohort_manifest,
 )
 from probability_lab.domain import DomainValidationError
-from probability_lab.move_evidence import read_move_game_evidence
 from probability_lab.opening_classification import (
     OpeningBook,
     load_bundled_lichess_openings,
 )
-from probability_lab.performance_replay import read_persisted_performance_runs
+from probability_lab.profile_evidence import (
+    _capture_player_profile_evidence_replay_witnesses,
+)
 
 
 COHORT_CANDIDATE_INVENTORY_WORKFLOW_VERSION = (
@@ -291,11 +291,22 @@ def _rebuild_cohort_game_candidate_inventory(
 
     acquisitions: list[CandidateAcquisition] = []
     for player in manifest.players:
-        artifact = build_cohort_player_profile_evidence(
-            manifest,
-            player.username,
-            opening_book=book,
-        )
+        with _capture_player_profile_evidence_replay_witnesses() as captured_replays:
+            artifact = build_cohort_player_profile_evidence(
+                manifest,
+                player.username,
+                opening_book=book,
+            )
+            matching_replays = tuple(
+                item
+                for item in captured_replays
+                if item.artifact is artifact
+            )
+            if len(matching_replays) != 1:
+                raise CohortCandidateInventoryError(
+                    "profile build did not retain one exact lexical source replay"
+                )
+            replay = matching_replays[0]
         lineage_by_game = {
             item.source_game_id: item
             for item in artifact.profile_batch.verified_lineage
@@ -304,13 +315,10 @@ def _rebuild_cohort_game_candidate_inventory(
             item.source_game_id: item
             for item in artifact.profile_batch.rated_partition.entries
         }
-        runs = read_persisted_performance_runs(
-            player.store_path,
-            run_ids=artifact.profile_batch.selection.source_run_ids,
-            bounds=artifact.profile_batch.bounds.replay_bounds(),
-        )
+        derived_by_key = replay.derived_by_key()
         profile_receipt_ids: tuple[str, str, str, str] | None = None
-        for run in runs:
+        consumed_keys: set[tuple[str, str]] = set()
+        for run in replay.runs:
             for analysis in run.games:
                 if profile_receipt_ids is None:
                     # These content IDs bind the same immutable player-profile
@@ -329,22 +337,16 @@ def _rebuild_cohort_game_candidate_inventory(
                     source_rated_partition_id,
                 ) = profile_receipt_ids
                 game_id = analysis.game.source_game_id
+                key = (run.run_id, game_id)
                 try:
                     lineage = lineage_by_game[game_id]
                     partition_entry = partition_by_game[game_id]
+                    move, classification = derived_by_key[key]
                 except KeyError as exc:
                     raise CohortCandidateInventoryError(
                         "profile replay is absent from complete verified lineage"
                     ) from exc
-                move = read_move_game_evidence(
-                    player.store_path,
-                    lineage.move_evidence_id,
-                )
-                classification = read_classification_evidence(
-                    player.store_path,
-                    lineage.classification_evidence_id,
-                    book=book,
-                )
+                consumed_keys.add(key)
                 acquisitions.append(
                     CandidateAcquisition(
                         manifest_id=manifest.manifest_id,
@@ -366,6 +368,10 @@ def _rebuild_cohort_game_candidate_inventory(
                     raise CohortCandidateInventoryError(
                         "manifest acquisitions exceed the selected bound"
                     )
+        if consumed_keys != set(derived_by_key):
+            raise CohortCandidateInventoryError(
+                "profile lexical replay contains unconsumed derived evidence"
+            )
     # Every item was constructed as a frozen CandidateAcquisition in this
     # lexical call and therefore completed its full post-init source replay.
     # The private inventory derivation preserves one physical rebuild without

@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from analysis_integration_support import tree_snapshot
 from probability_lab import profile_evidence as profile_evidence_module
+from probability_lab import profile_adapter as profile_adapter_module
 from probability_lab.pregame_ratings import (
     RatingAvailabilityPolicy,
     resolve_walk_forward_pregame_ratings,
@@ -31,11 +32,20 @@ class PlayerProfileEvidenceTests(unittest.TestCase):
             database_path = root / "lab.sqlite3"
             run, book, selection = _fixture(database_path)
             before = tree_snapshot(root)
-            with patch.object(
-                profile_evidence_module,
-                "read_persisted_performance_runs",
-                wraps=profile_evidence_module.read_persisted_performance_runs,
-            ) as replay:
+            with (
+                patch.object(
+                    profile_adapter_module,
+                    "read_persisted_performance_runs",
+                    wraps=profile_adapter_module.read_persisted_performance_runs,
+                ) as adapter_replay,
+                patch.object(
+                    profile_evidence_module,
+                    "read_persisted_performance_runs",
+                    wraps=profile_evidence_module.read_persisted_performance_runs,
+                ) as artifact_replay,
+                profile_evidence_module._capture_player_profile_evidence_replay_witnesses()
+                as captured,
+            ):
                 first = build_player_profile_evidence(
                     database_path,
                     selection=selection,
@@ -51,7 +61,10 @@ class PlayerProfileEvidenceTests(unittest.TestCase):
             after = tree_snapshot(root)
 
         self.assertEqual(before, after)
-        self.assertEqual(1, replay.call_count)
+        self.assertEqual(1, adapter_replay.call_count)
+        self.assertEqual(1, artifact_replay.call_count)
+        self.assertEqual(1, len(captured))
+        self.assertIs(first, captured[0].artifact)
         self.assertEqual(first, second)
         self.assertEqual(first.artifact_id, second.artifact_id)
         self.assertEqual(PLAYER_PROFILE_EVIDENCE_CONTRACT_VERSION, first.contract_version)

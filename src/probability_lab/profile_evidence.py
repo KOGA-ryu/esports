@@ -16,16 +16,20 @@ fits matchup coefficients, or represents over-the-board/tournament evidence.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import re
+from typing import Iterator
 
 from probability_lab.canonical import canonical_json, semantic_id
 from probability_lab.domain import DomainValidationError, require_utc, utc_text
 from probability_lab.opening_classification import OpeningBook
 from probability_lab.performance import performance_game_fingerprint
 from probability_lab.performance_replay import (
+    PersistedPerformanceRun,
     performance_analysis_digest,
     read_persisted_performance_runs,
 )
@@ -48,7 +52,8 @@ from probability_lab.profile_adapter import (
     ProfileEvidenceLineage,
     ProfileMetricVocabulary,
     ProfileObservationBatch,
-    read_player_profile_observations,
+    _ProfileObservationReplayWitness,
+    _read_player_profile_observations_with_replay,
 )
 
 
@@ -615,6 +620,82 @@ class PlayerProfileEvidenceArtifact:
         return mapping
 
 
+@dataclass(frozen=True, slots=True)
+class _PlayerProfileEvidenceReplayWitness:
+    """Private same-call source objects bound to one finished profile artifact."""
+
+    artifact: PlayerProfileEvidenceArtifact
+    runs: tuple[PersistedPerformanceRun, ...]
+    observation_replay: _ProfileObservationReplayWitness
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.artifact, PlayerProfileEvidenceArtifact):
+            raise ProfileEvidenceError("captured profile artifact must be typed")
+        if type(self.runs) is not tuple or any(
+            not isinstance(item, PersistedPerformanceRun) for item in self.runs
+        ):
+            raise ProfileEvidenceError("captured profile runs must be typed")
+        if not isinstance(
+            self.observation_replay, _ProfileObservationReplayWitness
+        ) or self.observation_replay.batch is not self.artifact.profile_batch:
+            raise ProfileEvidenceError(
+                "captured profile evidence differs from its observation replay"
+            )
+        if tuple(item.run_id for item in self.runs) != (
+            self.artifact.profile_batch.selection.source_run_ids
+        ):
+            raise ProfileEvidenceError("captured profile runs differ from selection")
+        replay_keys = {
+            (run.run_id, analysis.game.source_game_id)
+            for run in self.runs
+            for analysis in run.games
+        }
+        if replay_keys != set(self.observation_replay.derived_by_key()):
+            raise ProfileEvidenceError(
+                "captured profile performance and derived replay differ"
+            )
+
+    def derived_by_key(self):
+        return self.observation_replay.derived_by_key()
+
+
+_PROFILE_EVIDENCE_REPLAY_WITNESS_CAPTURE: ContextVar[
+    list[_PlayerProfileEvidenceReplayWitness] | None
+] = ContextVar("player_profile_evidence_replay_witness_capture", default=None)
+
+
+@contextmanager
+def _capture_player_profile_evidence_replay_witnesses() -> Iterator[
+    list[_PlayerProfileEvidenceReplayWitness]
+]:
+    """Capture one finished artifact's source replay in a private call stack."""
+
+    captured: list[_PlayerProfileEvidenceReplayWitness] = []
+    token = _PROFILE_EVIDENCE_REPLAY_WITNESS_CAPTURE.set(captured)
+    try:
+        yield captured
+    finally:
+        _PROFILE_EVIDENCE_REPLAY_WITNESS_CAPTURE.reset(token)
+
+
+def _record_player_profile_evidence_replay_witness(
+    *,
+    artifact: PlayerProfileEvidenceArtifact,
+    runs: tuple[PersistedPerformanceRun, ...],
+    observation_replay: _ProfileObservationReplayWitness,
+) -> None:
+    capture = _PROFILE_EVIDENCE_REPLAY_WITNESS_CAPTURE.get()
+    if capture is None:
+        return
+    capture.append(
+        _PlayerProfileEvidenceReplayWitness(
+            artifact=artifact,
+            runs=runs,
+            observation_replay=observation_replay,
+        )
+    )
+
+
 def render_player_profile_evidence_bytes(
     artifact: PlayerProfileEvidenceArtifact,
 ) -> bytes:
@@ -664,7 +745,7 @@ def build_player_profile_evidence(
     if rating_bounds is not None and not isinstance(rating_bounds, PregameRatingBounds):
         raise ProfileEvidenceError("rating_bounds must be PregameRatingBounds or None")
 
-    profile_batch = read_player_profile_observations(
+    profile_batch, observation_replay = _read_player_profile_observations_with_replay(
         database_path,
         selection=selection,
         opening_book=opening_book,
@@ -761,6 +842,11 @@ def build_player_profile_evidence(
     # Enforce the exact full-mapping-plus-LF publication bound before the
     # public builder accepts and returns the composed artifact.
     render_player_profile_evidence_bytes(artifact)
+    _record_player_profile_evidence_replay_witness(
+        artifact=artifact,
+        runs=runs,
+        observation_replay=observation_replay,
+    )
     return artifact
 
 

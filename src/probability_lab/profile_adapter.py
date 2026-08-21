@@ -9,13 +9,14 @@ one exact engine, move vocabulary, and opening corpus lineage.
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import re
 import sqlite3
-from typing import Sequence
+from typing import Iterator, Sequence
 
 from probability_lab.canonical import semantic_id
 from probability_lab.chess_classification import (
@@ -72,6 +73,7 @@ from probability_lab.performance_replay import (
     MAX_REPLAY_POSITIONS,
     MAX_REPLAY_TRANSITIONS,
     PerformanceReplayBounds,
+    PersistedPerformanceRun,
     performance_analysis_digest,
     read_persisted_performance_runs,
 )
@@ -1056,6 +1058,177 @@ class ProfileObservationBatch:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _ProfileDerivedReplayEntry:
+    """One private typed derived-evidence row retained from the bulk replay."""
+
+    source_run_id: str
+    source_game_id: str
+    move: MoveGameEvidence
+    classification: GameClassificationEvidence
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.move, MoveGameEvidence) or not isinstance(
+            self.classification, GameClassificationEvidence
+        ):
+            raise ProfileAdapterError("captured derived evidence must be typed")
+        if (
+            self.move.source_run_id != self.source_run_id
+            or self.classification.source_run_id != self.source_run_id
+            or self.move.source_game_id != self.source_game_id
+            or self.classification.source_game_id != self.source_game_id
+        ):
+            raise ProfileAdapterError("captured derived evidence crosses lineage")
+
+
+@dataclass(frozen=True, slots=True)
+class _ProfileObservationReplayWitness:
+    """Private same-call receipt for already-verified persisted source objects."""
+
+    batch: ProfileObservationBatch
+    runs: tuple[PersistedPerformanceRun, ...]
+    derived: tuple[_ProfileDerivedReplayEntry, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.batch, ProfileObservationBatch):
+            raise ProfileAdapterError("captured profile batch must be typed")
+        if type(self.runs) is not tuple or any(
+            not isinstance(item, PersistedPerformanceRun) for item in self.runs
+        ):
+            raise ProfileAdapterError("captured performance runs must be typed")
+        if type(self.derived) is not tuple or any(
+            not isinstance(item, _ProfileDerivedReplayEntry) for item in self.derived
+        ):
+            raise ProfileAdapterError("captured derived replay must be typed")
+        if tuple(item.run_id for item in self.runs) != self.batch.selection.source_run_ids:
+            raise ProfileAdapterError("captured runs differ from the profile selection")
+
+        performance_keys = tuple(
+            (run.run_id, analysis.game.source_game_id)
+            for run in self.runs
+            for analysis in run.games
+        )
+        derived_keys = tuple(
+            (item.source_run_id, item.source_game_id) for item in self.derived
+        )
+        lineage_keys = tuple(
+            (item.source_run_id, item.source_game_id)
+            for item in self.batch.verified_lineage
+        )
+        if (
+            len(set(performance_keys)) != len(performance_keys)
+            or len(set(derived_keys)) != len(derived_keys)
+            or set(performance_keys) != set(derived_keys)
+            or set(performance_keys) != set(lineage_keys)
+        ):
+            raise ProfileAdapterError(
+                "captured performance, derived, and profile replay differ"
+            )
+        lineage_by_key = {
+            (item.source_run_id, item.source_game_id): item
+            for item in self.batch.verified_lineage
+        }
+        if any(
+            row.move.source_game_fingerprint
+            != lineage_by_key[key].source_game_fingerprint
+            or row.classification.source_game_fingerprint
+            != lineage_by_key[key].source_game_fingerprint
+            or row.move.source_engine_config_id
+            != self.batch.selection.expected_engine_config_id
+            or row.classification.source_engine_config_id
+            != self.batch.selection.expected_engine_config_id
+            or row.move.parameters.vocabulary_id
+            != self.batch.selection.move_vocabulary_id
+            or row.classification.corpus.corpus_id
+            != self.batch.selection.opening_corpus_id
+            for row in self.derived
+            for key in ((row.source_run_id, row.source_game_id),)
+        ):
+            raise ProfileAdapterError("captured derived evidence differs from lineage")
+
+    def derived_by_key(
+        self,
+    ) -> dict[tuple[str, str], tuple[MoveGameEvidence, GameClassificationEvidence]]:
+        return {
+            (item.source_run_id, item.source_game_id): (
+                item.move,
+                item.classification,
+            )
+            for item in self.derived
+        }
+
+
+_PROFILE_REPLAY_WITNESS_CAPTURE: ContextVar[
+    list[_ProfileObservationReplayWitness] | None
+] = ContextVar("profile_observation_replay_witness_capture", default=None)
+
+
+def _record_profile_observation_replay_witness(
+    *,
+    batch: ProfileObservationBatch,
+    runs: tuple[PersistedPerformanceRun, ...],
+    derived: dict[
+        tuple[str, str], tuple[MoveGameEvidence, GameClassificationEvidence]
+    ],
+) -> None:
+    capture = _PROFILE_REPLAY_WITNESS_CAPTURE.get()
+    if capture is None:
+        return
+    capture.append(
+        _ProfileObservationReplayWitness(
+            batch=batch,
+            runs=runs,
+            derived=tuple(
+                _ProfileDerivedReplayEntry(
+                    source_run_id=key[0],
+                    source_game_id=key[1],
+                    move=value[0],
+                    classification=value[1],
+                )
+                for key, value in sorted(derived.items())
+            ),
+        )
+    )
+
+
+@contextmanager
+def _capture_profile_observation_replay_witnesses() -> Iterator[
+    list[_ProfileObservationReplayWitness]
+]:
+    """Capture already-verified source objects in one private lexical stack."""
+
+    captured: list[_ProfileObservationReplayWitness] = []
+    token = _PROFILE_REPLAY_WITNESS_CAPTURE.set(captured)
+    try:
+        yield captured
+    finally:
+        _PROFILE_REPLAY_WITNESS_CAPTURE.reset(token)
+
+
+def _read_player_profile_observations_with_replay(
+    database_path: Path,
+    *,
+    selection: ProfileAdapterSelection,
+    opening_book: OpeningBook,
+    bounds: ProfileAdapterBounds,
+) -> tuple[ProfileObservationBatch, _ProfileObservationReplayWitness]:
+    """Return one public-equivalent batch plus its same-call private replay."""
+
+    with _capture_profile_observation_replay_witnesses() as captured:
+        batch = read_player_profile_observations(
+            database_path,
+            selection=selection,
+            opening_book=opening_book,
+            bounds=bounds,
+        )
+        matching = tuple(item for item in captured if item.batch is batch)
+        if len(matching) != 1:
+            raise ProfileAdapterError(
+                "profile adapter did not retain one exact lexical replay"
+            )
+        return batch, matching[0]
+
+
 def _group_by_evidence_id(rows: Sequence[sqlite3.Row]) -> dict[str, list[sqlite3.Row]]:
     return _group_rows(rows)
 
@@ -1950,7 +2123,7 @@ def read_player_profile_observations(
                 vocabulary=vocabulary,
             )
         )
-    return ProfileObservationBatch(
+    batch = ProfileObservationBatch(
         selection=selection,
         bounds=bounds,
         vocabulary=vocabulary,
@@ -1966,6 +2139,12 @@ def read_player_profile_observations(
             )
         ),
     )
+    _record_profile_observation_replay_witness(
+        batch=batch,
+        runs=runs,
+        derived=derived,
+    )
+    return batch
 
 
 __all__ = [

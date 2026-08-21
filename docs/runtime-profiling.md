@@ -103,6 +103,15 @@ typed source evidence at construction. The private same-call inventory builder
 does not immediately repeat that validation; any later public inventory claim
 still performs its normal complete replay.
 
+The profile adapter already reconstructs complete persisted performance runs
+and bulk move/classification evidence before it can emit a profile batch. During
+one cohort-inventory call, a private context-local witness retains those typed
+objects and binds them by object identity to the finished profile artifact. The
+inventory consumes the artifact's second performance replay plus the adapter's
+bulk derived replay instead of reopening every game. The witness is not a DTO,
+cache, source receipt, or public input; a standalone profile/inventory call
+still rereads and validates its sources independently.
+
 Future game-level analytical tables should use a typed columnar or relational
 format such as Arrow/Parquet or SQLite after a separate schema milestone.
 Changing the accepted v1 canonical JSON bytes or semantic IDs is not part of

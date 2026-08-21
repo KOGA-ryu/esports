@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 import hashlib
 from pathlib import Path
@@ -20,6 +21,38 @@ from test_candidate_inventory import MANIFEST_ID, _acquisitions
 
 
 class CohortCandidateInventoryTests(unittest.TestCase):
+    def test_rebuild_requires_identity_bound_profile_replay(self) -> None:
+        profile_batch = SimpleNamespace()
+        profile = SimpleNamespace(profile_batch=profile_batch)
+        unrelated = SimpleNamespace(artifact=SimpleNamespace())
+        manifest = SimpleNamespace(
+            analysis=SimpleNamespace(opening_corpus_id="corpus:a"),
+            players=(SimpleNamespace(username="alpha"),),
+        )
+        book = SimpleNamespace(corpus_id="corpus:a")
+        with (
+            patch.object(cohort_inventory, "CohortManifest", object),
+            patch.object(cohort_inventory, "OpeningBook", object),
+            patch.object(
+                cohort_inventory,
+                "build_cohort_player_profile_evidence",
+                return_value=profile,
+            ),
+            patch.object(
+                cohort_inventory,
+                "_capture_player_profile_evidence_replay_witnesses",
+                return_value=nullcontext([unrelated]),
+            ),
+        ):
+            with self.assertRaisesRegex(
+                cohort_inventory.CohortCandidateInventoryError,
+                "one exact lexical source replay",
+            ):
+                cohort_inventory._rebuild_cohort_game_candidate_inventory(
+                    manifest,
+                    opening_book=book,
+                )
+
     def test_profile_content_ids_are_materialized_once_per_player(self) -> None:
         counters = {
             "artifact_id": 0,
@@ -79,6 +112,22 @@ class CohortCandidateInventoryTests(unittest.TestCase):
             SimpleNamespace(game=SimpleNamespace(source_game_id=item.source_game_id))
             for item in lineages
         )
+        artifact = Artifact()
+        move_by_game = {item.source_game_id: object() for item in lineages}
+        classification_by_game = {
+            item.source_game_id: object() for item in lineages
+        }
+        replay = SimpleNamespace(
+            artifact=artifact,
+            runs=(SimpleNamespace(run_id="run:a", games=analyses),),
+            derived_by_key=lambda: {
+                ("run:a", item.source_game_id): (
+                    move_by_game[item.source_game_id],
+                    classification_by_game[item.source_game_id],
+                )
+                for item in lineages
+            },
+        )
         manifest = SimpleNamespace(
             manifest_id=MANIFEST_ID,
             analysis=SimpleNamespace(opening_corpus_id="corpus:a"),
@@ -94,18 +143,12 @@ class CohortCandidateInventoryTests(unittest.TestCase):
             patch.object(
                 cohort_inventory,
                 "build_cohort_player_profile_evidence",
-                return_value=Artifact(),
+                return_value=artifact,
             ),
             patch.object(
                 cohort_inventory,
-                "read_persisted_performance_runs",
-                return_value=(SimpleNamespace(games=analyses),),
-            ),
-            patch.object(cohort_inventory, "read_move_game_evidence", return_value=object()),
-            patch.object(
-                cohort_inventory,
-                "read_classification_evidence",
-                return_value=object(),
+                "_capture_player_profile_evidence_replay_witnesses",
+                return_value=nullcontext([replay]),
             ),
             patch.object(
                 cohort_inventory,
@@ -161,6 +204,11 @@ class CohortCandidateInventoryTests(unittest.TestCase):
                 bounds=SimpleNamespace(replay_bounds=lambda: Mock()),
             )
         )
+        replay = SimpleNamespace(
+            artifact=profile,
+            runs=(),
+            derived_by_key=lambda: {},
+        )
         inventory = SimpleNamespace(
             inventory_id=semantic_id("chess-game-candidate-inventory-v1", {"fixture": True}),
             manifest_id=manifest_id,
@@ -181,8 +229,8 @@ class CohortCandidateInventoryTests(unittest.TestCase):
             ) as build_profile,
             patch.object(
                 cohort_inventory,
-                "read_persisted_performance_runs",
-                return_value=(),
+                "_capture_player_profile_evidence_replay_witnesses",
+                side_effect=lambda: nullcontext([replay]),
             ),
             patch.object(
                 cohort_inventory,

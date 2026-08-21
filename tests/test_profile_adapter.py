@@ -185,6 +185,42 @@ def _target_from_observation(
 
 
 class ProfileAdapterTests(unittest.TestCase):
+    def test_private_replay_witness_is_lexical_and_exactly_batch_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "analysis.sqlite3"
+            _, book, selection = _fixture(path)
+            with (
+                profile_adapter_module._capture_profile_observation_replay_witnesses()
+                as captured
+            ):
+                batch = read_player_profile_observations(
+                    path,
+                    selection=selection,
+                    opening_book=book,
+                    bounds=_bounds(),
+                )
+                self.assertEqual(1, len(captured))
+                witness = captured[0]
+                self.assertIs(batch, witness.batch)
+                self.assertEqual(selection.source_run_ids, tuple(
+                    item.run_id for item in witness.runs
+                ))
+                self.assertEqual(
+                    {
+                        (item.source_run_id, item.source_game_id)
+                        for item in batch.verified_lineage
+                    },
+                    set(witness.derived_by_key()),
+                )
+
+            read_player_profile_observations(
+                path,
+                selection=selection,
+                opening_book=book,
+                bounds=_bounds(),
+            )
+            self.assertEqual(1, len(captured))
+
     def test_opening_corpus_is_indexed_once_for_the_whole_selected_batch(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "lab.sqlite3"
