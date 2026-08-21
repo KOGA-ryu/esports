@@ -66,8 +66,16 @@ from probability_lab.candidate_expansion_source_binding import (
     load_candidate_expansion_operator_store_bindings,
     load_candidate_expansion_source_binding_policy,
 )
+from probability_lab.candidate_expansion_acquisition import (
+    CandidateExpansionAcquisitionPermissions,
+    load_candidate_expansion_acquisition_policy,
+    load_candidate_expansion_store_destinations,
+)
 from probability_lab.cohort_candidate_expansion_source_binding import (
     build_cohort_candidate_expansion_source_binding_from_file,
+)
+from probability_lab.cohort_candidate_expansion_acquisition import (
+    execute_cohort_candidate_expansion_acquisition_from_file,
 )
 from probability_lab.cohort_candidate_partition import (
     build_cohort_candidate_partition_from_file,
@@ -727,6 +735,79 @@ def _audit_chess_candidate_expansion_sources(args: argparse.Namespace) -> int:
         )
     result = build_cohort_candidate_expansion_source_binding_from_file(
         manifest_path,
+        **kwargs,
+    )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _acquire_chess_candidate_expansion_sources(args: argparse.Namespace) -> int:
+    """Checkpoint fixed player-month bundles; never analyze, fit, or score."""
+
+    manifest_path = _absolute_path(args.manifest, "--manifest")
+    checkpoint_directory = _absolute_path(
+        args.checkpoint_directory,
+        "--checkpoint-directory",
+    )
+    store_bindings_path = (
+        None
+        if args.store_bindings is None
+        else _absolute_path(args.store_bindings, "--store-bindings")
+    )
+    binding_policy_path = (
+        None
+        if args.binding_policy is None
+        else _absolute_path(args.binding_policy, "--binding-policy")
+    )
+    acquisition_policy_path = (
+        None
+        if args.acquisition_policy is None
+        else _absolute_path(args.acquisition_policy, "--acquisition-policy")
+    )
+    bindings = (
+        None
+        if store_bindings_path is None
+        else load_candidate_expansion_store_destinations(
+            store_bindings_path
+        )
+    )
+    kwargs: dict[str, object] = {
+        "checkpoint_directory": checkpoint_directory,
+        "operator_store_bindings": bindings,
+        "permissions": CandidateExpansionAcquisitionPermissions(
+            allow_source_writes=args.freeze_sources,
+            allow_network=args.live_source,
+        ),
+    }
+    if binding_policy_path is not None:
+        kwargs["binding_policy"] = load_candidate_expansion_source_binding_policy(
+            binding_policy_path
+        )
+    if acquisition_policy_path is not None:
+        kwargs["acquisition_policy"] = load_candidate_expansion_acquisition_policy(
+            acquisition_policy_path
+        )
+
+    def collector_factory(
+        player_id: str,
+        store_path: Path,
+    ) -> ChessComStandardSubsetCollector:
+        contact = args.contact or os.environ.get(
+            "PROBABILITY_LAB_CHESSCOM_CONTACT"
+        )
+        if not contact:
+            raise DomainValidationError(
+                "live fixed-month acquisition requires --contact or "
+                "PROBABILITY_LAB_CHESSCOM_CONTACT"
+            )
+        return ChessComStandardSubsetCollector(
+            ChessComHttpClient(live=True, contact=contact),
+            ChessComStandardSubsetEvidenceStore(store_path),
+        )
+
+    result = execute_cohort_candidate_expansion_acquisition_from_file(
+        manifest_path,
+        collector_factory=(collector_factory if args.live_source else None),
         **kwargs,
     )
     _print_json(result.to_mapping())
@@ -2159,6 +2240,58 @@ def build_parser() -> argparse.ArgumentParser:
     )
     source_binding_parser.set_defaults(
         handler=_audit_chess_candidate_expansion_sources
+    )
+
+    acquisition_parser = subparsers.add_parser(
+        "acquire-chess-candidate-expansion-sources",
+        help=(
+            "checkpoint exact fixed player-month bundles under separate "
+            "source-write and network permissions; never analyze, fit, or score"
+        ),
+    )
+    acquisition_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 frozen cohort manifest",
+    )
+    acquisition_parser.add_argument(
+        "--checkpoint-directory",
+        type=Path,
+        required=True,
+        help="existing absolute canonical private directory for mode-0600 checkpoints",
+    )
+    acquisition_parser.add_argument(
+        "--store-bindings",
+        type=Path,
+        help="absolute canonical private player-to-store binding JSON",
+    )
+    acquisition_parser.add_argument(
+        "--binding-policy",
+        type=Path,
+        help="optional exact-bundle source-binding policy JSON",
+    )
+    acquisition_parser.add_argument(
+        "--acquisition-policy",
+        type=Path,
+        help="optional fixed-month acquisition policy JSON",
+    )
+    acquisition_parser.add_argument(
+        "--freeze-sources",
+        action="store_true",
+        help="create or exactly reuse fixed-month source checkpoints",
+    )
+    acquisition_parser.add_argument(
+        "--live-source",
+        action="store_true",
+        help="permit missing fixed-month JSON/PGN requests; requires --freeze-sources",
+    )
+    acquisition_parser.add_argument(
+        "--contact",
+        help="public operator contact for the Chess.com User-Agent",
+    )
+    acquisition_parser.set_defaults(
+        handler=_acquire_chess_candidate_expansion_sources
     )
 
     candidate_partition_parser = subparsers.add_parser(

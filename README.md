@@ -696,6 +696,23 @@ identity. Omitting it produces explicit unbound statuses. An optional strict
 `--policy` supplies reviewed exact bundle selections; `--write` may publish
 only the canonical binding plan.
 
+Collect only the selected fixed historical months through the separate,
+permission-gated boundary documented in
+[`docs/candidate-expansion-acquisition.md`](docs/candidate-expansion-acquisition.md):
+
+```sh
+python -m probability_lab acquire-chess-candidate-expansion-sources \
+  --manifest /absolute/path/to/analysis-manifest.json \
+  --checkpoint-directory /absolute/private/checkpoints \
+  --store-bindings /absolute/private/store-bindings.json
+```
+
+Dry run is the default. `--freeze-sources` may checkpoint an already replayed
+single exact bundle without network; adding `--live-source` permits only the
+missing fixed-month JSON/PGN requests and may initialize a named absent store
+destination. The result never auto-selects a correction or emits a cohort
+source intent.
+
 For an archive month that mixes standard chess with unsupported variants, use
 the explicit additive quarantine contract (dry-run by default):
 
