@@ -10,14 +10,120 @@ from probability_lab.chess_classification import (
     CHESS_REPLAY_STATE_ID_VERSION,
     MAX_CLASSIFICATION_PLIES,
     ChessClassificationError,
+    _legal_uci_move_count,
     classify_performance_game,
     classify_uci_game,
+    legal_uci_moves,
     replay_uci_positions,
+    replay_uci_variation_from_fen,
 )
 from probability_lab.stockfish import UciGame
 
 
 class ChessClassificationTests(unittest.TestCase):
+    def test_arbitrary_fen_variations_are_legally_replayed_and_bounded(self) -> None:
+        start = replay_uci_positions((), match_id="variation-start")[0].fen
+        replayed = replay_uci_variation_from_fen(start, ("e2e4", "e7e5"))
+        self.assertEqual(start, replayed[0])
+        self.assertEqual(3, len(replayed))
+
+        castle = replay_uci_positions(
+            ("e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6"),
+            match_id="variation-castle",
+        )[-1].fen
+        self.assertEqual(
+            2, len(replay_uci_variation_from_fen(castle, ("e1g1",)))
+        )
+        en_passant = replay_uci_positions(
+            ("e2e4", "a7a6", "e4e5", "d7d5"),
+            match_id="variation-ep",
+        )[-1].fen
+        self.assertEqual(
+            2, len(replay_uci_variation_from_fen(en_passant, ("e5d6",)))
+        )
+        promotion = "7k/P7/8/8/8/8/8/7K w - - 0 1"
+        for suffix in "qrbn":
+            self.assertEqual(
+                2,
+                len(
+                    replay_uci_variation_from_fen(
+                        promotion, ("a7a8" + suffix,)
+                    )
+                ),
+            )
+
+        for fen, moves in (
+            (start, ("e2e5",)),
+            (start, ("e2e4", "e7e5", "e4e6")),
+            ("4r1k1/8/8/8/8/8/4R3/4K3 w - - 0 1", ("e2d2",)),
+            ("r3k2r/8/8/8/2b5/8/8/R3K2R w KQkq - 0 1", ("e1g1",)),
+            ("8/8/8/8/8/8/4k3/4K3 w - - 0 1", ("e1d1",)),
+        ):
+            with self.subTest(fen=fen, moves=moves), self.assertRaises(
+                ChessClassificationError
+            ):
+                replay_uci_variation_from_fen(fen, moves)
+
+        consumed = 0
+
+        def too_many_moves():
+            nonlocal consumed
+            for _ in range(100_000):
+                consumed += 1
+                yield "g1f3"
+
+        with self.assertRaisesRegex(ChessClassificationError, "exceeds"):
+            replay_uci_variation_from_fen(start, too_many_moves())
+        self.assertEqual(MAX_CLASSIFICATION_PLIES + 1, consumed)
+
+    def test_legal_move_enumerator_replays_exact_standard_state(self) -> None:
+        start = replay_uci_positions((), match_id="legal-start")[-1]
+        self.assertEqual(20, len(legal_uci_moves(start)))
+        self.assertIn("e2e4", legal_uci_moves(start))
+
+        mate = replay_uci_positions(
+            ("f2f3", "e7e5", "g2g4", "d8h4"), match_id="legal-mate"
+        )[-1]
+        self.assertTrue(mate.white.king_in_check)
+        self.assertEqual((), legal_uci_moves(mate))
+
+        castle = replay_uci_positions(
+            ("e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6"),
+            match_id="legal-castle",
+        )[-1]
+        self.assertIn("e1g1", legal_uci_moves(castle))
+
+        en_passant = replay_uci_positions(
+            ("e2e4", "a7a6", "e4e5", "d7d5"), match_id="legal-ep"
+        )[-1]
+        self.assertIn("e5d6", legal_uci_moves(en_passant))
+
+        promotion = replay_uci_positions(
+            (
+                "a2a4",
+                "h7h5",
+                "a4a5",
+                "h5h4",
+                "a5a6",
+                "h4h3",
+                "a6b7",
+                "h3g2",
+            ),
+            match_id="legal-promotion",
+        )[-1]
+        for suffix in "qrbn":
+            self.assertIn("b7a8" + suffix, legal_uci_moves(promotion))
+
+        for position in (start, mate, castle, en_passant, promotion):
+            self.assertEqual(
+                len(legal_uci_moves(position)),
+                _legal_uci_move_count(position, revalidate=True),
+            )
+
+        forged = object.__new__(type(start))
+        with self.assertRaisesRegex(ChessClassificationError, "structurally invalid"):
+            legal_uci_moves(forged)
+
     def test_stockfish_fen_semantics_and_effective_en_passant(self) -> None:
         after_e4 = replay_uci_positions(("e2e4",), match_id="e4")[-1]
         self.assertEqual(

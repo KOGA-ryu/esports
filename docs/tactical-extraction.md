@@ -28,9 +28,12 @@ The byte parser independently enforces the same ceiling. The parser:
 The 10,000-game ceiling applies to the complete PGN, not merely the selected
 slice. No SAN or second result token may appear after the first terminal result.
 
-Every tactical match identity binds the exact source SHA-256, global game
-number, normalized competitors, and replayed moves. An arbitrary PGN header can
-never mint an official-source identity. Exact HTTPS `chess.com` and
+The strict v4 tactical match identity binds the global game number, normalized
+competitors, and legally replayed moves. Exact source SHA-256 remains a
+separate source-provenance receipt and does not enter the game ID. Therefore
+permuting a validated Result token cannot perturb outcome-blind engine
+selection or tie-breaking. An arbitrary PGN header can never mint an
+official-source identity. Exact HTTPS `chess.com` and
 `www.chess.com` game URLs are canonicalized to
 `https://www.chess.com/game/{live|daily}/NUMBER` and preserved separately as
 `untrusted_pgn_header`. Credentials, ports, other hosts, HTTP, queries,

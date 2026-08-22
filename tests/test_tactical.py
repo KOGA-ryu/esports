@@ -157,17 +157,16 @@ class TacticalExtractionTests(unittest.TestCase):
             first.games[0].moves,
         )
         expected_match_id = semantic_id(
-            "tactical-pgn-game-v1",
+            "tactical-pgn-game-v2",
             {
                 "black_competitor_id": first.games[0].black_competitor_id,
                 "game_number": 1,
                 "moves": list(first.games[0].moves),
-                "source_content_sha256": first.source_content_sha256,
                 "white_competitor_id": first.games[0].white_competitor_id,
             },
         )
         self.assertEqual(expected_match_id, first.games[0].match_id)
-        self.assertTrue(first.games[0].match_id.startswith("tactical-pgn-game-v1:"))
+        self.assertTrue(first.games[0].match_id.startswith("tactical-pgn-game-v2:"))
         self.assertEqual(1, len(first.link_claims))
         self.assertEqual(first.games[0].match_id, first.link_claims[0].tactical_match_id)
         self.assertEqual(
@@ -175,6 +174,18 @@ class TacticalExtractionTests(unittest.TestCase):
             first.link_claims[0].claimed_url,
         )
         self.assertEqual("untrusted_pgn_header", first.link_claims[0].trust_state)
+
+        changed_outcome = parse_tactical_pgn(
+            FIXTURE.read_bytes().replace(b"1-0", b"0-1"),
+            source_id="synthetic-tactics",
+            resolved_path="/fixture/outcome-permuted.pgn",
+            max_games=10,
+        )
+        self.assertNotEqual(
+            first.source_content_sha256,
+            changed_outcome.source_content_sha256,
+        )
+        self.assertEqual(first.games, changed_outcome.games)
 
         two_games = FIXTURE.read_bytes() + b"\n" + FIXTURE.read_bytes().replace(
             b"123456", b"654321"
@@ -189,7 +200,7 @@ class TacticalExtractionTests(unittest.TestCase):
         self.assertEqual(2, second_slice.response_game_count)
         self.assertEqual(1, second_slice.game_offset)
         self.assertTrue(
-            second_slice.games[0].match_id.startswith("tactical-pgn-game-v1:")
+            second_slice.games[0].match_id.startswith("tactical-pgn-game-v2:")
         )
         self.assertEqual(
             "https://www.chess.com/game/live/654321",
@@ -266,7 +277,7 @@ class TacticalExtractionTests(unittest.TestCase):
                 )
                 self.assertEqual((), batch.link_claims)
                 self.assertTrue(
-                    batch.games[0].match_id.startswith("tactical-pgn-game-v1:")
+                    batch.games[0].match_id.startswith("tactical-pgn-game-v2:")
                 )
 
     def test_file_and_record_caps_fail_before_unbounded_processing(self) -> None:

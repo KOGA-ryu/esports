@@ -26,6 +26,7 @@ CHESS_POSITION_ID_VERSION = "standard-position-epd-v1"
 CHESS_REPLAY_STATE_ID_VERSION = "standard-replay-state-v1"
 MAX_CLASSIFICATION_PLIES = 700
 MAX_FEN_TEXT = 160
+MAX_STANDARD_LEGAL_MOVES = 218
 
 _FILES = "abcdefgh"
 _RANKS = "12345678"
@@ -844,6 +845,290 @@ def replay_uci_positions(
     return tuple(positions)
 
 
+def _state_from_canonical_fen(fen: object) -> _BoardState:
+    """Parse one bounded canonical six-field FEN into legal replay state."""
+
+    if (
+        not isinstance(fen, str)
+        or not 1 <= len(fen) <= MAX_FEN_TEXT
+        or any(character in fen for character in "\r\n\x00")
+    ):
+        raise ChessClassificationError("variation root FEN is missing or malformed")
+    fields = fen.split(" ")
+    if len(fields) != 6 or any(not field for field in fields):
+        raise ChessClassificationError(
+            "variation root FEN must contain exactly six fields"
+        )
+    placement, side_text, castling, en_passant, halfmove, fullmove = fields
+    side = "white" if side_text == "w" else "black" if side_text == "b" else None
+    if side is None:
+        raise ChessClassificationError("variation root FEN side is invalid")
+    if castling != "-" and castling != "".join(
+        right for right in "KQkq" if right in castling
+    ):
+        raise ChessClassificationError(
+            "variation root FEN castling rights are not canonical"
+        )
+    if en_passant != "-" and not re.fullmatch(r"[a-h][36]", en_passant):
+        raise ChessClassificationError(
+            "variation root FEN en-passant square is malformed"
+        )
+    if en_passant != "-":
+        expected_rank = "6" if side == "white" else "3"
+        if en_passant[1] != expected_rank:
+            raise ChessClassificationError(
+                "variation root FEN en-passant rank disagrees with its side"
+            )
+    try:
+        halfmove_clock = int(halfmove)
+        fullmove_number = int(fullmove)
+    except ValueError:
+        raise ChessClassificationError(
+            "variation root FEN move counters must be integers"
+        ) from None
+    if not 0 <= halfmove_clock <= MAX_CLASSIFICATION_PLIES:
+        raise ChessClassificationError(
+            "variation root FEN halfmove clock is outside the bound"
+        )
+    if not 1 <= fullmove_number <= MAX_CLASSIFICATION_PLIES // 2 + 1:
+        raise ChessClassificationError(
+            "variation root FEN fullmove number is outside the bound"
+        )
+    if en_passant != "-" and halfmove_clock != 0:
+        raise ChessClassificationError(
+            "variation root FEN en-passant state requires a zero halfmove clock"
+        )
+
+    board = _board_from_placement(placement)
+    parsed_castling = set() if castling == "-" else set(castling)
+    for right, king_square, rook_square, king, rook in (
+        ("K", (4, 0), (7, 0), "K", "R"),
+        ("Q", (4, 0), (0, 0), "K", "R"),
+        ("k", (4, 7), (7, 7), "k", "r"),
+        ("q", (4, 7), (0, 7), "k", "r"),
+    ):
+        if right in parsed_castling and (
+            board.get(king_square) != king or board.get(rook_square) != rook
+        ):
+            raise ChessClassificationError(
+                "variation root FEN castling right lacks its king or rook"
+            )
+    state = _BoardState(
+        board=board,
+        side=side,
+        castling=parsed_castling,
+        en_passant=None if en_passant == "-" else _square(en_passant),
+        halfmove_clock=halfmove_clock,
+        fullmove_number=fullmove_number,
+        white_castled=None,
+        black_castled=None,
+    )
+    if _legal_en_passant_text(state) != en_passant:
+        raise ChessClassificationError(
+            "variation root FEN en-passant square is not a legal capture"
+        )
+    side_that_just_moved = _opponent(state.side)
+    if _is_attacked(
+        state.board,
+        _king_square(state.board, side_that_just_moved),
+        state.side,
+    ):
+        raise ChessClassificationError(
+            "variation root FEN leaves the side that just moved in check"
+        )
+    canonical_fen, _position_key = _fen_and_position_key(state)
+    if canonical_fen != fen:
+        raise ChessClassificationError("variation root FEN is not canonical")
+    return state
+
+
+def replay_uci_variation_from_fen(
+    fen: str,
+    moves: Iterable[str],
+) -> tuple[str, ...]:
+    """Legally replay one bounded UCI variation from an exact root FEN.
+
+    The returned sequence contains the canonical root FEN followed by one FEN
+    for every applied move.  This is a legality/alignment primitive only; it
+    does not evaluate positions or infer anything about a player's intent.
+    """
+
+    if isinstance(moves, (str, bytes)):
+        raise ChessClassificationError("variation moves must be an iterable")
+    try:
+        move_list = tuple(islice(iter(moves), MAX_CLASSIFICATION_PLIES + 1))
+    except TypeError:
+        raise ChessClassificationError("variation moves must be an iterable") from None
+    if not move_list:
+        raise ChessClassificationError("variation must contain at least one move")
+    if len(move_list) > MAX_CLASSIFICATION_PLIES:
+        raise ChessClassificationError(
+            f"variation exceeds {MAX_CLASSIFICATION_PLIES} plies"
+        )
+
+    state = _state_from_canonical_fen(fen)
+    replayed = [fen]
+    for offset, move in enumerate(move_list, start=1):
+        state = _apply_legal_move(state, move, ply=offset)
+        replayed.append(_fen_and_position_key(state)[0])
+    return tuple(replayed)
+
+
+def _legal_uci_move_set(
+    position: PositionFacts, *, revalidate: bool
+) -> set[str]:
+    if not isinstance(position, PositionFacts):
+        raise ChessClassificationError("position must be PositionFacts")
+    try:
+        if revalidate:
+            position.__post_init__()
+        placement = position.fen.split(" ")[0]
+        white_castled = (
+            position.white.castling_status.removeprefix("castled_")
+            if position.white.castling_status.startswith("castled_")
+            else None
+        )
+        black_castled = (
+            position.black.castling_status.removeprefix("castled_")
+            if position.black.castling_status.startswith("castled_")
+            else None
+        )
+        state = _BoardState(
+            board=_board_from_placement(placement),
+            side=position.side_to_move,
+            castling=(
+                set() if position.castling_rights == "-" else set(position.castling_rights)
+            ),
+            en_passant=(
+                None
+                if position.en_passant_square == "-"
+                else _square(position.en_passant_square)
+            ),
+            halfmove_clock=position.halfmove_clock,
+            fullmove_number=position.fullmove_number,
+            white_castled=white_castled,
+            black_castled=black_castled,
+        )
+    except ChessClassificationError:
+        raise
+    except (AttributeError, TypeError, ValueError):
+        raise ChessClassificationError("position is structurally invalid") from None
+
+    pseudo_moves: set[str] = set()
+    for origin, piece in sorted(state.board.items()):
+        if _piece_side(piece) != state.side:
+            continue
+        letter = piece.upper()
+        targets: list[Square] = []
+        if letter == "P":
+            direction = 1 if state.side == "white" else -1
+            targets.extend(
+                (
+                    (origin[0], origin[1] + direction),
+                    (origin[0], origin[1] + 2 * direction),
+                    (origin[0] - 1, origin[1] + direction),
+                    (origin[0] + 1, origin[1] + direction),
+                )
+            )
+        elif letter == "N":
+            targets.extend(
+                (origin[0] + file_delta, origin[1] + rank_delta)
+                for file_delta, rank_delta in (
+                    (1, 2),
+                    (2, 1),
+                    (-1, 2),
+                    (-2, 1),
+                    (1, -2),
+                    (2, -1),
+                    (-1, -2),
+                    (-2, -1),
+                )
+            )
+        elif letter == "K":
+            targets.extend(
+                (origin[0] + file_delta, origin[1] + rank_delta)
+                for file_delta in (-1, 0, 1)
+                for rank_delta in (-1, 0, 1)
+                if file_delta or rank_delta
+            )
+            if origin in {(4, 0), (4, 7)}:
+                targets.extend(((2, origin[1]), (6, origin[1])))
+        else:
+            directions = (
+                ((1, 1), (1, -1), (-1, 1), (-1, -1))
+                if letter == "B"
+                else ((1, 0), (-1, 0), (0, 1), (0, -1))
+                if letter == "R"
+                else (
+                    (1, 1),
+                    (1, -1),
+                    (-1, 1),
+                    (-1, -1),
+                    (1, 0),
+                    (-1, 0),
+                    (0, 1),
+                    (0, -1),
+                )
+            )
+            for file_delta, rank_delta in directions:
+                target = (origin[0] + file_delta, origin[1] + rank_delta)
+                while 0 <= target[0] < 8 and 0 <= target[1] < 8:
+                    occupant = state.board.get(target)
+                    if occupant is not None and _piece_side(occupant) == state.side:
+                        break
+                    targets.append(target)
+                    if occupant is not None:
+                        break
+                    target = (target[0] + file_delta, target[1] + rank_delta)
+
+        for target in targets:
+            if not (0 <= target[0] < 8 and 0 <= target[1] < 8):
+                continue
+            base = _square_text(origin) + _square_text(target)
+            promotions = (
+                ("q", "r", "b", "n")
+                if letter == "P" and target[1] in {0, 7}
+                else ("",)
+            )
+            for promotion in promotions:
+                move = base + promotion
+                try:
+                    _apply_legal_move(state, move, ply=0)
+                except ChessClassificationError:
+                    continue
+                pseudo_moves.add(move)
+
+    if len(pseudo_moves) > MAX_STANDARD_LEGAL_MOVES:
+        raise ChessClassificationError("legal move count exceeds the standard bound")
+    return pseudo_moves
+
+
+def _legal_uci_moves(
+    position: PositionFacts, *, revalidate: bool
+) -> tuple[str, ...]:
+    return tuple(
+        sorted(_legal_uci_move_set(position, revalidate=revalidate))
+    )
+
+
+def _legal_uci_move_count(position: PositionFacts, *, revalidate: bool) -> int:
+    """Count legal moves without sorting or retaining a second collection."""
+
+    return len(_legal_uci_move_set(position, revalidate=revalidate))
+
+
+def legal_uci_moves(position: PositionFacts) -> tuple[str, ...]:
+    """Enumerate every legal standard-chess move from one replayed position.
+
+    The enumerator intentionally consumes :class:`PositionFacts` rather than a
+    caller-supplied FEN string.  Revalidating the complete typed position first
+    preserves the same castling, en-passant, and king-safety semantics as the
+    canonical replay boundary.
+    """
+
+    return _legal_uci_moves(position, revalidate=True)
+
+
 def classify_uci_game(
     game: UciGame, *, expected_fens: Sequence[str] | None = None
 ) -> tuple[PositionFacts, ...]:
@@ -883,10 +1168,13 @@ __all__ = [
     "CHESS_POSITION_CLASSIFIER_VERSION",
     "CHESS_POSITION_ID_VERSION",
     "CHESS_REPLAY_STATE_ID_VERSION",
+    "MAX_STANDARD_LEGAL_MOVES",
     "ChessClassificationError",
     "PositionFacts",
     "SidePositionFacts",
     "classify_performance_game",
     "classify_uci_game",
+    "legal_uci_moves",
+    "replay_uci_variation_from_fen",
     "replay_uci_positions",
 ]

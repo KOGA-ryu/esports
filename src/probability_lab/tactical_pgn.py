@@ -15,7 +15,7 @@ from probability_lab.san import SAN_CONVERTER_VERSION, SanReplayError, san_game_
 from probability_lab.stockfish import UciGame
 
 
-TACTICAL_PGN_PARSER_VERSION = "strict-tactical-pgn-v3"
+TACTICAL_PGN_PARSER_VERSION = "strict-tactical-pgn-v4"
 MAX_TACTICAL_PGN_BYTES = 64 * 1024 * 1024
 MAX_TACTICAL_PGN_GAMES = 10_000
 _TAG_RE = re.compile(r'^\[([A-Za-z0-9_]+)\s+"((?:\\.|[^"\\])*)"\]\s*$')
@@ -285,19 +285,17 @@ def _competitor_id(name: str) -> str:
 
 def _match_id(
     *,
-    content_hash: str,
     game_number: int,
     white_id: str,
     black_id: str,
     moves: tuple[str, ...],
 ) -> str:
     return semantic_id(
-        "tactical-pgn-game-v1",
+        "tactical-pgn-game-v2",
         {
             "black_competitor_id": black_id,
             "game_number": game_number,
             "moves": list(moves),
-            "source_content_sha256": content_hash,
             "white_competitor_id": white_id,
         },
     )
@@ -434,7 +432,6 @@ def parse_tactical_pgn(
         white_id = _competitor_id(headers["White"])
         black_id = _competitor_id(headers["Black"])
         match_id = _match_id(
-            content_hash=content_hash,
             game_number=game_number,
             white_id=white_id,
             black_id=black_id,

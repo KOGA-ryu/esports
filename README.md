@@ -535,6 +535,95 @@ foreign-key checks passed. Mate-driven transitions are counted separately from
 centipawn loss rather than converted into misleading enormous values. The live
 store and engine output were not committed.
 
+Plan exact-prefix reuse and mechanical Stockfish-worthy events from a local
+PGN without starting an engine or writing a store:
+
+```sh
+probability-lab plan-stockfish-events-pgn work/games.pgn \
+  --source-id local-games-v1 --max-games 100 --game-offset 0
+```
+
+The compact canonical receipt identifies shared move-prefix nodes, exact
+searches avoided, forced moves, terminal boards, opening exits, mechanical
+event candidates, and the unique non-forced decision endpoints requiring a
+future shallow screen. It contains no outcomes or engine scores and cannot
+claim a blunder. See
+[the exact-prefix engine event plan](docs/engine-event-plan.md).
+
+Turn a source-replayed event plan into one deterministic, fixed shallow-screen
+batch without starting Stockfish:
+
+```sh
+probability-lab plan-stockfish-screen-batch-pgn work/games.pgn \
+  --source-id local-games-v1 --request-batch-size 256 --batch-index 0
+```
+
+The batch binds every unique node to its exact FEN, representative game,
+occurrence lineages, event policy, and operational engine policy while keeping
+those large private request details out of the compact CLI receipt. Completed
+request IDs can filter a fixed batch without changing its identity or order.
+See [replay-bound shallow screening](docs/engine-screening.md). The current CLI
+is dry by default. Explicit `--run-engine` additionally requires absolute
+`--engine` and `--store` paths; it may append only one fixed batch to the
+dedicated mode-0600, append-only screening store. It will not install screening
+tables into an arbitrary existing SQLite database. WDL swing interpretation,
+episode coalescing, and deep-request selection remain a separate boundary.
+
+Interpret one exact shallow-screen run into outcome-blind WDL swings,
+per-game critical episodes, and bounded deep-search requests without starting
+Stockfish:
+
+```sh
+probability-lab plan-stockfish-deep-requests-pgn work/games.pgn \
+  --source-id local-games-v1 \
+  --screen-store /absolute/path/to/screening.sqlite3
+```
+
+The default content-addressed policy requires complete shallow coverage,
+coalesces only nearby events, caps per-game and global concentration, and
+deduplicates shared exact-prefix transitions. Every selected transition plans
+one MultiPV alternative search and one recorded-move-constrained search.
+The command is read-only and dry: it starts no engine and does not authorize
+the deep requests. Add `--run-engine` only with absolute `--engine` and
+`--deep-store` paths to execute one fixed deep batch:
+
+```sh
+probability-lab plan-stockfish-deep-requests-pgn work/games.pgn \
+  --source-id local-games-v1 \
+  --screen-store /absolute/path/to/screening.sqlite3 \
+  --engine /absolute/path/to/stockfish \
+  --deep-store /absolute/path/to/deep.sqlite3 \
+  --deep-batch-index 0 --deep-request-batch-size 16 --run-engine
+```
+
+The executor requires a complete ranked MultiPV group and separately constrains
+the recorded move with UCI `searchmoves`. It binds every line to the exact
+episode plan and engine binary, then atomically appends or exactly reuses the
+complete request in a dedicated mode-0600 store. It still does not use game
+outcomes, declare a blunder confirmed, manufacture a puzzle, or run a model.
+See [outcome-blind engine episode planning](docs/engine-episode-plan.md) and
+[replay-bound deep execution](docs/engine-deep-execution.md).
+
+Library callers can then pass one replayed `EngineDeepEvidenceSet` to
+`build_engine_deep_interpretation`. The pure adapter compares unrestricted
+rank-one/MultiPV evidence with the separately constrained played move, retains
+signed instability instead of inventing a loss, keeps mate findings
+categorical, and maps one shared measurement to its exact selected game
+occurrences. Its canonical coverage is explicitly selective rather than
+whole-game coverage. See
+[outcome-blind deep decision interpretation](docs/engine-deep-interpretation.md).
+
+For a human-facing per-game view, the Report v2 workflow replays the full
+engine PGN slice, screen/deep stores, and interpretation before it reads the
+performance result, opening classification, or independent clock PGN. Engine
+and clock sources bind separately by canonical Link, participants, and complete
+legal UCI replay; their record-number-derived tactical IDs need not match.
+`report-selective-chess-game-v2` is dry by default, and `--write` may publish
+only the canonical direct single-link mode-0600 report. Selection is not
+repeated; unselected plies remain explicitly
+`not_selected_for_deep_assessment`. See [Selective Game Analysis Report
+v2](docs/selective-game-analysis-report-v2.md).
+
 ## Tactical candidates from local PGN
 
 Inspect a bounded extraction plan without starting Stockfish or creating a
@@ -608,10 +697,13 @@ Mate transitions are ranked separately and are never labelled as centipawn
 loss. These are configurable research labels produced by the pinned binary and
 limits, not objective puzzle-quality claims.
 
-Every tactical game identity binds the exact PGN content. Exact HTTPS Link
-hosts `chess.com` and `www.chess.com` are normalized to the canonical `www`
-form and retained only as untrusted claims; neither can grant an official
-Chess.com game identity without a separate validated-acquisition bridge.
+Every strict v4 tactical game identity binds the normalized competitors,
+global record number, and legally replayed moves. Exact PGN content remains a
+separate source receipt, so a validated Result-token permutation cannot alter
+outcome-blind engine planning. Exact HTTPS Link hosts `chess.com` and
+`www.chess.com` are normalized to the canonical `www` form and retained
+only as untrusted claims; neither can grant an official Chess.com game identity
+without a separate validated-acquisition bridge.
 
 One invocation scans at most 5,000 pre-move positions and validates at most
 1,000 candidates. The final recorded ply cannot become a candidate because

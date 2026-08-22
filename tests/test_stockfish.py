@@ -256,6 +256,128 @@ class StockfishTests(unittest.TestCase):
             with StockfishRunner(config) as runner, self.assertRaises(StockfishProtocolError):
                 runner.analyse((invalid,))
 
+    def test_ranked_fen_lines_require_exact_multipv_and_searchmoves(self) -> None:
+        script = textwrap.dedent(
+            """\
+            #!/usr/bin/env python3
+            import sys
+            fen = ""
+            multipv = 1
+            for raw in sys.stdin:
+                command = raw.strip()
+                if command == "uci":
+                    print("id name Stockfish Deep Fake", flush=True)
+                    print("id author Tests", flush=True)
+                    print("option name Threads type spin default 1 min 1 max 1", flush=True)
+                    print("option name Hash type spin default 16 min 1 max 32", flush=True)
+                    print("option name Clear Hash type button", flush=True)
+                    print("option name UCI_ShowWDL type check default false", flush=True)
+                    print("option name MultiPV type spin default 1 min 1 max 10", flush=True)
+                    print("uciok", flush=True)
+                elif command.startswith("setoption name MultiPV value "):
+                    multipv = int(command.rsplit(" ", 1)[1])
+                elif command.startswith("position fen "):
+                    fen = command.removeprefix("position fen ")
+                elif command == "d":
+                    print(f"Fen: {fen}", flush=True)
+                elif command == "isready":
+                    print("readyok", flush=True)
+                elif command.startswith("go nodes "):
+                    search = command.split(" searchmoves ", 1)
+                    roots = ["e2e4", "d2d4", "c2c4"][:multipv]
+                    if len(search) == 2:
+                        roots = [search[1].split()[0]]
+                    for rank, root in enumerate(roots, 1):
+                        print(f"info depth 8 seldepth 9 multipv {rank} score cp {10 * rank} wdl 500 0 500 nodes 800 pv {root} a7a6", flush=True)
+                    for rank, root in enumerate(roots, 1):
+                        print(f"info depth 10 seldepth 12 multipv {rank} score cp {20 * rank} wdl 500 0 500 nodes 1000 pv {root} a7a6", flush=True)
+                    print(f"bestmove {roots[0]}", flush=True)
+                elif command == "quit":
+                    break
+            """
+        )
+        fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+        with tempfile.TemporaryDirectory() as temporary:
+            engine = Path(temporary) / "fake-deep-stockfish"
+            engine.write_text(script, encoding="utf-8")
+            engine.chmod(0o700)
+            config = StockfishConfig(engine, node_limit=1_000, timeout_seconds=5)
+            with StockfishRunner(config) as runner:
+                alternatives = runner.analyse_fen_lines(
+                    match_id="deep-alternatives",
+                    position_index=0,
+                    fen=fen,
+                    multi_pv=3,
+                )
+                played = runner.analyse_fen_lines(
+                    match_id="deep-played",
+                    position_index=0,
+                    fen=fen,
+                    multi_pv=1,
+                    search_moves=("d2d4",),
+                )
+            self.assertEqual(
+                ["e2e4", "d2d4", "c2c4"],
+                [line.best_move_uci for line in alternatives],
+            )
+            self.assertEqual([20, 40, 60], [line.numeric_white for line in alternatives])
+            self.assertEqual("d2d4", played[0].best_move_uci)
+
+            duplicate_script = script.replace(
+                'multipv {rank} score cp {20 * rank}',
+                'multipv {1 if rank == 3 else rank} score cp {20 * rank}',
+            )
+            duplicate = Path(temporary) / "fake-duplicate-multipv"
+            duplicate.write_text(duplicate_script, encoding="utf-8")
+            duplicate.chmod(0o700)
+            with StockfishRunner(
+                StockfishConfig(duplicate, node_limit=1_000, timeout_seconds=5)
+            ) as runner, self.assertRaisesRegex(
+                StockfishProtocolError, "ranks"
+            ):
+                runner.analyse_fen_lines(
+                    match_id="deep-duplicate",
+                    position_index=0,
+                    fen=fen,
+                    multi_pv=3,
+                )
+
+            violating_script = script.replace(
+                'roots = [search[1].split()[0]]',
+                'roots = ["e2e4"]',
+            )
+            violating = Path(temporary) / "fake-searchmoves-violation"
+            violating.write_text(violating_script, encoding="utf-8")
+            violating.chmod(0o700)
+            with StockfishRunner(
+                StockfishConfig(violating, node_limit=1_000, timeout_seconds=5)
+            ) as runner, self.assertRaisesRegex(
+                StockfishProtocolError, "constraint"
+            ):
+                runner.analyse_fen_lines(
+                    match_id="deep-violation",
+                    position_index=0,
+                    fen=fen,
+                    multi_pv=1,
+                    search_moves=("d2d4",),
+                )
+
+            illegal_pv_script = script.replace("{root} a7a6", "{root} a2a3")
+            illegal_pv = Path(temporary) / "fake-illegal-deep-pv"
+            illegal_pv.write_text(illegal_pv_script, encoding="utf-8")
+            illegal_pv.chmod(0o700)
+            with StockfishRunner(
+                StockfishConfig(illegal_pv, node_limit=1_000, timeout_seconds=5)
+            ) as runner, self.assertRaisesRegex(
+                StockfishProtocolError, "illegal from its exact root FEN"
+            ):
+                runner.analyse_fen_lines(
+                    match_id="deep-illegal-pv",
+                    position_index=0,
+                    fen=fen,
+                    multi_pv=3,
+                )
+
     def test_append_only_store_report_and_idempotent_replay(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

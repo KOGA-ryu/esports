@@ -126,6 +126,44 @@ from probability_lab.descriptive_analysis import (
     DescriptiveAnalysisBounds,
     build_descriptive_report,
 )
+from probability_lab.engine_event_plan import (
+    _build_engine_event_plan_mapping,
+    load_bundled_engine_opening_prefix_index,
+    validate_engine_event_source_label,
+)
+from probability_lab.engine_episode_plan import (
+    _build_engine_episode_plan_mapping_after_replay,
+)
+from probability_lab.engine_deep_execution import (
+    EngineDeepExecutionPolicy,
+    _build_engine_deep_batch_plan_after_replay,
+)
+from probability_lab.engine_deep_workflow import (
+    _execute_stockfish_deep_batch_workflow_after_episode_replay,
+)
+from probability_lab.engine_screening import (
+    EngineScreenExecutionPolicy,
+    _build_engine_screen_batch_plan_after_replay,
+    _derive_engine_screen_work_plan_after_replay,
+)
+from probability_lab.engine_screen_store import (
+    _read_engine_screen_evidence_set_after_replay,
+)
+from probability_lab.engine_screen_workflow import (
+    _execute_stockfish_screen_batch_workflow_after_event_replay,
+)
+from probability_lab.selective_game_report import (
+    render_selective_game_analysis_report_bytes,
+)
+from probability_lab.selective_game_report_publication import (
+    SelectiveGameReportPublicationError,
+    validate_selective_game_analysis_report_file_receipt,
+    write_selective_game_analysis_report,
+)
+from probability_lab.selective_game_report_workflow import (
+    SelectiveGameReportWorkflowRequest,
+    rebuild_selective_game_analysis_report_from_workflow,
+)
 from probability_lab.move_vocabulary import (
     DEFAULT_MOVE_VOCABULARY,
     MoveSeverity,
@@ -195,7 +233,7 @@ from probability_lab.stockfish import (
 )
 from probability_lab.tactical import TacticalExtractionConfig, extract_tactical_candidates
 from probability_lab.tactical_evidence import TacticalEvidenceStore, read_tactical_report
-from probability_lab.tactical_pgn import load_tactical_pgn
+from probability_lab.tactical_pgn import TACTICAL_PGN_PARSER_VERSION, load_tactical_pgn
 from probability_lab.tactical_puzzles import (
     read_tactical_puzzle_export,
     write_tactical_puzzle_jsonl,
@@ -237,6 +275,56 @@ def _absolute_path(value: Path, label: str) -> Path:
     if not isinstance(value, Path) or not value.is_absolute():
         raise DomainValidationError(f"{label} must be an absolute path")
     return value
+
+
+def _canonical_direct_input_path(value: Path, label: str) -> Path:
+    """Preflight one existing absolute regular file without following aliases."""
+
+    path = _absolute_path(value, label)
+    try:
+        resolved = path.resolve(strict=True)
+        metadata = path.lstat()
+    except OSError as exc:
+        raise DomainValidationError(f"{label} is unavailable") from exc
+    if (
+        resolved != path
+        or stat.S_ISLNK(metadata.st_mode)
+        or not stat.S_ISREG(metadata.st_mode)
+    ):
+        raise DomainValidationError(
+            f"{label} must be a canonical direct regular file"
+        )
+    return path
+
+
+def _canonical_direct_output_path(value: Path, label: str) -> Path:
+    """Preflight one absolute no-alias output path and its existing parent."""
+
+    path = _absolute_path(value, label)
+    try:
+        resolved_parent = path.parent.resolve(strict=True)
+        parent_metadata = path.parent.lstat()
+    except OSError as exc:
+        raise DomainValidationError(f"{label} parent is unavailable") from exc
+    if (
+        resolved_parent != path.parent
+        or stat.S_ISLNK(parent_metadata.st_mode)
+        or not stat.S_ISDIR(parent_metadata.st_mode)
+        or path != path.resolve(strict=False)
+        or not path.name
+    ):
+        raise DomainValidationError(f"{label} must be canonical and direct")
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return path
+    except OSError as exc:
+        raise DomainValidationError(f"{label} cannot be inspected") from exc
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        raise DomainValidationError(
+            f"{label} must be absent or a direct regular file"
+        )
+    return path
 
 
 def _csv_text(value: str) -> tuple[str, ...]:
@@ -1243,6 +1331,415 @@ def _extract_tactical_pgn(args: argparse.Namespace) -> int:
                 "Candidates are outputs of the recorded Stockfish binary, fixed "
                 "node limits, and research thresholds; they are not objective truth."
             ),
+        }
+    )
+    return 0
+
+
+def _plan_stockfish_events_pgn(args: argparse.Namespace) -> int:
+    """Replay a local PGN into a compact, outcome-blind engine work receipt."""
+
+    requested_source_id = (
+        None
+        if args.source_id is None
+        else validate_engine_event_source_label(args.source_id)
+    )
+    batch = load_tactical_pgn(
+        args.pgn,
+        source_id=requested_source_id,
+        max_games=args.max_games,
+        game_offset=args.game_offset,
+    )
+    validate_engine_event_source_label(batch.source_id)
+    _plan, plan_mapping = _build_engine_event_plan_mapping(
+        batch.games,
+        opening_index=load_bundled_engine_opening_prefix_index(),
+    )
+    _print_json(
+        {
+            "engine_processes": 0,
+            "mode": "dry-run-local-pgn-stockfish-event-plan",
+            "network_requests": 0,
+            "plan": plan_mapping,
+            "source": {
+                "byte_count": batch.source_byte_length,
+                "content_sha256": batch.source_content_sha256,
+                "game_offset": batch.game_offset,
+                "parser_version": TACTICAL_PGN_PARSER_VERSION,
+                "response_game_count": batch.response_game_count,
+                "selected_game_count": batch.selected_game_count,
+                "source_id": batch.source_id,
+                "trust_state": "strict-local-pgn-replayed-source-neutral",
+            },
+            "writes_performed": 0,
+        }
+    )
+    return 0
+
+
+def _plan_stockfish_screen_batch_pgn(args: argparse.Namespace) -> int:
+    """Replay local PGN into one dry, deterministic screen batch."""
+
+    if not args.run_engine:
+        if args.engine is not None or args.store is not None:
+            raise DomainValidationError(
+                "--engine and --store require explicit --run-engine"
+            )
+    elif args.engine is None or args.store is None:
+        raise DomainValidationError(
+            "--run-engine requires absolute --engine and --store paths"
+        )
+    elif not args.engine.is_absolute() or not args.store.is_absolute():
+        raise DomainValidationError(
+            "--run-engine requires absolute --engine and --store paths"
+        )
+
+    requested_source_id = (
+        None
+        if args.source_id is None
+        else validate_engine_event_source_label(args.source_id)
+    )
+    source = load_tactical_pgn(
+        args.pgn,
+        source_id=requested_source_id,
+        max_games=args.max_games,
+        game_offset=args.game_offset,
+    )
+    validate_engine_event_source_label(source.source_id)
+    event_plan, event_mapping = _build_engine_event_plan_mapping(
+        source.games,
+        opening_index=load_bundled_engine_opening_prefix_index(),
+    )
+    execution_policy = EngineScreenExecutionPolicy(
+        hash_mebibytes=args.hash_mebibytes,
+        timeout_milliseconds=args.timeout_milliseconds,
+        request_batch_size=args.request_batch_size,
+    )
+    if not args.run_engine:
+        _work_plan, _batch, screening_mapping = (
+            _build_engine_screen_batch_plan_after_replay(
+                event_plan,
+                event_plan_id=str(event_mapping["plan_id"]),
+                batch_index=args.batch_index,
+                completed_request_ids=(),
+                execution_policy=execution_policy,
+            )
+        )
+        _print_json(
+            {
+                "engine_processes": 0,
+                "event_plan_id": event_mapping["plan_id"],
+                "mode": "dry-run-local-pgn-stockfish-screen-batch",
+                "network_requests": 0,
+                "screening": screening_mapping,
+                "source": {
+                    "byte_count": source.source_byte_length,
+                    "content_sha256": source.source_content_sha256,
+                    "game_offset": source.game_offset,
+                    "parser_version": TACTICAL_PGN_PARSER_VERSION,
+                    "response_game_count": source.response_game_count,
+                    "selected_game_count": source.selected_game_count,
+                    "source_id": source.source_id,
+                    "trust_state": "strict-local-pgn-replayed-source-neutral",
+                },
+                "writes_performed": 0,
+            }
+        )
+        return 0
+    workflow = _execute_stockfish_screen_batch_workflow_after_event_replay(
+        event_plan,
+        event_plan_id=str(event_mapping["plan_id"]),
+        batch_index=args.batch_index,
+        engine_path=args.engine,
+        store_path=args.store,
+        execution_policy=execution_policy,
+    )
+    result_mapping = workflow["result"]
+    _print_json(
+        {
+            "engine_processes": workflow["engine_processes"],
+            "event_plan_id": event_mapping["plan_id"],
+            "mode": (
+                "local-pgn-stockfish-screen-batch-recorded"
+                if result_mapping is not None
+                else "local-pgn-stockfish-screen-batch-already-complete"
+            ),
+            "network_requests": 0,
+            "result": result_mapping,
+            "screening": workflow["screening"],
+            "source": {
+                "byte_count": source.source_byte_length,
+                "content_sha256": source.source_content_sha256,
+                "game_offset": source.game_offset,
+                "parser_version": TACTICAL_PGN_PARSER_VERSION,
+                "response_game_count": source.response_game_count,
+                "selected_game_count": source.selected_game_count,
+                "source_id": source.source_id,
+                "trust_state": "strict-local-pgn-replayed-source-neutral",
+            },
+            "store": workflow["store"],
+            "writes_performed": workflow["writes_performed"],
+        }
+    )
+    return 0
+
+
+def _plan_stockfish_deep_requests_pgn(args: argparse.Namespace) -> int:
+    """Plan, or explicitly execute, one exact deep request batch."""
+
+    if not args.screen_store.is_absolute():
+        raise DomainValidationError("--screen-store must be an absolute path")
+    deep_execution_policy = EngineDeepExecutionPolicy(
+        request_batch_size=args.deep_request_batch_size
+    )
+    if args.deep_batch_index < 0:
+        raise DomainValidationError("--deep-batch-index must be nonnegative")
+    if not args.run_engine:
+        if args.engine is not None or args.deep_store is not None:
+            raise DomainValidationError(
+                "--engine and --deep-store require explicit --run-engine"
+            )
+    elif args.engine is None or args.deep_store is None:
+        raise DomainValidationError(
+            "--run-engine requires absolute --engine and --deep-store paths"
+        )
+    elif not args.engine.is_absolute() or not args.deep_store.is_absolute():
+        raise DomainValidationError(
+            "--run-engine requires absolute --engine and --deep-store paths"
+        )
+    requested_source_id = (
+        None
+        if args.source_id is None
+        else validate_engine_event_source_label(args.source_id)
+    )
+    source = load_tactical_pgn(
+        args.pgn,
+        source_id=requested_source_id,
+        max_games=args.max_games,
+        game_offset=args.game_offset,
+    )
+    validate_engine_event_source_label(source.source_id)
+    event_plan, event_mapping = _build_engine_event_plan_mapping(
+        source.games,
+        opening_index=load_bundled_engine_opening_prefix_index(),
+    )
+    execution_policy = EngineScreenExecutionPolicy(
+        hash_mebibytes=args.hash_mebibytes,
+        timeout_milliseconds=args.timeout_milliseconds,
+        request_batch_size=args.request_batch_size,
+    )
+    work_plan = _derive_engine_screen_work_plan_after_replay(
+        event_plan,
+        str(event_mapping["plan_id"]),
+        execution_policy,
+    )
+    evidence_set = _read_engine_screen_evidence_set_after_replay(
+        args.screen_store,
+        work_plan,
+        engine_contract_id=args.engine_contract_id,
+    )
+    episode_plan, plan_mapping = _build_engine_episode_plan_mapping_after_replay(
+        evidence_set
+    )
+    if not args.run_engine:
+        deep_execution: dict[str, object]
+        if episode_plan.deep_requests:
+            _batch, batch_mapping = _build_engine_deep_batch_plan_after_replay(
+                episode_plan,
+                batch_index=args.deep_batch_index,
+                completed_request_ids=(),
+                execution_policy=deep_execution_policy,
+            )
+            deep_execution = {"batch": batch_mapping, "blockers": []}
+        else:
+            deep_execution = {
+                "batch": None,
+                "blockers": ["episode_plan_has_no_deep_requests"],
+            }
+        _print_json(
+            {
+                "deep_execution": deep_execution,
+                "engine_processes": 0,
+                "event_plan_id": event_mapping["plan_id"],
+                "mode": "dry-run-local-pgn-stockfish-deep-request-plan",
+                "network_requests": 0,
+                "plan": plan_mapping,
+                "source": {
+                    "byte_count": source.source_byte_length,
+                    "content_sha256": source.source_content_sha256,
+                    "game_offset": source.game_offset,
+                    "parser_version": TACTICAL_PGN_PARSER_VERSION,
+                    "response_game_count": source.response_game_count,
+                    "selected_game_count": source.selected_game_count,
+                    "source_id": source.source_id,
+                    "trust_state": "strict-local-pgn-replayed-source-neutral",
+                },
+                "store": {
+                    "path_published": False,
+                    "read_only": True,
+                },
+                "writes_performed": 0,
+            }
+        )
+        return 0
+
+    workflow = _execute_stockfish_deep_batch_workflow_after_episode_replay(
+        episode_plan,
+        batch_index=args.deep_batch_index,
+        engine_path=args.engine,
+        store_path=args.deep_store,
+        execution_policy=deep_execution_policy,
+    )
+    _print_json(
+        {
+            "deep_execution": workflow["deep_execution"],
+            "engine_processes": workflow["engine_processes"],
+            "event_plan_id": event_mapping["plan_id"],
+            "mode": (
+                "local-pgn-stockfish-deep-batch-recorded"
+                if workflow["result"] is not None
+                else "local-pgn-stockfish-deep-batch-already-complete"
+            ),
+            "network_requests": 0,
+            "plan": plan_mapping,
+            "result": workflow["result"],
+            "source": {
+                "byte_count": source.source_byte_length,
+                "content_sha256": source.source_content_sha256,
+                "game_offset": source.game_offset,
+                "parser_version": TACTICAL_PGN_PARSER_VERSION,
+                "response_game_count": source.response_game_count,
+                "selected_game_count": source.selected_game_count,
+                "source_id": source.source_id,
+                "trust_state": "strict-local-pgn-replayed-source-neutral",
+            },
+            "store": {
+                **workflow["store"],
+                "path_published": False,
+                "screen_store_read_only": True,
+            },
+            "writes_performed": workflow["writes_performed"],
+        }
+    )
+    return 0
+
+
+def _report_selective_chess_game_v2(args: argparse.Namespace) -> int:
+    """Replay retained evidence into Report v2 without engine or network work."""
+
+    performance_store = _canonical_direct_input_path(
+        args.performance_store, "performance store"
+    )
+    screen_store = _canonical_direct_input_path(args.screen_store, "screen store")
+    deep_store = _canonical_direct_input_path(args.deep_store, "deep store")
+    engine_pgn = _canonical_direct_input_path(args.engine_pgn, "engine PGN")
+    clock_pgn = _canonical_direct_input_path(args.clock_pgn, "clock PGN")
+    output = _canonical_direct_output_path(args.output, "selective report output")
+
+    engine_source_id = validate_engine_event_source_label(args.engine_source_id)
+    clock_source_id = validate_engine_event_source_label(args.clock_source_id)
+    replay_bounds = PerformanceReplayBounds(
+        max_games=args.max_games,
+        max_positions=args.max_positions,
+        max_transitions=args.max_transitions,
+    )
+    screen_policy = EngineScreenExecutionPolicy(
+        request_batch_size=args.screen_request_batch_size,
+        hash_mebibytes=args.screen_hash_mebibytes,
+        timeout_milliseconds=args.screen_timeout_milliseconds,
+    )
+    engine_batch = load_tactical_pgn(
+        engine_pgn,
+        source_id=engine_source_id,
+        max_games=args.engine_max_games,
+        game_offset=args.engine_game_offset,
+    )
+    clock_batch = load_clock_evidence_batch(
+        clock_pgn,
+        source_id=clock_source_id,
+        max_games=args.clock_max_games,
+        game_offset=args.clock_game_offset,
+    )
+    opening_book = load_bundled_lichess_openings()
+    opening_index = load_bundled_engine_opening_prefix_index()
+    request = SelectiveGameReportWorkflowRequest(
+        performance_store_path=performance_store,
+        screen_store_path=screen_store,
+        deep_store_path=deep_store,
+        performance_run_id=args.performance_run_id,
+        source_game_id=args.game_id,
+        classification_evidence_id=args.classification_evidence_id,
+        screen_engine_contract_id=args.screen_engine_contract_id,
+        deep_engine_contract_id=args.deep_engine_contract_id,
+        opening_book=opening_book,
+        opening_index=opening_index,
+        engine_source_batch=engine_batch,
+        clock_batch=clock_batch,
+        screen_execution_policy=screen_policy,
+        replay_bounds=replay_bounds,
+    )
+    report = rebuild_selective_game_analysis_report_from_workflow(request)
+    canonical = render_selective_game_analysis_report_bytes(report)
+    digest = hashlib.sha256(canonical).hexdigest()
+    mapping = json.loads(canonical)
+
+    # Local locators are orchestration inputs, not portable report evidence.
+    for private_path in (
+        performance_store,
+        screen_store,
+        deep_store,
+        engine_pgn,
+        clock_pgn,
+        output,
+    ):
+        if str(private_path).encode("utf-8") in canonical:
+            raise DomainValidationError(
+                "selective report canonical bytes expose a local path"
+            )
+
+    publication_status = "not-requested"
+    if args.write:
+        outcome = write_selective_game_analysis_report(output, report)
+        verified = validate_selective_game_analysis_report_file_receipt(
+            output,
+            expected_sha256=outcome.sha256,
+            expected_byte_count=outcome.byte_count,
+        )
+        if verified != canonical:
+            raise SelectiveGameReportPublicationError(
+                "selective report publication differs from replayed canonical bytes"
+            )
+        publication_status = "verified-present"
+
+    audit = mapping["audit"]
+    _print_json(
+        {
+            "canonical_report": {
+                "byte_count": len(canonical),
+                "report_id": mapping["report_id"],
+                "sha256": digest,
+            },
+            "database_writes": False,
+            "engine_processes": 0,
+            "game_id": args.game_id,
+            "local_input_paths_published_in_report": False,
+            "mode": (
+                "selective-game-analysis-report-v2-verified-publication"
+                if args.write
+                else "dry-run-selective-game-analysis-report-v2"
+            ),
+            "network_requests": 0,
+            "performance_run_id": args.performance_run_id,
+            "publication": {
+                "output": str(output),
+                "status": publication_status,
+                "write_requested": args.write,
+            },
+            "selected_occurrence_count": audit["selected_occurrence_count"],
+            "selected_occurrence_status_counts": audit[
+                "occurrence_status_counts"
+            ],
+            "unique_assessment_count": audit["unique_assessment_count"],
         }
     )
     return 0
@@ -2877,6 +3374,141 @@ def build_parser() -> argparse.ArgumentParser:
         "--run-engine", action="store_true", help="start the configured local engine"
     )
     tactical_parser.set_defaults(handler=_extract_tactical_pgn)
+
+    event_plan_parser = subparsers.add_parser(
+        "plan-stockfish-events-pgn",
+        help=(
+            "replay local PGN into an exact-prefix, outcome-blind engine work plan "
+            "without starting Stockfish"
+        ),
+    )
+    event_plan_parser.add_argument("pgn", type=Path)
+    event_plan_parser.add_argument("--source-id")
+    event_plan_parser.add_argument("--max-games", type=int, default=100)
+    event_plan_parser.add_argument("--game-offset", type=int, default=0)
+    event_plan_parser.set_defaults(handler=_plan_stockfish_events_pgn)
+
+    screen_batch_parser = subparsers.add_parser(
+        "plan-stockfish-screen-batch-pgn",
+        help=(
+            "source-replay one deterministic shallow-screen batch without "
+            "starting Stockfish"
+        ),
+    )
+    screen_batch_parser.add_argument("pgn", type=Path)
+    screen_batch_parser.add_argument("--source-id")
+    screen_batch_parser.add_argument("--max-games", type=int, default=100)
+    screen_batch_parser.add_argument("--game-offset", type=int, default=0)
+    screen_batch_parser.add_argument("--batch-index", type=int, default=0)
+    screen_batch_parser.add_argument("--request-batch-size", type=int, default=256)
+    screen_batch_parser.add_argument("--hash-mebibytes", type=int, default=16)
+    screen_batch_parser.add_argument(
+        "--timeout-milliseconds", type=int, default=30_000
+    )
+    screen_batch_parser.add_argument(
+        "--engine", type=Path, help="absolute local Stockfish executable"
+    )
+    screen_batch_parser.add_argument(
+        "--store", type=Path, help="absolute dedicated screening SQLite store"
+    )
+    screen_batch_parser.add_argument(
+        "--run-engine",
+        action="store_true",
+        help="explicitly start Stockfish and append this one selected batch",
+    )
+    screen_batch_parser.set_defaults(handler=_plan_stockfish_screen_batch_pgn)
+
+    deep_plan_parser = subparsers.add_parser(
+        "plan-stockfish-deep-requests-pgn",
+        help=(
+            "read one exact shallow-screen run and plan outcome-blind deep "
+            "episode requests; execution requires an explicit local-engine gate"
+        ),
+    )
+    deep_plan_parser.add_argument("pgn", type=Path)
+    deep_plan_parser.add_argument("--source-id")
+    deep_plan_parser.add_argument(
+        "--screen-store", type=Path, required=True
+    )
+    deep_plan_parser.add_argument("--engine-contract-id")
+    deep_plan_parser.add_argument("--max-games", type=int, default=100)
+    deep_plan_parser.add_argument("--game-offset", type=int, default=0)
+    deep_plan_parser.add_argument("--request-batch-size", type=int, default=256)
+    deep_plan_parser.add_argument("--hash-mebibytes", type=int, default=16)
+    deep_plan_parser.add_argument(
+        "--timeout-milliseconds", type=int, default=30_000
+    )
+    deep_plan_parser.add_argument("--deep-batch-index", type=int, default=0)
+    deep_plan_parser.add_argument(
+        "--deep-request-batch-size", type=int, default=16
+    )
+    deep_plan_parser.add_argument(
+        "--engine", type=Path, help="absolute local Stockfish executable"
+    )
+    deep_plan_parser.add_argument(
+        "--deep-store", type=Path, help="absolute dedicated deep-result SQLite store"
+    )
+    deep_plan_parser.add_argument(
+        "--run-engine",
+        action="store_true",
+        help="explicitly start Stockfish and append one selected deep batch",
+    )
+    deep_plan_parser.set_defaults(handler=_plan_stockfish_deep_requests_pgn)
+
+    selective_report_parser = subparsers.add_parser(
+        "report-selective-chess-game-v2",
+        help=(
+            "replay frozen performance, screen, deep, engine-PGN, and clock "
+            "evidence into one selective postgame report without Stockfish"
+        ),
+    )
+    selective_report_parser.add_argument(
+        "--performance-store", type=Path, required=True
+    )
+    selective_report_parser.add_argument("--performance-run-id", required=True)
+    selective_report_parser.add_argument("--game-id", required=True)
+    selective_report_parser.add_argument(
+        "--classification-evidence-id", required=True
+    )
+    selective_report_parser.add_argument("--engine-pgn", type=Path, required=True)
+    selective_report_parser.add_argument("--engine-source-id", required=True)
+    selective_report_parser.add_argument("--engine-max-games", type=int, default=100)
+    selective_report_parser.add_argument("--engine-game-offset", type=int, default=0)
+    selective_report_parser.add_argument("--screen-store", type=Path, required=True)
+    selective_report_parser.add_argument(
+        "--screen-engine-contract-id", required=True
+    )
+    selective_report_parser.add_argument(
+        "--screen-request-batch-size", type=int, default=256
+    )
+    selective_report_parser.add_argument(
+        "--screen-hash-mebibytes", type=int, default=16
+    )
+    selective_report_parser.add_argument(
+        "--screen-timeout-milliseconds", type=int, default=30_000
+    )
+    selective_report_parser.add_argument("--deep-store", type=Path, required=True)
+    selective_report_parser.add_argument(
+        "--deep-engine-contract-id", required=True
+    )
+    selective_report_parser.add_argument("--clock-pgn", type=Path, required=True)
+    selective_report_parser.add_argument("--clock-source-id", required=True)
+    selective_report_parser.add_argument("--clock-max-games", type=int, default=20)
+    selective_report_parser.add_argument("--clock-game-offset", type=int, default=0)
+    selective_report_parser.add_argument("--output", type=Path, required=True)
+    selective_report_parser.add_argument("--max-games", type=int, default=100)
+    selective_report_parser.add_argument(
+        "--max-positions", type=int, default=100_000
+    )
+    selective_report_parser.add_argument(
+        "--max-transitions", type=int, default=100_000
+    )
+    selective_report_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create or exactly reuse only the canonical mode-0600 report",
+    )
+    selective_report_parser.set_defaults(handler=_report_selective_chess_game_v2)
 
     tactical_report_parser = subparsers.add_parser(
         "tactical-report", help="read one two-stage tactical extraction run"

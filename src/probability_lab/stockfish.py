@@ -19,9 +19,11 @@ from probability_lab.san import SAN_CONVERTER_VERSION, san_game_to_uci
 
 
 STOCKFISH_ADAPTER_VERSION = "stockfish-uci-postgame-v1"
+STOCKFISH_DEEP_ADAPTER_VERSION = "stockfish-uci-deep-lines-v1"
 MATE_NUMERIC_CP = 100_000
 MAX_ENGINE_OUTPUT_BYTES = 8 * 1024 * 1024
 MAX_ANALYSIS_POSITIONS = 5_000
+MAX_DEEP_VARIATION_PLIES = 256
 _UCI_MOVE_RE = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$", re.ASCII)
 _BESTMOVE_RE = re.compile(r"^bestmove\s+(\S+)")
 
@@ -311,6 +313,69 @@ def _fen_ply(fen: str) -> int:
     return (fullmove - 1) * 2 + (0 if fields[1] == "w" else 1)
 
 
+def _validate_fen_position_input(position_index: object, fen: object) -> str:
+    if (
+        isinstance(position_index, bool)
+        or not isinstance(position_index, int)
+        or not 0 <= position_index <= 700
+    ):
+        raise StockfishProtocolError("position index is outside the FEN bound")
+    if (
+        not isinstance(fen, str)
+        or not fen
+        or len(fen.encode("ascii", errors="ignore")) != len(fen)
+        or len(fen) > 256
+        or any(character in fen for character in "\r\n\x00")
+        or _fen_ply(fen) != position_index
+    ):
+        raise StockfishProtocolError("engine FEN is malformed or ply-misaligned")
+    return fen
+
+
+def _multipv_rank(line: str) -> int:
+    tokens = line.split()
+    rank = _token_integer(tokens, "multipv")
+    if not 1 <= rank <= 10:
+        raise StockfishProtocolError("Stockfish returned an invalid MultiPV rank")
+    return rank
+
+
+def _pv_root_move(line: str) -> str:
+    tokens = line.split()
+    try:
+        move = tokens[tokens.index("pv") + 1]
+    except (ValueError, IndexError):
+        raise StockfishProtocolError("Stockfish deep line omitted its PV") from None
+    if not _UCI_MOVE_RE.fullmatch(move):
+        raise StockfishProtocolError("Stockfish deep line has no legal-looking root move")
+    return move
+
+
+def _validate_deep_variation(fen: str, pv_uci: Sequence[str]) -> None:
+    if (
+        not isinstance(pv_uci, (tuple, list))
+        or not 1 <= len(pv_uci) <= MAX_DEEP_VARIATION_PLIES
+        or any(
+            not isinstance(move, str) or not _UCI_MOVE_RE.fullmatch(move)
+            for move in pv_uci
+        )
+    ):
+        raise StockfishProtocolError("Stockfish deep PV is malformed or oversized")
+    # Local import avoids the stockfish -> classification -> stockfish import
+    # cycle while retaining one standard-chess legality implementation.
+    from probability_lab.chess_classification import (
+        ChessClassificationError,
+        replay_uci_variation_from_fen,
+    )
+
+    try:
+        replay_uci_variation_from_fen(fen, pv_uci)
+    except ChessClassificationError as exc:
+        raise StockfishProtocolError(
+            "Stockfish deep PV is illegal from its exact root FEN"
+        ) from exc
+
+
 class StockfishRunner:
     """Single-process, single-threaded fixed-node Stockfish runner."""
 
@@ -321,6 +386,7 @@ class StockfishRunner:
         self._buffer = bytearray()
         self._output_bytes = 0
         self._identity: EngineIdentity | None = None
+        self._options: frozenset[str] = frozenset()
 
     def __enter__(self) -> "StockfishRunner":
         self._start()
@@ -413,6 +479,7 @@ class StockfishRunner:
             required = {"Threads", "Hash", "Clear Hash", "UCI_ShowWDL"}
             if not required.issubset(options):
                 raise StockfishProtocolError("Stockfish omitted required deterministic options")
+            self._options = frozenset(options)
             self._send("setoption name Threads value 1")
             self._send(f"setoption name Hash value {self.config.hash_mebibytes}")
             self._send("setoption name UCI_ShowWDL value true")
@@ -433,6 +500,7 @@ class StockfishRunner:
         selector = self._selector
         self._process = None
         self._selector = None
+        self._options = frozenset()
         if selector is not None:
             selector.close()
         if process is None:
@@ -470,10 +538,30 @@ class StockfishRunner:
             )
         return fen
 
+    def _prepare_exact_fen(self, fen: str) -> None:
+        self._send("ucinewgame")
+        self._send("setoption name Clear Hash")
+        self._send("isready")
+        self._read_until(lambda line: line == "readyok")
+        self._send(f"position fen {fen}")
+        self._send("d")
+        self._send("isready")
+        diagnostic = self._read_until(lambda line: line == "readyok")
+        echoed = next(
+            (line[5:].strip() for line in diagnostic if line.startswith("Fen: ")),
+            "",
+        )
+        if echoed != fen:
+            raise StockfishProtocolError(
+                "Stockfish did not echo the exact source-replayed FEN"
+            )
+
     def _analyse_position(
         self, game: UciGame, position_index: int
     ) -> PositionEvaluation:
         prefix = game.moves[:position_index]
+        if "MultiPV" in self._options:
+            self._send("setoption name MultiPV value 1")
         self._send("setoption name Clear Hash")
         self._send("isready")
         self._read_until(lambda line: line == "readyok")
@@ -499,6 +587,141 @@ class StockfishRunner:
             fen=fen,
             best_move=match.group(1),
         )
+
+    def analyse_fen_position(
+        self,
+        *,
+        match_id: str,
+        position_index: int,
+        fen: str,
+    ) -> PositionEvaluation:
+        """Analyse one replay-authenticated standard-position FEN.
+
+        This avoids retransmitting a complete move prefix for every shared
+        engine-event node.  Callers remain responsible for source replay; the
+        runner requires Stockfish to echo the exact FEN before analysis and
+        clears all engine game/hash state for every request.
+        """
+
+        require_nonempty(match_id, "match_id")
+        _validate_fen_position_input(position_index, fen)
+        if "MultiPV" in self._options:
+            self._send("setoption name MultiPV value 1")
+        self._prepare_exact_fen(fen)
+
+        self._send(f"go nodes {self.config.node_limit}")
+        lines = self._read_until(lambda line: line.startswith("bestmove "))
+        match = _BESTMOVE_RE.match(lines[-1])
+        if match is None:
+            raise StockfishProtocolError("Stockfish omitted bestmove")
+        exact = [
+            line
+            for line in lines
+            if line.startswith("info ")
+            and " score " in line
+            and " lowerbound" not in line
+            and " upperbound" not in line
+        ]
+        if not exact:
+            raise StockfishProtocolError(
+                "Stockfish returned no exact scored analysis line"
+            )
+        return _parse_info(
+            exact[-1],
+            match_id=match_id,
+            position_index=position_index,
+            fen=fen,
+            best_move=match.group(1),
+        )
+
+    def analyse_fen_lines(
+        self,
+        *,
+        match_id: str,
+        position_index: int,
+        fen: str,
+        multi_pv: int,
+        search_moves: tuple[str, ...] = (),
+    ) -> tuple[PositionEvaluation, ...]:
+        """Analyse one exact FEN into a complete ranked root-line set.
+
+        This is the bounded deep-request primitive.  Every call resets game
+        and hash state, sets MultiPV explicitly, verifies Stockfish's exact FEN
+        echo, and optionally constrains the root with UCI ``searchmoves``.
+        The final exact line group must contain ranks ``1..multi_pv`` exactly
+        once and rank one must agree with ``bestmove``.
+        """
+
+        require_nonempty(match_id, "match_id")
+        _validate_fen_position_input(position_index, fen)
+        if type(multi_pv) is not int or not 1 <= multi_pv <= 10:
+            raise StockfishProtocolError("MultiPV must be an integer from 1 to 10")
+        if type(search_moves) is not tuple:
+            raise StockfishProtocolError("search moves must be a tuple")
+        if any(
+            not isinstance(move, str) or not _UCI_MOVE_RE.fullmatch(move)
+            for move in search_moves
+        ):
+            raise StockfishProtocolError("search moves contain a malformed UCI move")
+        if len(set(search_moves)) != len(search_moves) or len(search_moves) > 10:
+            raise StockfishProtocolError("search moves are duplicated or exceed the bound")
+        if search_moves and (multi_pv != 1 or len(search_moves) != 1):
+            raise StockfishProtocolError(
+                "a constrained deep request requires one move and MultiPV one"
+            )
+        if "MultiPV" not in self._options:
+            raise StockfishProtocolError("Stockfish omitted the required MultiPV option")
+
+        self._send(f"setoption name MultiPV value {multi_pv}")
+        self._prepare_exact_fen(fen)
+        command = f"go nodes {self.config.node_limit}"
+        if search_moves:
+            command += " searchmoves " + " ".join(search_moves)
+        self._send(command)
+        lines = self._read_until(lambda line: line.startswith("bestmove "))
+        match = _BESTMOVE_RE.match(lines[-1])
+        if match is None or not _UCI_MOVE_RE.fullmatch(match.group(1)):
+            raise StockfishProtocolError("Stockfish omitted a legal-looking bestmove")
+        exact = [
+            line
+            for line in lines
+            if line.startswith("info ")
+            and " score " in line
+            and " lowerbound" not in line
+            and " upperbound" not in line
+        ]
+        if len(exact) < multi_pv:
+            raise StockfishProtocolError("Stockfish returned an incomplete MultiPV group")
+        final_group = exact[-multi_pv:]
+        ranks = tuple(_multipv_rank(line) for line in final_group)
+        if ranks != tuple(range(1, multi_pv + 1)):
+            raise StockfishProtocolError(
+                "Stockfish final MultiPV ranks are incomplete or noncanonical"
+            )
+        roots = tuple(_pv_root_move(line) for line in final_group)
+        if len(set(roots)) != len(roots):
+            raise StockfishProtocolError("Stockfish MultiPV lines repeat a root move")
+        if match.group(1) != roots[0]:
+            raise StockfishProtocolError(
+                "Stockfish bestmove disagrees with its first MultiPV line"
+            )
+        if search_moves and roots != search_moves:
+            raise StockfishProtocolError(
+                "Stockfish violated the requested root-move constraint"
+            )
+        positions = tuple(
+            _parse_info(
+                line,
+                match_id=match_id,
+                position_index=position_index,
+                fen=fen,
+                best_move=root,
+            )
+            for line, root in zip(final_group, roots, strict=True)
+        )
+        for position in positions:
+            _validate_deep_variation(position.fen, tuple(position.pv_uci.split()))
+        return positions
 
     def analyse(self, games: Iterable[UciGame]) -> StockfishAnalysis:
         ordered = tuple(games)
