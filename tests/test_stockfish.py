@@ -323,6 +323,143 @@ class StockfishTests(unittest.TestCase):
             self.assertEqual([20, 40, 60], [line.numeric_white for line in alternatives])
             self.assertEqual("d2d4", played[0].best_move_uci)
 
+            partial_final_script = script.replace(
+                '        for rank, root in enumerate(roots, 1):\n'
+                '            print(f"info depth 10 seldepth 12 multipv '
+                '{rank} score cp {20 * rank} wdl 500 0 500 nodes 1000 pv '
+                '{root} a7a6", flush=True)\n',
+                '        for rank, root in enumerate(roots, 1):\n'
+                '            if rank < 3:\n'
+                '                print(f"info depth 10 seldepth 12 multipv '
+                '{rank} score cp {20 * rank} wdl 500 0 500 nodes 1000 pv '
+                '{root} a7a6", flush=True)\n',
+            )
+            self.assertNotEqual(script, partial_final_script)
+            partial_final = Path(temporary) / "fake-partial-final-multipv"
+            partial_final.write_text(partial_final_script, encoding="utf-8")
+            partial_final.chmod(0o700)
+            with StockfishRunner(
+                StockfishConfig(partial_final, node_limit=1_000, timeout_seconds=5)
+            ) as runner:
+                partial_lines = runner.analyse_fen_lines(
+                    match_id="deep-partial-final",
+                    position_index=0,
+                    fen=fen,
+                    multi_pv=3,
+                )
+            self.assertEqual(
+                ["e2e4", "d2d4", "c2c4"],
+                [line.best_move_uci for line in partial_lines],
+            )
+            self.assertEqual([10, 20, 30], [line.numeric_white for line in partial_lines])
+            self.assertEqual([800, 800, 800], [line.nodes for line in partial_lines])
+
+            bounded_final_script = script.replace(
+                '        for rank, root in enumerate(roots, 1):\n'
+                '            print(f"info depth 10 seldepth 12 multipv '
+                '{rank} score cp {20 * rank} wdl 500 0 500 nodes 1000 pv '
+                '{root} a7a6", flush=True)\n',
+                '        print("info depth 10 seldepth 12 multipv 1 score cp '
+                '99 lowerbound wdl 700 200 100 nodes 1000 pv d2d4 a7a6", '
+                'flush=True)\n',
+            ).replace(
+                '        print(f"bestmove {roots[0]}", flush=True)\n',
+                '        print("bestmove d2d4", flush=True)\n',
+            )
+            self.assertNotEqual(script, bounded_final_script)
+            bounded_final = Path(temporary) / "fake-bounded-final-rank-one"
+            bounded_final.write_text(bounded_final_script, encoding="utf-8")
+            bounded_final.chmod(0o700)
+            with StockfishRunner(
+                StockfishConfig(bounded_final, node_limit=1_000, timeout_seconds=5)
+            ) as runner:
+                bounded_lines = runner.analyse_fen_lines(
+                    match_id="deep-bounded-final",
+                    position_index=0,
+                    fen=fen,
+                    multi_pv=3,
+                )
+            self.assertEqual(
+                ["e2e4", "d2d4", "c2c4"],
+                [line.best_move_uci for line in bounded_lines],
+            )
+            self.assertEqual([10, 20, 30], [line.numeric_white for line in bounded_lines])
+            self.assertEqual([800, 800, 800], [line.nodes for line in bounded_lines])
+
+            bounded_mismatch_script = bounded_final_script.replace(
+                'print("bestmove d2d4", flush=True)',
+                'print("bestmove c2c4", flush=True)',
+            )
+            self.assertNotEqual(bounded_final_script, bounded_mismatch_script)
+            bounded_mismatch = Path(temporary) / "fake-bounded-bestmove-mismatch"
+            bounded_mismatch.write_text(bounded_mismatch_script, encoding="utf-8")
+            bounded_mismatch.chmod(0o700)
+            with StockfishRunner(
+                StockfishConfig(
+                    bounded_mismatch, node_limit=1_000, timeout_seconds=5
+                )
+            ) as runner, self.assertRaisesRegex(StockfishProtocolError, "bestmove"):
+                runner.analyse_fen_lines(
+                    match_id="deep-bounded-mismatch",
+                    position_index=0,
+                    fen=fen,
+                    multi_pv=3,
+                )
+
+            duplicate_complete_script = script.replace(
+                '        print(f"bestmove {roots[0]}", flush=True)\n',
+                '        print(f"info depth 10 seldepth 12 multipv 1 score cp '
+                '20 wdl 500 0 500 nodes 1000 pv {roots[0]} a7a6", '
+                'flush=True)\n'
+                '        print(f"bestmove {roots[0]}", flush=True)\n',
+            )
+            self.assertNotEqual(script, duplicate_complete_script)
+            duplicate_complete = Path(temporary) / "fake-duplicate-complete-rank"
+            duplicate_complete.write_text(
+                duplicate_complete_script, encoding="utf-8"
+            )
+            duplicate_complete.chmod(0o700)
+            with StockfishRunner(
+                StockfishConfig(
+                    duplicate_complete, node_limit=1_000, timeout_seconds=5
+                )
+            ) as runner, self.assertRaisesRegex(
+                StockfishProtocolError, "repeated a MultiPV rank"
+            ):
+                runner.analyse_fen_lines(
+                    match_id="deep-duplicate-complete-rank",
+                    position_index=0,
+                    fen=fen,
+                    multi_pv=3,
+                )
+
+            incomplete_script = partial_final_script.replace(
+                '        for rank, root in enumerate(roots, 1):\n'
+                '            print(f"info depth 8 seldepth 9 multipv {rank} '
+                'score cp {10 * rank} wdl 500 0 500 nodes 800 pv {root} '
+                'a7a6", flush=True)\n',
+                '        for rank, root in enumerate(roots, 1):\n'
+                '            if rank < 3:\n'
+                '                print(f"info depth 8 seldepth 9 multipv {rank} '
+                'score cp {10 * rank} wdl 500 0 500 nodes 800 pv {root} '
+                'a7a6", flush=True)\n',
+            )
+            self.assertNotEqual(partial_final_script, incomplete_script)
+            incomplete = Path(temporary) / "fake-incomplete-multipv"
+            incomplete.write_text(incomplete_script, encoding="utf-8")
+            incomplete.chmod(0o700)
+            with StockfishRunner(
+                StockfishConfig(incomplete, node_limit=1_000, timeout_seconds=5)
+            ) as runner, self.assertRaisesRegex(
+                StockfishProtocolError, "no coherent complete"
+            ):
+                runner.analyse_fen_lines(
+                    match_id="deep-incomplete",
+                    position_index=0,
+                    fen=fen,
+                    multi_pv=3,
+                )
+
             duplicate_script = script.replace(
                 'multipv {rank} score cp {20 * rank}',
                 'multipv {1 if rank == 3 else rank} score cp {20 * rank}',
@@ -333,7 +470,7 @@ class StockfishTests(unittest.TestCase):
             with StockfishRunner(
                 StockfishConfig(duplicate, node_limit=1_000, timeout_seconds=5)
             ) as runner, self.assertRaisesRegex(
-                StockfishProtocolError, "ranks"
+                StockfishProtocolError, "repeated a MultiPV rank"
             ):
                 runner.analyse_fen_lines(
                     match_id="deep-duplicate",

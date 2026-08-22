@@ -259,17 +259,24 @@ def _unlink_if_inode(parent_fd: int, name: str, metadata: os.stat_result) -> Non
         os.unlink(name, dir_fd=parent_fd)
 
 
-def write_selective_game_analysis_report(
+def _write_direct_canonical_bytes(
     path: Path,
-    value: SelectiveGameAnalysisReport,
+    raw: bytes,
+    *,
+    maximum: int,
 ) -> _SelectiveGameReportWriteOutcome:
-    """Crash-safely create or exactly reuse canonical report bytes, never overwrite."""
+    """Create or exactly reuse bounded bytes through the pinned direct writer."""
 
-    if type(value) is not SelectiveGameAnalysisReport:
+    if (
+        type(raw) is not bytes
+        or not raw
+        or isinstance(maximum, bool)
+        or not isinstance(maximum, int)
+        or not 1 <= len(raw) <= maximum <= MAX_SELECTIVE_GAME_ANALYSIS_REPORT_BYTES
+    ):
         raise SelectiveGameReportPublicationError(
-            "selective report publication value must be SelectiveGameAnalysisReport"
+            "direct canonical publication bytes are empty or oversized"
         )
-    raw = render_selective_game_analysis_report_bytes(value)
     digest = hashlib.sha256(raw).hexdigest()
     parent_fd = _open_direct_parent(path)
     stage_name: str | None = None
@@ -278,7 +285,7 @@ def write_selective_game_analysis_report(
     try:
         try:
             existing, existing_metadata = _read_direct_at(
-                parent_fd, path, maximum=MAX_SELECTIVE_GAME_ANALYSIS_REPORT_BYTES
+                parent_fd, path, maximum=maximum
             )
         except FileNotFoundError:
             existing = None
@@ -372,7 +379,7 @@ def write_selective_game_analysis_report(
         stage_name = None
         os.fsync(parent_fd)
         published, published_metadata = _read_direct_at(
-            parent_fd, path, maximum=MAX_SELECTIVE_GAME_ANALYSIS_REPORT_BYTES
+            parent_fd, path, maximum=maximum
         )
         if published != raw:
             raise SelectiveGameReportPublicationError(
@@ -396,6 +403,23 @@ def write_selective_game_analysis_report(
             _unlink_if_inode(parent_fd, path.name, published_owned)
             os.fsync(parent_fd)
         os.close(parent_fd)
+
+
+def write_selective_game_analysis_report(
+    path: Path,
+    value: SelectiveGameAnalysisReport,
+) -> _SelectiveGameReportWriteOutcome:
+    """Crash-safely create or exactly reuse canonical report bytes, never overwrite."""
+
+    if type(value) is not SelectiveGameAnalysisReport:
+        raise SelectiveGameReportPublicationError(
+            "selective report publication value must be SelectiveGameAnalysisReport"
+        )
+    return _write_direct_canonical_bytes(
+        path,
+        render_selective_game_analysis_report_bytes(value),
+        maximum=MAX_SELECTIVE_GAME_ANALYSIS_REPORT_BYTES,
+    )
 
 
 __all__ = [

@@ -152,9 +152,6 @@ from probability_lab.engine_screen_store import (
 from probability_lab.engine_screen_workflow import (
     _execute_stockfish_screen_batch_workflow_after_event_replay,
 )
-from probability_lab.selective_game_report import (
-    render_selective_game_analysis_report_bytes,
-)
 from probability_lab.selective_game_report_publication import (
     SelectiveGameReportPublicationError,
     validate_selective_game_analysis_report_file_receipt,
@@ -162,7 +159,20 @@ from probability_lab.selective_game_report_publication import (
 )
 from probability_lab.selective_game_report_workflow import (
     SelectiveGameReportWorkflowRequest,
-    rebuild_selective_game_analysis_report_from_workflow,
+    _rebuild_selective_game_analysis_report_and_bytes_from_workflow,
+)
+from probability_lab.selective_analysis_batch_workflow import (
+    SelectiveAnalysisBatchBounds,
+    SelectiveAnalysisMultiRunWorkflowRequest,
+    _resolve_selective_analysis_multi_run_workflow,
+)
+from probability_lab.selective_game_report_catalog import (
+    _build_selective_game_report_catalog_and_bytes,
+)
+from probability_lab.selective_game_report_catalog_publication import (
+    SelectiveGameReportCatalogPublicationError,
+    validate_selective_game_report_catalog_file_receipt,
+    write_selective_game_report_catalog,
 )
 from probability_lab.move_vocabulary import (
     DEFAULT_MOVE_VOCABULARY,
@@ -324,6 +334,24 @@ def _canonical_direct_output_path(value: Path, label: str) -> Path:
         raise DomainValidationError(
             f"{label} must be absent or a direct regular file"
         )
+    return path
+
+
+def _canonical_direct_directory(value: Path, label: str) -> Path:
+    """Preflight one existing absolute directory without following aliases."""
+
+    path = _absolute_path(value, label)
+    try:
+        resolved = path.resolve(strict=True)
+        metadata = path.lstat()
+    except OSError as exc:
+        raise DomainValidationError(f"{label} is unavailable") from exc
+    if (
+        resolved != path
+        or stat.S_ISLNK(metadata.st_mode)
+        or not stat.S_ISDIR(metadata.st_mode)
+    ):
+        raise DomainValidationError(f"{label} must be a canonical direct directory")
     return path
 
 
@@ -1678,8 +1706,10 @@ def _report_selective_chess_game_v2(args: argparse.Namespace) -> int:
         screen_execution_policy=screen_policy,
         replay_bounds=replay_bounds,
     )
-    report = rebuild_selective_game_analysis_report_from_workflow(request)
-    canonical = render_selective_game_analysis_report_bytes(report)
+    (
+        report,
+        canonical,
+    ) = _rebuild_selective_game_analysis_report_and_bytes_from_workflow(request)
     digest = hashlib.sha256(canonical).hexdigest()
     mapping = json.loads(canonical)
 
@@ -1740,6 +1770,203 @@ def _report_selective_chess_game_v2(args: argparse.Namespace) -> int:
                 "occurrence_status_counts"
             ],
             "unique_assessment_count": audit["unique_assessment_count"],
+        }
+    )
+    return 0
+
+
+def _selective_analysis_multi_run_request_from_args(
+    args: argparse.Namespace,
+) -> SelectiveAnalysisMultiRunWorkflowRequest:
+    """Build the shared retained-source request used by batch and catalog CLIs."""
+
+    performance_store = _canonical_direct_input_path(
+        args.performance_store, "performance store"
+    )
+    screen_store = _canonical_direct_input_path(args.screen_store, "screen store")
+    deep_store = _canonical_direct_input_path(args.deep_store, "deep store")
+    engine_pgn = _canonical_direct_input_path(args.engine_pgn, "engine PGN")
+    clock_pgn = _canonical_direct_input_path(args.clock_pgn, "clock PGN")
+
+    replay_bounds = PerformanceReplayBounds(
+        max_games=args.max_games,
+        max_positions=args.max_positions,
+        max_transitions=args.max_transitions,
+    )
+    bounds = SelectiveAnalysisBatchBounds(
+        max_engine_games=args.batch_max_engine_games,
+        max_reports=args.batch_max_reports,
+        max_selected_occurrences=args.batch_max_selected_occurrences,
+    )
+    screen_policy = EngineScreenExecutionPolicy(
+        request_batch_size=args.screen_request_batch_size,
+        hash_mebibytes=args.screen_hash_mebibytes,
+        timeout_milliseconds=args.screen_timeout_milliseconds,
+    )
+    engine_batch = load_tactical_pgn(
+        engine_pgn,
+        source_id=validate_engine_event_source_label(args.engine_source_id),
+        max_games=args.engine_max_games,
+        game_offset=args.engine_game_offset,
+    )
+    clock_batch = load_clock_evidence_batch(
+        clock_pgn,
+        source_id=validate_engine_event_source_label(args.clock_source_id),
+        max_games=args.clock_max_games,
+        game_offset=args.clock_game_offset,
+    )
+    return SelectiveAnalysisMultiRunWorkflowRequest(
+        performance_store_path=performance_store,
+        screen_store_path=screen_store,
+        deep_store_path=deep_store,
+        performance_run_ids=tuple(args.performance_run_ids),
+        screen_engine_contract_id=args.screen_engine_contract_id,
+        deep_engine_contract_id=args.deep_engine_contract_id,
+        opening_book=load_bundled_lichess_openings(),
+        opening_index=load_bundled_engine_opening_prefix_index(),
+        engine_source_batch=engine_batch,
+        clock_batch=clock_batch,
+        screen_execution_policy=screen_policy,
+        replay_bounds=replay_bounds,
+        bounds=bounds,
+    )
+
+
+def _report_selective_chess_batch_v2(args: argparse.Namespace) -> int:
+    """Share one retained engine lane across a bounded Report v2 batch."""
+
+    report_directory = _canonical_direct_directory(
+        args.report_directory, "selective report directory"
+    )
+    request = _selective_analysis_multi_run_request_from_args(args)
+    resolved = _resolve_selective_analysis_multi_run_workflow(request)
+
+    planned_outputs = tuple(
+        (
+            _canonical_direct_output_path(
+                report_directory
+                / f"selective-game-analysis-report-v2-{item.report_id.rsplit(':', 1)[1]}.json",
+                "selective report output",
+            ),
+            item,
+        )
+        for item in resolved.reports
+    )
+    publication_status = "not-requested"
+    if args.write:
+        # Prove every pre-existing destination before creating any absent file.
+        for output, item in planned_outputs:
+            if output.exists():
+                existing = validate_selective_game_analysis_report_file_receipt(
+                    output,
+                    expected_sha256=item.sha256,
+                    expected_byte_count=len(item.canonical_report_bytes),
+                )
+                if existing != item.canonical_report_bytes:
+                    raise SelectiveGameReportPublicationError(
+                        "selective batch preflight found conflicting report bytes"
+                    )
+        for output, item in planned_outputs:
+            outcome = write_selective_game_analysis_report(output, item.report)
+            verified = validate_selective_game_analysis_report_file_receipt(
+                output,
+                expected_sha256=outcome.sha256,
+                expected_byte_count=outcome.byte_count,
+            )
+            if verified != item.canonical_report_bytes:
+                raise SelectiveGameReportPublicationError(
+                    "selective batch publication differs from replayed report bytes"
+                )
+        publication_status = (
+            "verified-present" if planned_outputs else "nothing-to-publish"
+        )
+
+    _print_json(
+        {
+            "audit": resolved._immediate_audit_mapping(),
+            "database_writes": False,
+            "engine_processes": 0,
+            "mode": (
+                "selective-game-analysis-report-v2-batch-verified-publication"
+                if args.write
+                else "dry-run-selective-game-analysis-report-v2-batch"
+            ),
+            "network_requests": 0,
+            "performance_run_ids": list(sorted(request.performance_run_ids)),
+            "publication": {
+                "file_names": [output.name for output, _item in planned_outputs],
+                "status": publication_status,
+                "write_requested": args.write,
+            },
+        }
+    )
+    return 0
+
+
+def _catalog_selective_chess_reports_v1(args: argparse.Namespace) -> int:
+    """Replay a bounded multi-run batch into one portable report index."""
+
+    output = _canonical_direct_output_path(
+        args.output, "selective report catalog output"
+    )
+    request = _selective_analysis_multi_run_request_from_args(args)
+    catalog, canonical = _build_selective_game_report_catalog_and_bytes(request)
+    mapping = json.loads(canonical)
+    digest = hashlib.sha256(canonical).hexdigest()
+
+    for private_path in (
+        request.performance_store_path,
+        request.screen_store_path,
+        request.deep_store_path,
+        args.engine_pgn,
+        args.clock_pgn,
+        output,
+    ):
+        if str(private_path).encode("utf-8") in canonical:
+            raise DomainValidationError(
+                "selective report catalog bytes expose a local path"
+            )
+
+    publication_status = "not-requested"
+    if args.write:
+        outcome = write_selective_game_report_catalog(output, catalog)
+        verified = validate_selective_game_report_catalog_file_receipt(
+            output,
+            expected_sha256=outcome.sha256,
+            expected_byte_count=outcome.byte_count,
+        )
+        if verified != canonical:
+            raise SelectiveGameReportCatalogPublicationError(
+                "catalog publication differs from replayed canonical bytes"
+            )
+        publication_status = "verified-present"
+
+    _print_json(
+        {
+            "canonical_catalog": {
+                "byte_count": len(canonical),
+                "catalog_id": mapping["catalog_id"],
+                "sha256": digest,
+            },
+            "database_writes": False,
+            "engine_processes": 0,
+            "mode": (
+                "selective-game-report-catalog-v1-verified-publication"
+                if args.write
+                else "dry-run-selective-game-report-catalog-v1"
+            ),
+            "network_requests": 0,
+            "performance_run_ids": list(sorted(request.performance_run_ids)),
+            "publication": {
+                "file_name": output.name,
+                "status": publication_status,
+                "write_requested": args.write,
+            },
+            "replayed_audit": {
+                "blockers": mapping["blockers"],
+                "claim_boundary": mapping["claim_boundary"],
+                "coverage": mapping["coverage"],
+            },
         }
     )
     return 0
@@ -2752,6 +2979,46 @@ def _evaluate_player_holdout(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_selective_analysis_multi_run_arguments(
+    parser: argparse.ArgumentParser,
+) -> None:
+    """Attach the exact shared replay pins used by batch and catalog commands."""
+
+    parser.add_argument("--performance-store", type=Path, required=True)
+    parser.add_argument(
+        "--performance-run-id",
+        dest="performance_run_ids",
+        action="append",
+        required=True,
+        help="exact performance run ID; repeat to join another retained run",
+    )
+    parser.add_argument("--engine-pgn", type=Path, required=True)
+    parser.add_argument("--engine-source-id", required=True)
+    parser.add_argument("--engine-max-games", type=int, default=100)
+    parser.add_argument("--engine-game-offset", type=int, default=0)
+    parser.add_argument("--screen-store", type=Path, required=True)
+    parser.add_argument("--screen-engine-contract-id", required=True)
+    parser.add_argument("--screen-request-batch-size", type=int, default=256)
+    parser.add_argument("--screen-hash-mebibytes", type=int, default=16)
+    parser.add_argument(
+        "--screen-timeout-milliseconds", type=int, default=30_000
+    )
+    parser.add_argument("--deep-store", type=Path, required=True)
+    parser.add_argument("--deep-engine-contract-id", required=True)
+    parser.add_argument("--clock-pgn", type=Path, required=True)
+    parser.add_argument("--clock-source-id", required=True)
+    parser.add_argument("--clock-max-games", type=int, default=100)
+    parser.add_argument("--clock-game-offset", type=int, default=0)
+    parser.add_argument("--max-games", type=int, default=100)
+    parser.add_argument("--max-positions", type=int, default=100_000)
+    parser.add_argument("--max-transitions", type=int, default=100_000)
+    parser.add_argument("--batch-max-engine-games", type=int, default=100)
+    parser.add_argument("--batch-max-reports", type=int, default=100)
+    parser.add_argument(
+        "--batch-max-selected-occurrences", type=int, default=10_000
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="probability-lab",
@@ -3509,6 +3776,44 @@ def build_parser() -> argparse.ArgumentParser:
         help="create or exactly reuse only the canonical mode-0600 report",
     )
     selective_report_parser.set_defaults(handler=_report_selective_chess_game_v2)
+
+    selective_batch_parser = subparsers.add_parser(
+        "report-selective-chess-batch-v2",
+        help=(
+            "share one outcome-blind retained engine lane across all exactly "
+            "joinable selective postgame reports; no Stockfish is started"
+        ),
+    )
+    _add_selective_analysis_multi_run_arguments(selective_batch_parser)
+    selective_batch_parser.add_argument(
+        "--report-directory", type=Path, required=True
+    )
+    selective_batch_parser.add_argument(
+        "--write",
+        action="store_true",
+        help=(
+            "create or exactly reuse only the individual canonical mode-0600 reports"
+        ),
+    )
+    selective_batch_parser.set_defaults(handler=_report_selective_chess_batch_v2)
+
+    selective_catalog_parser = subparsers.add_parser(
+        "catalog-selective-chess-reports-v1",
+        help=(
+            "replay exact retained Report v2 sources into one portable canonical "
+            "identity and coverage index"
+        ),
+    )
+    _add_selective_analysis_multi_run_arguments(selective_catalog_parser)
+    selective_catalog_parser.add_argument("--output", type=Path, required=True)
+    selective_catalog_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create or exactly reuse only the canonical mode-0600 catalog",
+    )
+    selective_catalog_parser.set_defaults(
+        handler=_catalog_selective_chess_reports_v1
+    )
 
     tactical_report_parser = subparsers.add_parser(
         "tactical-report", help="read one two-stage tactical extraction run"

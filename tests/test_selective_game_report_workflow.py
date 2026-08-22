@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import probability_lab.engine_event_plan as event_plan_module
 import probability_lab.selective_game_report_workflow as workflow_module
 from analysis_integration_support import (
     create_legal_performance_run,
@@ -42,7 +43,11 @@ from probability_lab.performance import performance_game_fingerprint
 from probability_lab.selective_game_report_workflow import (
     SelectiveGameReportWorkflowError,
     SelectiveGameReportWorkflowRequest,
+    _rebuild_selective_game_analysis_report_and_bytes_from_workflow,
     rebuild_selective_game_analysis_report_from_workflow,
+)
+from probability_lab.selective_game_report import (
+    render_selective_game_analysis_report_bytes,
 )
 from probability_lab.stockfish import EngineIdentity, PositionEvaluation
 from probability_lab.tactical_pgn import parse_tactical_pgn
@@ -261,6 +266,38 @@ class SelectiveGameReportWorkflowTests(unittest.TestCase):
             report.report_id.startswith("chess-selective-game-analysis-report-v2:")
         )
 
+    def test_same_call_workflow_does_not_repeat_intermediate_event_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            request = _request(Path(directory))
+            original = event_plan_module._derive_plan
+            with patch.object(
+                event_plan_module,
+                "_derive_plan",
+                wraps=original,
+            ) as derive:
+                rebuild_selective_game_analysis_report_from_workflow(request)
+
+        # One initial build plus one complete immediate report boundary.  The
+        # private same-call presentation object cannot emit a claim by itself.
+        # The screen/store/episode/deep/interpretation chain is same-call work
+        # and must use the already-replayed typed values instead of nesting the
+        # complete event-plan validator at every intermediate stage.
+        self.assertEqual(2, derive.call_count)
+
+    def test_private_same_call_bytes_equal_public_fail_closed_render(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            request = _request(Path(directory))
+            report, same_call = (
+                _rebuild_selective_game_analysis_report_and_bytes_from_workflow(
+                    request
+                )
+            )
+
+        self.assertEqual(
+            render_selective_game_analysis_report_bytes(report),
+            same_call,
+        )
+
     def test_rejects_mismatched_engine_run_and_cross_lineage_pins(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             request = _request(Path(directory))
@@ -392,7 +429,9 @@ class SelectiveGameReportWorkflowTests(unittest.TestCase):
             )
 
             selection_rebuilt: list[bool] = []
-            original_interpret = workflow_module.build_engine_deep_interpretation
+            original_interpret = (
+                workflow_module._derive_engine_deep_interpretation_after_replay
+            )
 
             def build_interpretation(*args, **kwargs):
                 value = original_interpret(*args, **kwargs)
@@ -405,7 +444,7 @@ class SelectiveGameReportWorkflowTests(unittest.TestCase):
 
             with patch.object(
                 workflow_module,
-                "build_engine_deep_interpretation",
+                "_derive_engine_deep_interpretation_after_replay",
                 side_effect=build_interpretation,
             ), patch.object(
                 workflow_module,

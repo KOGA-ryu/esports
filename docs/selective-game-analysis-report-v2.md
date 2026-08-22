@@ -195,8 +195,11 @@ per retained deep variation. Performance replay has independent caller bounds
 for games, positions, and transitions; tactical and clock PGNs retain their
 separate byte/game/ply bounds.
 
-Public IDs, mappings, renderers, and publication repeat complete replay. That
-is intentionally more CPU-heavy than trusting cached JSON. High-volume callers
-should reuse the returned typed report within one call and profile the read-only
-workflow before increasing batch size; optimization may add private same-call
-verified seams, but cannot weaken public replay.
+Public IDs, mappings, renderers, and publication repeat complete replay. The
+workflow itself uses private same-call receipts between event planning,
+screen/deep store reconstruction, interpretation, and final canonical rendering
+so those intermediate layers do not re-derive the same event graph merely to
+hand a value to the next line of the same call. The pinned opening loader also
+legally replays each unique TSV mainline exactly once at its public
+`OpeningRecord` boundary. These receipts cannot hydrate a report or validate a
+caller-supplied object; public emission ignores them and remains fail-closed.

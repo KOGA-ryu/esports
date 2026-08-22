@@ -24,25 +24,29 @@ from probability_lab.domain import DomainValidationError
 from probability_lab.engine_deep_interpretation import (
     DEFAULT_ENGINE_DEEP_INTERPRETATION_POLICY,
     EngineDeepInterpretationPolicy,
-    build_engine_deep_interpretation,
+    _derive_after_replay as _derive_engine_deep_interpretation_after_replay,
 )
-from probability_lab.engine_deep_store import read_engine_deep_evidence_set
+from probability_lab.engine_deep_store import (
+    _read_engine_deep_evidence_set_after_replay,
+)
 from probability_lab.engine_episode_plan import (
     DEFAULT_ENGINE_EPISODE_POLICY,
     EngineEpisodePolicy,
-    build_engine_episode_plan,
+    _derive_engine_episode_plan_after_replay,
 )
 from probability_lab.engine_event_plan import (
     DEFAULT_ENGINE_EVENT_POLICY,
     EngineEventPolicy,
     EngineOpeningPrefixIndex,
-    build_engine_event_plan,
+    _build_engine_event_plan_mapping,
 )
-from probability_lab.engine_screen_store import read_engine_screen_evidence_set
+from probability_lab.engine_screen_store import (
+    _read_engine_screen_evidence_set_after_replay,
+)
 from probability_lab.engine_screening import (
     DEFAULT_ENGINE_SCREEN_EXECUTION_POLICY,
     EngineScreenExecutionPolicy,
-    build_engine_screen_work_plan,
+    _derive_engine_screen_work_plan_after_replay,
 )
 from probability_lab.opening_classification import OpeningBook
 from probability_lab.performance_replay import (
@@ -53,11 +57,11 @@ from probability_lab.performance_replay import (
 from probability_lab.performance_run_contracts import is_supported_performance_run_id
 from probability_lab.selective_game_presentation import (
     SelectiveGamePresentationContext,
-    build_selective_game_presentation_context,
+    _build_selective_game_presentation_context_after_replay,
 )
 from probability_lab.selective_game_report import (
     SelectiveGameAnalysisReport,
-    build_selective_game_analysis_report,
+    _build_selective_game_analysis_report_with_bytes,
 )
 from probability_lab.tactical_pgn import (
     TacticalPgnBatch,
@@ -179,6 +183,7 @@ class _SelectiveGameReportWorkflowResolution:
     performance_run_id: str
     presentation_context: SelectiveGamePresentationContext
     report: SelectiveGameAnalysisReport
+    canonical_report_bytes: bytes
 
     def __post_init__(self) -> None:
         _source_game_id(self.source_game_id)
@@ -192,6 +197,27 @@ class _SelectiveGameReportWorkflowResolution:
             raise SelectiveGameReportWorkflowError(
                 "selective report does not retain the resolved presentation context"
             )
+        if (
+            type(self.canonical_report_bytes) is not bytes
+            or not self.canonical_report_bytes
+        ):
+            raise SelectiveGameReportWorkflowError(
+                "same-call report bytes are structurally invalid"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectiveGameEngineLaneResolution:
+    """Private same-call engine-lane values shared by single and batch reports."""
+
+    engine_batch: TacticalPgnBatch
+    event_plan: object
+    event_plan_id: str
+    screen_work: object
+    screen_evidence: object
+    episode_plan: object
+    deep_evidence: object
+    interpretation: object
 
 
 def _replay_source_game(
@@ -241,81 +267,53 @@ def _replay_engine_source_batch(
     return replayed
 
 
-def _bind_engine_source_game(
-    request: SelectiveGameReportWorkflowRequest,
-    *,
-    source_game: object,
-    engine_batch: TacticalPgnBatch,
-) -> None:
-    """Bind post-selection engine and clock PGNs to one performance game."""
+def _resolve_selective_game_engine_lane(
+    request: object,
+) -> _SelectiveGameEngineLaneResolution:
+    """Replay the shared outcome-blind engine lane exactly once in this call."""
 
-    canonical_url = source_game.canonical_game_url
-    request.clock_batch.to_mapping()
-    if request.clock_batch.policy != request.clock_policy:
-        raise SelectiveGameReportWorkflowError(
-            "clock batch differs from the pinned clock policy"
-        )
-    engine_claims = tuple(
-        item for item in engine_batch.link_claims if item.claimed_url == canonical_url
+    engine_batch = _replay_engine_source_batch(request)  # type: ignore[arg-type]
+    event_plan, event_plan_mapping = _build_engine_event_plan_mapping(
+        engine_batch.games,
+        policy=request.event_policy,  # type: ignore[attr-defined]
+        opening_index=request.opening_index,  # type: ignore[attr-defined]
     )
-    clock_claims = tuple(
-        item
-        for item in request.clock_batch._source_link_claims
-        if item.claimed_url == canonical_url
+    event_plan_id = str(event_plan_mapping["plan_id"])
+    screen_work = _derive_engine_screen_work_plan_after_replay(
+        event_plan,
+        event_plan_id,
+        request.screen_execution_policy,  # type: ignore[attr-defined]
     )
-    if len(engine_claims) != 1 or len(clock_claims) != 1:
-        raise SelectiveGameReportWorkflowError(
-            "engine and clock PGN must each contain one pinned Link claim"
-        )
-    engine_games = tuple(
-        item
-        for item in engine_batch.games
-        if item.match_id == engine_claims[0].tactical_match_id
+    screen_evidence = _read_engine_screen_evidence_set_after_replay(
+        request.screen_store_path,  # type: ignore[attr-defined]
+        screen_work,
+        engine_contract_id=request.screen_engine_contract_id,  # type: ignore[attr-defined]
     )
-    clock_batch = request.clock_batch
-    clock_replay = parse_tactical_pgn(
-        clock_batch.raw_source_content,
-        source_id=clock_batch.source_id,
-        resolved_path="replayed-clock-source-pgn",
-        max_games=clock_batch.selected_game_count,
-        game_offset=clock_batch.game_offset,
+    episode_plan = _derive_engine_episode_plan_after_replay(
+        screen_evidence,
+        request.episode_policy,  # type: ignore[attr-defined]
     )
-    clock_games = tuple(
-        item
-        for item in clock_replay.games
-        if item.match_id == clock_claims[0].tactical_match_id
+    deep_evidence = _read_engine_deep_evidence_set_after_replay(
+        request.deep_store_path,  # type: ignore[attr-defined]
+        episode_plan,
+        engine_contract_id=request.deep_engine_contract_id,  # type: ignore[attr-defined]
     )
-    clock_evidence_games = tuple(
-        item
-        for item in clock_batch.games
-        if item.source_game_id == clock_claims[0].tactical_match_id
-        and item.game_number == clock_claims[0].game_number
+    interpretation = _derive_engine_deep_interpretation_after_replay(
+        deep_evidence,
+        request.interpretation_policy,  # type: ignore[attr-defined]
     )
-    if (
-        len(engine_games) != 1
-        or len(clock_games) != 1
-        or len(clock_evidence_games) != 1
-    ):
-        raise SelectiveGameReportWorkflowError(
-            "engine or clock Link claim does not resolve exactly one selected game"
-        )
-    engine_game = engine_games[0]
-    clock_game = clock_games[0]
-    clock_evidence_game = clock_evidence_games[0]
-    if not (
-        engine_game.white_competitor_id == clock_game.white_competitor_id
-        and engine_game.black_competitor_id == clock_game.black_competitor_id
-        and engine_game.moves == clock_game.moves
-        == tuple(item.uci for item in clock_evidence_game.moves)
-        == source_game.uci_game.moves
-        and clock_evidence_game.white_name.casefold()
-        == source_game.white_username.casefold()
-        and clock_evidence_game.black_name.casefold()
-        == source_game.black_username.casefold()
-    ):
-        raise SelectiveGameReportWorkflowError(
-            "engine, clock, and performance sources differ on pinned game identity"
-        )
+    return _SelectiveGameEngineLaneResolution(
+        engine_batch=engine_batch,
+        event_plan=event_plan,
+        event_plan_id=event_plan_id,
+        screen_work=screen_work,
+        screen_evidence=screen_evidence,
+        episode_plan=episode_plan,
+        deep_evidence=deep_evidence,
+        interpretation=interpretation,
+    )
+
+
 def _resolve_selective_game_report_workflow(
     request: SelectiveGameReportWorkflowRequest,
 ) -> _SelectiveGameReportWorkflowResolution:
@@ -332,34 +330,9 @@ def _resolve_selective_game_report_workflow(
     try:
         # Selection is structurally outcome-blind: fully replay the engine lane
         # before touching performance outcomes, classifications, or clock facts.
-        engine_batch = _replay_engine_source_batch(request)
-        event_plan = build_engine_event_plan(
-            engine_batch.games,
-            policy=request.event_policy,
-            opening_index=request.opening_index,
-        )
-        screen_work = build_engine_screen_work_plan(
-            event_plan,
-            execution_policy=request.screen_execution_policy,
-        )
-        screen_evidence = read_engine_screen_evidence_set(
-            request.screen_store_path,
-            screen_work,
-            engine_contract_id=request.screen_engine_contract_id,
-        )
-        episode_plan = build_engine_episode_plan(
-            screen_evidence,
-            policy=request.episode_policy,
-        )
-        deep_evidence = read_engine_deep_evidence_set(
-            request.deep_store_path,
-            episode_plan,
-            engine_contract_id=request.deep_engine_contract_id,
-        )
-        interpretation = build_engine_deep_interpretation(
-            deep_evidence,
-            policy=request.interpretation_policy,
-        )
+        lane = _resolve_selective_game_engine_lane(request)
+        event_plan = lane.event_plan
+        interpretation = lane.interpretation
 
         persisted, source_game = _replay_source_game(request)
         classified = read_classification_evidence(
@@ -376,9 +349,6 @@ def _resolve_selective_game_report_workflow(
                 "classification evidence crosses the pinned performance lineage"
             )
 
-        _bind_engine_source_game(
-            request, source_game=source_game, engine_batch=engine_batch
-        )
         if event_plan.opening_corpus_id != classified.corpus.corpus_id:
             raise SelectiveGameReportWorkflowError(
                 "engine event plan and classification use different opening corpora"
@@ -388,19 +358,22 @@ def _resolve_selective_game_report_workflow(
         # A separately retained raw-replayed batch is therefore an explicit
         # typed input.  The presentation replay below proves its Link, players,
         # result, control, SAN/UCI, and all per-ply bindings against this source.
-        context = build_selective_game_presentation_context(
+        context = _build_selective_game_presentation_context_after_replay(
             source_game,
             classified,
             clock_batch=request.clock_batch,
             interpretation=interpretation,
             engine_source_batch=request.engine_source_batch,
         )
-        report = build_selective_game_analysis_report(context)
+        report, canonical_report_bytes = (
+            _build_selective_game_analysis_report_with_bytes(context)
+        )
         return _SelectiveGameReportWorkflowResolution(
             source_game_id=source_game.source_game_id,
             performance_run_id=persisted.run_id,
             presentation_context=context,
             report=report,
+            canonical_report_bytes=canonical_report_bytes,
         )
     except SelectiveGameReportWorkflowError:
         raise
@@ -420,6 +393,15 @@ def rebuild_selective_game_analysis_report_from_workflow(
     """Return only the freshly reconstructed report for simple consumers."""
 
     return _resolve_selective_game_report_workflow(request).report
+
+
+def _rebuild_selective_game_analysis_report_and_bytes_from_workflow(
+    request: SelectiveGameReportWorkflowRequest,
+) -> tuple[SelectiveGameAnalysisReport, bytes]:
+    """Return one report and its immediate private source-replayed byte receipt."""
+
+    resolved = _resolve_selective_game_report_workflow(request)
+    return resolved.report, resolved.canonical_report_bytes
 
 
 __all__ = [

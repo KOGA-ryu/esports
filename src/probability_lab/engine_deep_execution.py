@@ -29,6 +29,7 @@ from probability_lab.engine_episode_plan import (
 from probability_lab.stockfish import (
     MATE_NUMERIC_CP,
     STOCKFISH_DEEP_ADAPTER_VERSION,
+    SUPPORTED_STOCKFISH_DEEP_ADAPTER_VERSIONS,
     EngineIdentity,
     PositionEvaluation,
     StockfishConfig,
@@ -448,7 +449,11 @@ class EngineDeepEngineContract:
             2_000,
             120_000,
         )
-        if self.threads != 1 or self.adapter_version != STOCKFISH_DEEP_ADAPTER_VERSION:
+        if (
+            self.threads != 1
+            or self.adapter_version
+            not in SUPPORTED_STOCKFISH_DEEP_ADAPTER_VERSIONS
+        ):
             raise EngineDeepExecutionError(
                 "deep engine deterministic contract is invalid"
             )
@@ -886,13 +891,29 @@ def _execute_engine_deep_batch_after_replay(
         raise EngineDeepExecutionError("deep evaluator contract is not typed")
     _validate_engine_contract_for_plan(contract, batch.episode_plan)
     observations: list[EngineDeepLineObservation] = []
+    plan_request_indexes = {
+        request.request_id: index
+        for index, request in enumerate(batch.episode_plan.deep_requests)
+    }
     for request in pending:
         try:
             positions = evaluator.evaluate(request)
         except EngineDeepExecutionError:
             raise
         except (AttributeError, TypeError, ValueError, StockfishProtocolError) as exc:
-            raise EngineDeepExecutionError("deep evaluator failed one request") from exc
+            safe_detail = (
+                f"StockfishProtocolError: {exc}"
+                if isinstance(exc, StockfishProtocolError)
+                else type(exc).__name__
+            )
+            raise EngineDeepExecutionError(
+                "deep evaluator failed canonical request "
+                f"index={plan_request_indexes[request.request_id]} "
+                f"request_id={request.request_id} "
+                f"kind={request.request_kind} "
+                f"transition_id={request.transition_id} "
+                f"root_node_id={request.root_node_id}: {safe_detail}"
+            ) from exc
         if (
             type(positions) is not tuple
             or len(positions) != request.multi_pv

@@ -12,8 +12,13 @@ Every selected transition already has one shared pre-move FEN and two request
 IDs. The executor preserves that order and implements the roles literally:
 
 - `root_multipv_alternatives` sets the planned MultiPV count and requires the
-  final exact line group to contain ranks `1..N` exactly once. Root moves must
-  be distinct and rank one must agree with UCI `bestmove`.
+  latest coherent exact snapshot to contain ranks `1..N` exactly once at one
+  shared depth and node count. A fixed-node stop may interrupt the next depth;
+  that partial snapshot is never mixed into the returned ranking. Root moves
+  must be distinct, and UCI `bestmove` must agree with Stockfish's latest
+  scored rank-one update even when that update is explicitly bounded and
+  belongs to a newer partial depth. Bounded lines are never promoted into the
+  retained exact ranking.
 - `root_played_move` sets MultiPV to one and sends the recorded move through
   UCI `searchmoves`. The returned PV and `bestmove` must both begin with that
   exact move.
@@ -30,6 +35,13 @@ the root-constraint requirement. The resolved executable path is private and
 does not enter public mappings or IDs. This binds the claimed binary content;
 it does not independently authenticate that an unattended historical process
 was genuine.
+
+Adapter `stockfish-uci-deep-lines-v2` retains the last coherent complete exact
+MultiPV snapshot while validating terminal `bestmove` against the latest
+scored rank-one update, including an explicitly bounded partial-depth update.
+Validated `v1` contracts remain replayable, but new execution always emits a
+content-distinct `v2` contract; evidence from the two adapters is never merged
+under one run ID.
 
 ## Batches and public validation
 
@@ -53,8 +65,8 @@ self-checking moves fail before interpretation.
 Public batch/result/evidence IDs, mappings, rendering, and byte validation
 replay the retained episode plan before emitting claims. `object.__new__`, a
 structurally plausible `dataclasses.replace`, foreign contract IDs, partial
-rank groups, duplicate roots, oversized collections, and noncanonical bytes
-all fail closed.
+rank groups with no earlier coherent snapshot, duplicate roots, bestmove/rank
+disagreement, oversized collections, and noncanonical bytes all fail closed.
 
 ## Resumable store
 
@@ -99,8 +111,20 @@ probability-lab plan-stockfish-deep-requests-pgn work/games.pgn \
 The shallow store is replayed read-only. The command performs no network
 request. Without `--run-engine`, it starts zero engine processes and writes
 nothing. With the gate, it starts one local process and may append only the
-selected batch. Test coverage uses authored fake UCI executables; no real
-engine or corpus acceptance run is part of this checkpoint.
+selected batch. Tests use authored fake UCI executables.
+
+On 2026-08-22, a controlled local Stockfish 18 acceptance replayed 10 frozen
+Hikaru games into 864 complete shallow observations and 48 deep requests / 96
+retained lines. A dry Report v2 covered nine games and 24 selected occurrences
+with no network request, source-store mutation, or report publication.
+
+A later 50-game expansion replayed 4,328 complete shallow observations and the
+policy-capped 128 deep requests / 256 retained lines. The run exposed a valid
+fixed-node termination where `bestmove` followed a newer bounded rank-one line
+after the last complete exact MultiPV snapshot. That behavior is the adapter
+`v2` boundary above and is pinned by both synthetic and exact-position
+regressions. Dry reporting covered all 33 selected games / 64 occurrences
+across two exact persisted performance lineages; no report was published.
 
 ## Interpretation boundary
 

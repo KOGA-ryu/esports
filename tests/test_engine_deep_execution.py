@@ -16,10 +16,12 @@ import unittest
 from unittest.mock import patch
 
 import probability_lab.engine_event_plan as event_plan_module
+from probability_lab.canonical import semantic_id
 from probability_lab.chess_classification import replay_uci_positions
 from probability_lab.cli import main
 from probability_lab.domain import DomainValidationError
 from probability_lab.engine_deep_execution import (
+    ENGINE_DEEP_ENGINE_CONTRACT_VERSION,
     EngineDeepBatch,
     EngineDeepBatchResult,
     EngineDeepEngineContract,
@@ -61,7 +63,12 @@ from probability_lab.engine_screening import (
 )
 from probability_lab.engine_screen_store import record_engine_screen_batch
 from probability_lab.opening_classification import load_lichess_opening_tsv
-from probability_lab.stockfish import EngineIdentity, PositionEvaluation, UciGame
+from probability_lab.stockfish import (
+    EngineIdentity,
+    PositionEvaluation,
+    StockfishProtocolError,
+    UciGame,
+)
 from probability_lab.tactical_pgn import load_tactical_pgn
 
 
@@ -292,6 +299,43 @@ def _write_fake_engine(path: Path) -> None:
 
 
 class EngineDeepExecutionTests(unittest.TestCase):
+    def test_legacy_v1_contract_remains_replayable_but_new_contract_is_v2(
+        self,
+    ) -> None:
+        plan = _episode_plan()
+        current = _DeepEvaluator(plan).contract
+        self.assertEqual("stockfish-uci-deep-lines-v2", current.adapter_version)
+
+        legacy_content = current.to_mapping()
+        legacy_content.pop("contract_id")
+        legacy_content["adapter_version"] = "stockfish-uci-deep-lines-v1"
+        legacy = replace(
+            current,
+            contract_id=semantic_id(
+                ENGINE_DEEP_ENGINE_CONTRACT_VERSION, legacy_content
+            ),
+            adapter_version="stockfish-uci-deep-lines-v1",
+        )
+        self.assertEqual(
+            "stockfish-uci-deep-lines-v1",
+            legacy.to_mapping()["adapter_version"],
+        )
+        self.assertNotEqual(current.contract_id, legacy.contract_id)
+
+        unsupported_content = dict(legacy_content)
+        unsupported_content["adapter_version"] = "stockfish-uci-deep-lines-v0"
+        with self.assertRaisesRegex(
+            EngineDeepExecutionError, "deterministic contract"
+        ):
+            replace(
+                current,
+                contract_id=semantic_id(
+                    ENGINE_DEEP_ENGINE_CONTRACT_VERSION,
+                    unsupported_content,
+                ),
+                adapter_version="stockfish-uci-deep-lines-v0",
+            )
+
     def test_batch_execution_binds_ranked_lines_and_played_constraint(self) -> None:
         plan = _episode_plan()
         batch, mapping = build_engine_deep_batch_plan(plan, batch_index=0)
@@ -420,6 +464,22 @@ class EngineDeepExecutionTests(unittest.TestCase):
         plan = _episode_plan()
         batch = select_engine_deep_batch(plan, batch_index=0)
         ordinary = _DeepEvaluator(plan)
+
+        class ProtocolFailure(_DeepEvaluator):
+            def evaluate(self, request):
+                raise StockfishProtocolError("safe protocol marker")
+
+        with self.assertRaises(EngineDeepExecutionError) as raised:
+            execute_engine_deep_batch(batch, ProtocolFailure(plan))
+        failure = str(raised.exception)
+        first = batch.pending_requests[0]
+        self.assertIn("index=0", failure)
+        self.assertIn(first.request_id, failure)
+        self.assertIn(first.request_kind, failure)
+        self.assertIn(first.transition_id, failure)
+        self.assertIn(first.root_node_id, failure)
+        self.assertIn("StockfishProtocolError: safe protocol marker", failure)
+        self.assertNotIn(first.root_fen, failure)
 
         class Partial(_DeepEvaluator):
             def evaluate(self, request):

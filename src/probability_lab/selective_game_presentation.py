@@ -34,6 +34,7 @@ from probability_lab.engine_deep_interpretation import (
     validate_engine_deep_interpretation,
 )
 from probability_lab.engine_event_plan import (
+    EngineEventPlan,
     EngineGameContract,
     validate_engine_event_source_label,
 )
@@ -59,6 +60,22 @@ MAX_SELECTIVE_GAME_PRESENTATION_BYTES = 16 * 1024 * 1024
 
 class SelectiveGamePresentationError(DomainValidationError):
     """A selective presentation source or exact join violated its contract."""
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectivePresentationSharedReplay:
+    """Private same-call receipt for shared clock and engine source replay."""
+
+    clock_batch: ClockEvidenceBatch = field(repr=False, compare=False)
+    interpretation: EngineDeepInterpretation = field(repr=False, compare=False)
+    engine_source_batch: TacticalPgnBatch | None = field(
+        repr=False, compare=False
+    )
+    clock_batch_id: str
+    clock_games_by_url: tuple[tuple[str, GameClockEvidence, str, object, object], ...]
+    tactical_games_by_url: tuple[tuple[str, UciGame, str], ...]
+    event_plan: EngineEventPlan = field(repr=False, compare=False)
+    interpretation_id: str
 
 
 def _revalidate(value: object, label: str) -> None:
@@ -112,11 +129,8 @@ def _clock_source_game(
     return selected[0], claim.trust_state, headers[0], claim, clock_mapping
 
 
-def _replayed_tactical_game(
-    source_game: ValidatedPerformanceGame,
-    batch: TacticalPgnBatch,
-) -> tuple[UciGame, str]:
-    """Rebuild the engine-PGN game identity from the exact retained raw bytes."""
+def _replayed_tactical_batch(batch: TacticalPgnBatch) -> TacticalPgnBatch:
+    """Rebuild one complete engine-PGN slice from exact retained raw bytes."""
 
     if type(batch) is not TacticalPgnBatch:
         raise SelectiveGamePresentationError(
@@ -143,6 +157,16 @@ def _replayed_tactical_game(
         raise SelectiveGamePresentationError(
             "tactical PGN replay differs from the retained engine source"
         )
+    return replayed
+
+
+def _replayed_tactical_game(
+    source_game: ValidatedPerformanceGame,
+    batch: TacticalPgnBatch,
+) -> tuple[UciGame, str]:
+    """Rebuild the engine-PGN game identity from the exact retained raw bytes."""
+
+    replayed = _replayed_tactical_batch(batch)
     matching_claims = tuple(
         claim
         for claim in replayed.link_claims
@@ -179,6 +203,121 @@ def _replayed_tactical_game(
             "engine PGN participants or mainline differ from the stable source game"
         )
     return games[0], matching_claims[0].trust_state
+
+
+def _prepare_selective_game_presentation_shared_replay(
+    *,
+    clock_batch: ClockEvidenceBatch,
+    interpretation: EngineDeepInterpretation,
+    engine_source_batch: TacticalPgnBatch | None,
+) -> _SelectivePresentationSharedReplay:
+    """Validate immutable batch-wide sources once for immediate report building.
+
+    This receipt is private, process-local, and deliberately has no mapping or
+    identity. Public presentation/report consumers never trust it.
+    """
+
+    if type(clock_batch) is not ClockEvidenceBatch:
+        raise SelectiveGamePresentationError(
+            "shared presentation clock source is not ClockEvidenceBatch"
+        )
+    if type(interpretation) is not EngineDeepInterpretation:
+        raise SelectiveGamePresentationError(
+            "shared presentation interpretation is not EngineDeepInterpretation"
+        )
+    if engine_source_batch is not None and type(engine_source_batch) is not TacticalPgnBatch:
+        raise SelectiveGamePresentationError(
+            "shared presentation engine source is not TacticalPgnBatch"
+        )
+    validate_engine_deep_interpretation(interpretation)
+    validate_engine_event_source_label(clock_batch.source_id)
+    clock_mapping = clock_batch.to_mapping()
+    clock_batch_id = clock_mapping.get("batch_id")
+    if not isinstance(clock_batch_id, str):
+        raise SelectiveGamePresentationError(
+            "shared clock replay omitted its batch identity"
+        )
+
+    clock_games_by_key: dict[tuple[str, int], GameClockEvidence] = {}
+    for game in clock_batch.games:
+        key = (game.source_game_id, game.game_number)
+        if key in clock_games_by_key:
+            raise SelectiveGamePresentationError(
+                "shared clock replay repeats a retained game identity"
+            )
+        clock_games_by_key[key] = game
+    clock_headers_by_key: dict[tuple[str, int], object] = {}
+    for header in clock_batch._source_game_header_claims:
+        key = (header.source_game_id, header.game_number)
+        if key in clock_headers_by_key:
+            raise SelectiveGamePresentationError(
+                "shared clock replay repeats a source header identity"
+            )
+        clock_headers_by_key[key] = header
+    clock_entries: list[tuple[str, GameClockEvidence, str, object, object]] = []
+    clock_urls: set[str] = set()
+    for claim in clock_batch._source_link_claims:
+        if claim.claimed_url in clock_urls:
+            raise SelectiveGamePresentationError(
+                "shared clock replay repeats a canonical Link"
+            )
+        clock_urls.add(claim.claimed_url)
+        key = (claim.tactical_match_id, claim.game_number)
+        game = clock_games_by_key.get(key)
+        header = clock_headers_by_key.get(key)
+        if game is None or header is None:
+            raise SelectiveGamePresentationError(
+                "shared clock Link does not bind one retained game and header"
+            )
+        clock_entries.append(
+            (claim.claimed_url, game, claim.trust_state, header, claim)
+        )
+
+    event_plan = (
+        interpretation._evidence_set.episode_plan._evidence_set.work_plan._event_plan
+    )
+    if type(event_plan) is not EngineEventPlan:
+        raise SelectiveGamePresentationError(
+            "shared interpretation omitted its typed event plan"
+        )
+    tactical_entries: list[tuple[str, UciGame, str]] = []
+    if engine_source_batch is not None:
+        replayed = _replayed_tactical_batch(engine_source_batch)
+        if tuple(sorted(replayed.games, key=lambda item: item.match_id)) != event_plan._games:
+            raise SelectiveGamePresentationError(
+                "engine PGN batch differs from the complete retained event-plan source"
+            )
+        game_by_id = {game.match_id: game for game in replayed.games}
+        if len(game_by_id) != len(replayed.games):
+            raise SelectiveGamePresentationError(
+                "shared engine replay repeats a tactical game identity"
+            )
+        tactical_urls: set[str] = set()
+        for claim in replayed.link_claims:
+            if claim.claimed_url in tactical_urls:
+                raise SelectiveGamePresentationError(
+                    "shared engine replay repeats a canonical Link"
+                )
+            tactical_urls.add(claim.claimed_url)
+            game = game_by_id.get(claim.tactical_match_id)
+            if game is None:
+                raise SelectiveGamePresentationError(
+                    "shared engine Link does not bind one retained game"
+                )
+            tactical_entries.append(
+                (claim.claimed_url, game, claim.trust_state)
+            )
+
+    return _SelectivePresentationSharedReplay(
+        clock_batch=clock_batch,
+        interpretation=interpretation,
+        engine_source_batch=engine_source_batch,
+        clock_batch_id=clock_batch_id,
+        clock_games_by_url=tuple(clock_entries),
+        tactical_games_by_url=tuple(tactical_entries),
+        event_plan=event_plan,
+        interpretation_id=interpretation._interpretation_id_unchecked(),
+    )
 
 
 def _opening_mapping(value: GameClassificationEvidence) -> dict[str, object]:
@@ -319,6 +458,8 @@ def _selection_receipt(
 
 def _source_replay(
     value: "SelectiveGamePresentationContext",
+    *,
+    shared_replay: _SelectivePresentationSharedReplay | None = None,
 ) -> tuple[
     tuple[object, ...],
     GameClockEvidence,
@@ -347,9 +488,20 @@ def _source_replay(
             "presentation interpretation is not EngineDeepInterpretation"
         )
 
+    if shared_replay is not None:
+        if (
+            type(shared_replay) is not _SelectivePresentationSharedReplay
+            or value.clock_batch is not shared_replay.clock_batch
+            or value.interpretation is not shared_replay.interpretation
+            or value.engine_source_batch is not shared_replay.engine_source_batch
+        ):
+            raise SelectiveGamePresentationError(
+                "presentation differs from its private shared replay"
+            )
     _revalidate(value.source_game, "presentation source game")
     _revalidate(value.classification_evidence, "presentation classification")
-    validate_engine_deep_interpretation(value.interpretation)
+    if shared_replay is None:
+        validate_engine_deep_interpretation(value.interpretation)
 
     source = value.source_game
     classified = value.classification_evidence
@@ -383,13 +535,32 @@ def _source_replay(
         source.uci_game,
         expected_fens=tuple(item.fen for item in classified.positions),
     )
-    (
-        clock_game,
-        link_trust,
-        header_claim,
-        link_claim,
-        clock_mapping,
-    ) = _clock_source_game(source, value.clock_batch)
+    if shared_replay is None:
+        (
+            clock_game,
+            link_trust,
+            header_claim,
+            link_claim,
+            clock_mapping,
+        ) = _clock_source_game(source, value.clock_batch)
+    else:
+        matching_clock = tuple(
+            item
+            for item in shared_replay.clock_games_by_url
+            if item[0] == source.canonical_game_url
+        )
+        if len(matching_clock) != 1:
+            raise SelectiveGamePresentationError(
+                "shared clock replay must contain exactly one canonical Link"
+            )
+        (
+            _clock_url,
+            clock_game,
+            link_trust,
+            header_claim,
+            link_claim,
+        ) = matching_clock[0]
+        clock_mapping = {"batch_id": shared_replay.clock_batch_id}
     if not (
         clock_game.white_name.casefold() == source.white_username.casefold()
         and clock_game.black_name.casefold() == source.black_username.casefold()
@@ -429,19 +600,66 @@ def _source_replay(
     }
     engine_source_trust: str | None = None
     if value.engine_source_batch is not None:
-        tactical_game, engine_source_trust = _replayed_tactical_game(
-            source, value.engine_source_batch
-        )
+        if shared_replay is None:
+            tactical_game, engine_source_trust = _replayed_tactical_game(
+                source, value.engine_source_batch
+            )
+        else:
+            matching_tactical = tuple(
+                item
+                for item in shared_replay.tactical_games_by_url
+                if item[0] == source.canonical_game_url
+            )
+            if len(matching_tactical) != 1:
+                raise SelectiveGamePresentationError(
+                    "shared engine replay must contain exactly one canonical Link"
+                )
+            _engine_url, tactical_game, engine_source_trust = matching_tactical[0]
+            normalized_white = " ".join(
+                unicodedata.normalize("NFKC", source.white_username)
+                .casefold()
+                .split()
+            )
+            normalized_black = " ".join(
+                unicodedata.normalize("NFKC", source.black_username)
+                .casefold()
+                .split()
+            )
+            if not (
+                tactical_game.white_competitor_id
+                == semantic_id(
+                    "chess-competitor-v1",
+                    {"normalized_name": normalized_white},
+                )
+                and tactical_game.black_competitor_id
+                == semantic_id(
+                    "chess-competitor-v1",
+                    {"normalized_name": normalized_black},
+                )
+                and tactical_game.moves == source.uci_game.moves
+            ):
+                raise SelectiveGamePresentationError(
+                    "engine PGN participants or mainline differ from the stable source game"
+                )
         tactical_contract = EngineGameContract.from_game(tactical_game)
         expected_contracts[tactical_contract.match_id] = (
             "strict_raw_pgn_tactical_identity",
             tactical_contract,
         )
     plan = value.interpretation._evidence_set.episode_plan
-    event_plan = plan._evidence_set.work_plan._event_plan
-    if value.engine_source_batch is not None and tuple(
-        sorted(value.engine_source_batch.games, key=lambda item: item.match_id)
-    ) != event_plan._games:
+    event_plan = (
+        plan._evidence_set.work_plan._event_plan
+        if shared_replay is None
+        else shared_replay.event_plan
+    )
+    if (
+        shared_replay is None
+        and value.engine_source_batch is not None
+        and tuple(
+            sorted(value.engine_source_batch.games, key=lambda item: item.match_id)
+        )
+        != event_plan._games
+    ):
         raise SelectiveGamePresentationError(
             "engine PGN batch differs from the complete retained event-plan source"
         )
@@ -500,7 +718,11 @@ def _source_replay(
     )
 
 
-def _content_mapping(value: "SelectiveGamePresentationContext") -> dict[str, object]:
+def _content_mapping(
+    value: "SelectiveGamePresentationContext",
+    *,
+    shared_replay: _SelectivePresentationSharedReplay | None = None,
+) -> dict[str, object]:
     (
         notation,
         clock_game,
@@ -511,13 +733,17 @@ def _content_mapping(value: "SelectiveGamePresentationContext") -> dict[str, obj
         game_contract,
         engine_game_binding,
         engine_source_trust,
-    ) = _source_replay(value)
+    ) = _source_replay(value, shared_replay=shared_replay)
     source = value.source_game
     classified = value.classification_evidence
     # _source_replay just completed the full public interpretation validator;
     # use its private identity seam here to avoid replaying the same 15 MiB
     # evidence graph twice more while materializing one context mapping.
-    interpretation_id = value.interpretation._interpretation_id_unchecked()
+    interpretation_id = (
+        value.interpretation._interpretation_id_unchecked()
+        if shared_replay is None
+        else shared_replay.interpretation_id
+    )
     selected_by_ply: dict[
         int, list[tuple[EngineDeepEpisodeOccurrence, EngineDeepDecisionAssessment]]
     ] = {}
@@ -744,6 +970,71 @@ def build_selective_game_presentation_context(
         interpretation=interpretation,
         engine_source_batch=engine_source_batch,
     )
+
+
+def _build_selective_game_presentation_context_after_replay(
+    source_game: ValidatedPerformanceGame,
+    classification_evidence: GameClassificationEvidence,
+    *,
+    clock_batch: ClockEvidenceBatch,
+    interpretation: EngineDeepInterpretation,
+    engine_source_batch: TacticalPgnBatch | None = None,
+) -> SelectiveGamePresentationContext:
+    """Retain same-call values for one immediate complete report validation.
+
+    This private seam emits no mapping or ID.  The report builder immediately
+    calls ``_validated_content_mapping`` before it returns either a report or
+    canonical bytes; all public context/report consumers repeat that replay.
+    """
+
+    context = object.__new__(SelectiveGamePresentationContext)
+    object.__setattr__(context, "source_game", source_game)
+    object.__setattr__(context, "classification_evidence", classification_evidence)
+    object.__setattr__(context, "clock_batch", clock_batch)
+    object.__setattr__(context, "interpretation", interpretation)
+    object.__setattr__(context, "engine_source_batch", engine_source_batch)
+    return context
+
+
+def _build_selective_game_presentation_mapping_after_shared_replay(
+    value: SelectiveGamePresentationContext,
+    shared_replay: _SelectivePresentationSharedReplay,
+) -> dict[str, object]:
+    """Build one immediate mapping after a private batch-wide source replay."""
+
+    if type(value) is not SelectiveGamePresentationContext:
+        raise SelectiveGamePresentationError(
+            "shared presentation value is not SelectiveGamePresentationContext"
+        )
+    try:
+        content = _content_mapping(value, shared_replay=shared_replay)
+        encoded = (canonical_json(content) + "\n").encode("utf-8")
+        if len(encoded) > MAX_SELECTIVE_GAME_PRESENTATION_BYTES:
+            raise SelectiveGamePresentationError(
+                "selective presentation exceeds its canonical byte bound"
+            )
+        return {
+            "context_id": semantic_id(SELECTIVE_GAME_PRESENTATION_VERSION, content),
+            **content,
+        }
+    except SelectiveGamePresentationError:
+        raise
+    except (
+        ChessNotationError,
+        ClassificationEvidenceError,
+        ClockEvidenceError,
+        DomainValidationError,
+        EngineDeepInterpretationError,
+        PerformanceEvidenceError,
+        TacticalPgnError,
+    ) as exc:
+        raise SelectiveGamePresentationError(
+            f"selective presentation shared replay failed: {exc}"
+        ) from exc
+    except (AttributeError, KeyError, StopIteration, TypeError, ValueError):
+        raise SelectiveGamePresentationError(
+            "selective presentation shared replay is structurally invalid"
+        ) from None
 
 
 def render_selective_game_presentation_bytes(

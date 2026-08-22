@@ -19,7 +19,13 @@ from probability_lab.san import SAN_CONVERTER_VERSION, san_game_to_uci
 
 
 STOCKFISH_ADAPTER_VERSION = "stockfish-uci-postgame-v1"
-STOCKFISH_DEEP_ADAPTER_VERSION = "stockfish-uci-deep-lines-v1"
+STOCKFISH_DEEP_ADAPTER_VERSION = "stockfish-uci-deep-lines-v2"
+SUPPORTED_STOCKFISH_DEEP_ADAPTER_VERSIONS = frozenset(
+    {
+        "stockfish-uci-deep-lines-v1",
+        STOCKFISH_DEEP_ADAPTER_VERSION,
+    }
+)
 MATE_NUMERIC_CP = 100_000
 MAX_ENGINE_OUTPUT_BYTES = 8 * 1024 * 1024
 MAX_ANALYSIS_POSITIONS = 5_000
@@ -340,6 +346,55 @@ def _multipv_rank(line: str) -> int:
     return rank
 
 
+def _latest_complete_exact_multipv_lines(
+    lines: Sequence[str], *, multi_pv: int
+) -> tuple[str, ...]:
+    """Select the latest coherent, complete exact MultiPV snapshot.
+
+    A fixed-node search may stop partway through a new iterative-deepening
+    pass.  In that case Stockfish can emit newer ranks 1 and 2 after the last
+    rank-3 line, so the final ``multi_pv`` exact lines are not necessarily a
+    complete group.  Keep the last snapshot whose lines share one depth and
+    node count and contain every requested rank, rather than mixing rankings
+    from different iterative-deepening passes.
+    """
+
+    expected_ranks = tuple(range(1, multi_pv + 1))
+    current_key: tuple[int, int] | None = None
+    current_by_rank: dict[int, str] = {}
+    latest_complete: tuple[str, ...] | None = None
+    for line in lines:
+        rank = _multipv_rank(line)
+        if rank > multi_pv:
+            raise StockfishProtocolError(
+                "Stockfish returned a MultiPV rank outside the request"
+            )
+        tokens = line.split()
+        key = (
+            _token_integer(tokens, "depth"),
+            _token_integer(tokens, "nodes"),
+        )
+        if current_key is not None and key != current_key:
+            if tuple(sorted(current_by_rank)) == expected_ranks:
+                latest_complete = tuple(
+                    current_by_rank[item] for item in expected_ranks
+                )
+            current_by_rank = {}
+        current_key = key
+        if rank in current_by_rank:
+            raise StockfishProtocolError(
+                "Stockfish repeated a MultiPV rank within one coherent snapshot"
+            )
+        current_by_rank[rank] = line
+    if tuple(sorted(current_by_rank)) == expected_ranks:
+        latest_complete = tuple(current_by_rank[item] for item in expected_ranks)
+    if latest_complete is None:
+        raise StockfishProtocolError(
+            "Stockfish returned no coherent complete exact MultiPV snapshot"
+        )
+    return latest_complete
+
+
 def _pv_root_move(line: str) -> str:
     tokens = line.split()
     try:
@@ -648,8 +703,13 @@ class StockfishRunner:
         This is the bounded deep-request primitive.  Every call resets game
         and hash state, sets MultiPV explicitly, verifies Stockfish's exact FEN
         echo, and optionally constrains the root with UCI ``searchmoves``.
-        The final exact line group must contain ranks ``1..multi_pv`` exactly
-        once and rank one must agree with ``bestmove``.
+        The latest coherent exact line group must contain ranks
+        ``1..multi_pv`` exactly once.  If a fixed-node stop interrupts a newer
+        depth, that partial group is not mixed into the returned ranking;
+        Stockfish's final ``bestmove`` must still agree with its latest scored
+        rank-one update.  That update may be explicitly bounded when the
+        fixed-node stop interrupts a newer depth; bounded lines are never
+        promoted into the retained exact ranking.
         """
 
         require_nonempty(match_id, "match_id")
@@ -682,28 +742,32 @@ class StockfishRunner:
         match = _BESTMOVE_RE.match(lines[-1])
         if match is None or not _UCI_MOVE_RE.fullmatch(match.group(1)):
             raise StockfishProtocolError("Stockfish omitted a legal-looking bestmove")
-        exact = [
+        scored = [
             line
             for line in lines
             if line.startswith("info ")
             and " score " in line
-            and " lowerbound" not in line
+        ]
+        exact = [
+            line
+            for line in scored
+            if " lowerbound" not in line
             and " upperbound" not in line
         ]
-        if len(exact) < multi_pv:
-            raise StockfishProtocolError("Stockfish returned an incomplete MultiPV group")
-        final_group = exact[-multi_pv:]
-        ranks = tuple(_multipv_rank(line) for line in final_group)
-        if ranks != tuple(range(1, multi_pv + 1)):
+        final_group = _latest_complete_exact_multipv_lines(
+            exact, multi_pv=multi_pv
+        )
+        latest_rank_one = next(
+            line for line in reversed(scored) if _multipv_rank(line) == 1
+        )
+        if match.group(1) != _pv_root_move(latest_rank_one):
             raise StockfishProtocolError(
-                "Stockfish final MultiPV ranks are incomplete or noncanonical"
+                "Stockfish bestmove disagrees with its latest MultiPV rank-one line"
             )
         roots = tuple(_pv_root_move(line) for line in final_group)
         if len(set(roots)) != len(roots):
-            raise StockfishProtocolError("Stockfish MultiPV lines repeat a root move")
-        if match.group(1) != roots[0]:
             raise StockfishProtocolError(
-                "Stockfish bestmove disagrees with its first MultiPV line"
+                "Stockfish complete MultiPV ranks repeat a root move"
             )
         if search_moves and roots != search_moves:
             raise StockfishProtocolError(

@@ -201,7 +201,8 @@ class SelectiveGameReportCliTests(unittest.TestCase):
                 output=root / "report.json",
             )
             with patch(
-                "probability_lab.cli.rebuild_selective_game_analysis_report_from_workflow",
+                "probability_lab.cli."
+                "_rebuild_selective_game_analysis_report_and_bytes_from_workflow",
                 side_effect=AssertionError("workflow replay"),
             ):
                 code, _stdout, stderr = self._run(argv, request)

@@ -19,6 +19,8 @@ from probability_lab.engine_deep_interpretation import EngineDeepInterpretationE
 from probability_lab.selective_game_presentation import (
     SelectiveGamePresentationContext,
     SelectiveGamePresentationError,
+    _SelectivePresentationSharedReplay,
+    _build_selective_game_presentation_mapping_after_shared_replay,
 )
 
 
@@ -45,12 +47,27 @@ def _line_mapping(line: object, *, role: str, played_move_uci: str) -> dict[str,
     }
 
 
-def _content_mapping(value: "SelectiveGameAnalysisReport") -> dict[str, object]:
+def _content_mapping(
+    value: "SelectiveGameAnalysisReport",
+    *,
+    context_mapping: dict[str, object] | None = None,
+) -> dict[str, object]:
     if type(value.presentation_context) is not SelectiveGamePresentationContext:
         raise SelectiveGameAnalysisReportError(
             "report context is not SelectiveGamePresentationContext"
         )
-    context_mapping = value.presentation_context.to_mapping()
+    if context_mapping is None:
+        context_mapping = value.presentation_context.to_mapping()
+    elif (
+        type(context_mapping) is not dict
+        or not isinstance(context_mapping.get("context_id"), str)
+        or not isinstance(context_mapping.get("game"), dict)
+        or context_mapping["game"].get("source_game_id")
+        != value.presentation_context.source_game.source_game_id
+    ):
+        raise SelectiveGameAnalysisReportError(
+            "same-call presentation mapping differs from the retained context"
+        )
     interpretation = value.presentation_context.interpretation
     assessment_by_id = {
         item.assessment_id: item for item in interpretation.assessments
@@ -266,6 +283,65 @@ def build_selective_game_analysis_report(
     """Build Report v2 without changing upstream selection or running an engine."""
 
     return SelectiveGameAnalysisReport(presentation_context=presentation_context)
+
+
+def _build_selective_game_analysis_report_with_bytes(
+    presentation_context: SelectiveGamePresentationContext,
+) -> tuple[SelectiveGameAnalysisReport, bytes]:
+    """Construct and render once after complete same-call context replay.
+
+    The returned report has passed the same content validation as the ordinary
+    constructor. Its public IDs, mappings, and renderer do not trust these bytes
+    and still repeat complete retained-source replay.
+    """
+
+    report = object.__new__(SelectiveGameAnalysisReport)
+    object.__setattr__(report, "presentation_context", presentation_context)
+    content = report._validated_content_mapping()
+    mapping = {
+        "report_id": semantic_id(
+            SELECTIVE_GAME_ANALYSIS_REPORT_VERSION, content
+        ),
+        **content,
+    }
+    raw = (canonical_json(mapping) + "\n").encode("utf-8")
+    if len(raw) > MAX_SELECTIVE_GAME_ANALYSIS_REPORT_BYTES:
+        raise SelectiveGameAnalysisReportError(
+            "selective report exceeds its canonical byte bound"
+        )
+    return report, raw
+
+
+def _build_selective_game_analysis_report_with_shared_replay_bytes(
+    presentation_context: SelectiveGamePresentationContext,
+    shared_replay: _SelectivePresentationSharedReplay,
+) -> tuple[SelectiveGameAnalysisReport, bytes]:
+    """Render once after one private batch-wide and one per-game replay.
+
+    The returned report does not retain or trust the shared receipt. Every
+    public ID, mapping, renderer, validator, and writer repeats complete source
+    validation through the ordinary presentation context.
+    """
+
+    report = object.__new__(SelectiveGameAnalysisReport)
+    object.__setattr__(report, "presentation_context", presentation_context)
+    context_mapping = _build_selective_game_presentation_mapping_after_shared_replay(
+        presentation_context,
+        shared_replay,
+    )
+    content = _content_mapping(report, context_mapping=context_mapping)
+    mapping = {
+        "report_id": semantic_id(
+            SELECTIVE_GAME_ANALYSIS_REPORT_VERSION, content
+        ),
+        **content,
+    }
+    raw = (canonical_json(mapping) + "\n").encode("utf-8")
+    if len(raw) > MAX_SELECTIVE_GAME_ANALYSIS_REPORT_BYTES:
+        raise SelectiveGameAnalysisReportError(
+            "selective report exceeds its canonical byte bound"
+        )
+    return report, raw
 
 
 def render_selective_game_analysis_report_bytes(

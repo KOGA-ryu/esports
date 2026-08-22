@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 import unittest
+from unittest.mock import patch
 
 from probability_lab.chess_classification import replay_uci_positions
 from probability_lab.opening_classification import (
@@ -85,6 +86,28 @@ class OpeningClassificationTests(unittest.TestCase):
             UciGame("game", "white", "black", ("e2e4", "a7a6")), book=book
         )
         self.assertEqual("classified", result.status)
+
+    def test_loader_replays_each_unique_row_exactly_once(self) -> None:
+        rows = (
+            _row("B00", "King's Pawn", ("e2e4",)),
+            _row("C20", "Open Game", ("e2e4", "e7e5"), "1. e4 e5"),
+        )
+        content = (
+            "eco\tname\tpgn\tuci\tepd\n" + "\n".join((*rows, rows[0])) + "\n"
+        ).encode()
+        with patch(
+            "probability_lab.opening_classification.replay_uci_positions",
+            wraps=replay_uci_positions,
+        ) as replay:
+            book = load_lichess_opening_tsv(
+                content,
+                corpus_version="fixture-commit",
+                expected_sha256=hashlib.sha256(content).hexdigest(),
+            )
+
+        self.assertEqual(2, len(book.records))
+        self.assertEqual(1, book.duplicate_row_count)
+        self.assertEqual(2, replay.call_count)
 
     def test_conflicting_labels_at_same_epd_remain_ambiguous(self) -> None:
         moves = ("e2e4",)

@@ -6,12 +6,14 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 import json
+from itertools import islice
 import os
 from pathlib import Path
 import re
 import sqlite3
 import stat
-from typing import Mapping, Sequence
+from types import MappingProxyType
+from typing import Iterable, Mapping, Sequence
 
 from probability_lab.canonical import canonical_json, semantic_id
 from probability_lab.chesscom import CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION
@@ -42,6 +44,7 @@ from probability_lab.performance import (
 )
 from probability_lab.performance_replay import (
     PerformanceReplayError,
+    PersistedPerformanceRun,
     performance_analysis_digest,
     performance_row_content_hash,
     read_persisted_performance_runs,
@@ -66,6 +69,7 @@ MAX_CLASSIFICATION_PATH_MATCHES = 701
 MAX_CLASSIFICATION_RECORD_SNAPSHOTS = 512
 MAX_CLASSIFICATION_JSON_CELL_BYTES = 64 * 1024
 MAX_CLASSIFICATION_TEXT_CELL_BYTES = 256 * 1024
+MAX_CLASSIFICATION_RESOLUTION_GAMES = 100
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _RUN_ID_RE = PERFORMANCE_RUN_ID_RE
@@ -1723,10 +1727,14 @@ def _side_from_json(value: object, field: str) -> SidePositionFacts:
         raise ClassificationEvidenceError(f"{field} is invalid") from exc
 
 
-def read_classification_evidence(
-    database_path: Path, evidence_id: str, *, book: OpeningBook
+def _read_classification_evidence_after_performance_replay(
+    database_path: Path,
+    evidence_id: str,
+    *,
+    book: OpeningBook,
+    current_run: PersistedPerformanceRun | None,
 ) -> GameClassificationEvidence:
-    """Read one snapshot under its exact book and current strict source trust."""
+    """Read one snapshot, optionally reusing a same-call source-run replay."""
 
     evidence_id = require_nonempty(evidence_id, "evidence_id")
     if not _EVIDENCE_ID_RE.fullmatch(evidence_id):
@@ -1963,10 +1971,18 @@ def read_classification_evidence(
     ):
         raise ClassificationEvidenceError("classification evidence metadata differs")
     _verify_book(evidence, book)
-    current_runs = read_persisted_performance_runs(
-        database_path, run_ids=(evidence.source_run_id,)
-    )
-    current_run = current_runs[0]
+    if current_run is None:
+        current_runs = read_persisted_performance_runs(
+            database_path, run_ids=(evidence.source_run_id,)
+        )
+        current_run = current_runs[0]
+    elif (
+        type(current_run) is not PersistedPerformanceRun
+        or current_run.run_id != evidence.source_run_id
+    ):
+        raise ClassificationEvidenceError(
+            "classification same-call source run differs from its lineage"
+        )
     if current_run.engine.config_id != evidence.source_engine_config_id:
         raise ClassificationEvidenceError(
             "classification engine config differs from current source"
@@ -1987,14 +2003,147 @@ def read_classification_evidence(
     return evidence
 
 
+def read_classification_evidence(
+    database_path: Path, evidence_id: str, *, book: OpeningBook
+) -> GameClassificationEvidence:
+    """Read one snapshot under its exact book and current strict source trust."""
+
+    return _read_classification_evidence_after_performance_replay(
+        database_path,
+        evidence_id,
+        book=book,
+        current_run=None,
+    )
+
+
+def resolve_classification_evidence_ids(
+    database_path: Path,
+    source_run_id: str,
+    source_game_ids: Iterable[str],
+    *,
+    book: OpeningBook,
+) -> Mapping[str, str]:
+    """Resolve current exact-policy classification IDs for bounded run games.
+
+    Absence is represented by an omitted game ID. Contradictory duplicates,
+    malformed rows, and foreign classifier/corpus versions fail closed. The
+    returned IDs remain selectors only; callers must use
+    :func:`read_classification_evidence` before making evidence claims.
+    """
+
+    if (
+        not isinstance(source_run_id, str)
+        or _RUN_ID_RE.fullmatch(source_run_id) is None
+    ):
+        raise ClassificationEvidenceError(
+            "classification source run ID is malformed"
+        )
+    if type(book) is not OpeningBook:
+        raise ClassificationEvidenceError(
+            "classification resolver book is not typed"
+        )
+    try:
+        book.__post_init__()
+    except ClassificationEvidenceError:
+        raise
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ClassificationEvidenceError(
+            "classification resolver book is structurally invalid"
+        ) from exc
+    if isinstance(source_game_ids, (str, bytes)):
+        raise ClassificationEvidenceError(
+            "classification game IDs must be iterable"
+        )
+    try:
+        requested = tuple(
+            islice(iter(source_game_ids), MAX_CLASSIFICATION_RESOLUTION_GAMES + 1)
+        )
+    except TypeError:
+        raise ClassificationEvidenceError(
+            "classification game IDs must be iterable"
+        ) from None
+    if not requested or len(requested) > MAX_CLASSIFICATION_RESOLUTION_GAMES:
+        raise ClassificationEvidenceError(
+            "classification game IDs are empty or exceed their bound"
+        )
+    if len(set(requested)) != len(requested):
+        raise ClassificationEvidenceError("classification game IDs repeat")
+    for source_game_id in requested:
+        if (
+            not isinstance(source_game_id, str)
+            or not source_game_id
+            or len(source_game_id.encode("utf-8")) > 512
+            or "\x00" in source_game_id
+            or any(character in "\r\n" for character in source_game_id)
+        ):
+            raise ClassificationEvidenceError(
+                "classification source game ID is malformed"
+            )
+
+    placeholders = ", ".join("?" for _ in requested)
+    parameters = (
+        source_run_id,
+        book.corpus_id,
+        CHESS_POSITION_CLASSIFIER_VERSION,
+        OPENING_CLASSIFIER_VERSION,
+        *requested,
+    )
+    try:
+        with closing(_connect(database_path, read_only=True)) as connection:
+            rows = connection.execute(
+                "SELECT source_game_id, "
+                "substr(evidence_id, 1, 513) AS evidence_id, "
+                "length(CAST(evidence_id AS BLOB)) AS evidence_id_byte_count "
+                "FROM game_classification_evidence_sets_v1 "
+                "WHERE source_run_id = ? AND opening_corpus_id = ? "
+                "AND position_classifier_version = ? "
+                "AND opening_classifier_version = ? "
+                f"AND source_game_id IN ({placeholders}) "
+                "ORDER BY source_game_id, evidence_id LIMIT ?",
+                (*parameters, len(requested) + 1),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise ClassificationEvidenceError(
+            "classification ID resolution failed"
+        ) from exc
+    if len(rows) > len(requested):
+        raise ClassificationEvidenceError(
+            "classification ID resolution exceeds its game bound"
+        )
+    resolved: dict[str, str] = {}
+    for row in rows:
+        try:
+            source_game_id = str(row["source_game_id"])
+            evidence_id = str(row["evidence_id"])
+            evidence_id_byte_count = int(row["evidence_id_byte_count"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ClassificationEvidenceError(
+                "classification ID resolution row is malformed"
+            ) from exc
+        if (
+            source_game_id not in requested
+            or source_game_id in resolved
+            or evidence_id_byte_count != len(evidence_id.encode("utf-8"))
+            or evidence_id_byte_count > 512
+            or _EVIDENCE_ID_RE.fullmatch(evidence_id) is None
+        ):
+            raise ClassificationEvidenceError(
+                "classification ID resolution is contradictory"
+            )
+        resolved[source_game_id] = evidence_id
+    return MappingProxyType(dict(sorted(resolved.items())))
+
+
 __all__ = [
     "CLASSIFICATION_EVIDENCE_CONTRACT_VERSION",
     "CLASSIFICATION_EVIDENCE_INSERT_GUARD_MIGRATION_ID",
     "CLASSIFICATION_EVIDENCE_MIGRATION_ID",
+    "MAX_CLASSIFICATION_RESOLUTION_GAMES",
     "ClassificationEvidenceError",
     "ClassificationEvidenceStore",
     "GameClassificationEvidence",
     "OpeningCorpusProvenance",
     "derive_game_classification_evidence",
     "read_classification_evidence",
+    "resolve_classification_evidence_ids",
 ]

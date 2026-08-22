@@ -106,7 +106,9 @@ class OpeningRecord:
                 self.uci, match_id=f"opening-record:{self.record_id}"
             )[-1]
         except ChessClassificationError as exc:
-            raise OpeningClassificationError("record UCI path is not legal") from exc
+            raise OpeningClassificationError(
+                "record UCI path is not a legal mainline"
+            ) from exc
         if replayed.position_key != self.epd:
             raise OpeningClassificationError("record UCI path disagrees with EPD")
         if (
@@ -449,20 +451,7 @@ def load_lichess_opening_tsv(
                     f"opening row {row_number}: UCI path is outside its bound"
                 )
             try:
-                final = replay_uci_positions(
-                    uci,
-                    match_id=f"opening-corpus-row:{row_number}",
-                )[-1]
-            except ChessClassificationError as exc:
-                raise OpeningClassificationError(
-                    f"opening row {row_number}: UCI path is not a legal mainline"
-                ) from exc
-            if final.position_key != epd:
-                raise OpeningClassificationError(
-                    f"opening row {row_number}: UCI path and EPD disagree"
-                )
-            records.append(
-                OpeningRecord(
+                record = OpeningRecord(
                     record_id=semantic_id(
                         "opening-record-v1",
                         {
@@ -481,11 +470,15 @@ def load_lichess_opening_tsv(
                     pgn=pgn,
                     uci=uci,
                     epd=epd,
-                    position_id=final.position_id,
+                    position_id=semantic_id(CHESS_POSITION_ID_VERSION, {"epd": epd}),
                     corpus_content_sha256=digest,
                     first_source_row=row_number,
                 )
-            )
+            except OpeningClassificationError as exc:
+                raise OpeningClassificationError(
+                    f"opening row {row_number}: {exc}"
+                ) from exc
+            records.append(record)
     except csv.Error as exc:
         raise OpeningClassificationError("opening corpus contains malformed TSV") from exc
     if not records:

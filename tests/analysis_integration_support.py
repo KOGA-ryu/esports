@@ -14,8 +14,8 @@ from test_performance_evidence import RETRIEVED, USERNAME, _contract, _create_so
 class LegalPositionEngine:
     """Deterministic test engine whose FENs are exact independent replays."""
 
-    def __init__(self) -> None:
-        self._contract = _contract()
+    def __init__(self, *, node_limit: int = 1_000) -> None:
+        self._contract = _contract(node_limit=node_limit)
         self.calls: list[str] = []
 
     @property
@@ -46,10 +46,14 @@ class LegalPositionEngine:
 
 
 def create_legal_performance_run(
-    path: Path, *, game_offset: int = 0, max_games: int = 1
+    path: Path,
+    *,
+    game_offset: int = 0,
+    max_games: int = 1,
+    node_limit: int = 1_000,
 ):
     json_id, _, _ = _create_source_store(path)
-    engine = LegalPositionEngine()
+    engine = LegalPositionEngine(node_limit=node_limit)
     result = run_performance_batch(
         path,
         username=USERNAME,

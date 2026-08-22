@@ -596,8 +596,10 @@ probability-lab plan-stockfish-deep-requests-pgn work/games.pgn \
   --deep-batch-index 0 --deep-request-batch-size 16 --run-engine
 ```
 
-The executor requires a complete ranked MultiPV group and separately constrains
-the recorded move with UCI `searchmoves`. It binds every line to the exact
+The executor requires the latest coherent complete ranked MultiPV snapshot and
+separately constrains the recorded move with UCI `searchmoves`. A newer partial
+depth reached at the fixed-node stop is not mixed into that ranking. It binds
+every line to the exact
 episode plan and engine binary, then atomically appends or exactly reuses the
 complete request in a dedicated mode-0600 store. It still does not use game
 outcomes, declare a blunder confirmed, manufacture a puzzle, or run a model.
@@ -623,6 +625,29 @@ only the canonical direct single-link mode-0600 report. Selection is not
 repeated; unselected plies remain explicitly
 `not_selected_for_deep_assessment`. See [Selective Game Analysis Report
 v2](docs/selective-game-analysis-report-v2.md).
+
+For a bounded run, `report-selective-chess-batch-v2` shares the expensive
+outcome-blind event/screen/episode/deep/interpretation lane once, then emits
+only exact-joinable individual Report v2 objects. Repeat
+`--performance-run-id` to reconstruct up to 16 exact runs in one read-only
+performance-store transaction; run order cannot change routing or report
+identity, and a selected game present in multiple runs is rejected as
+ambiguous. Dry run creates nothing;
+`--write` may publish only direct mode-0600 report files. Missing evidence and
+partial engine coverage remain explicit rather than triggering Stockfish or
+being relabelled complete. Shared dry-run validation is process-local and is
+never retained by the reports; every public report mapping, renderer, validator,
+and writer remains independently fail-closed. See
+[the selective analysis batch workflow](docs/selective-analysis-batch-workflow.md).
+
+When downstream automation needs a portable index rather than many large report
+bodies, `catalog-selective-chess-reports-v1` rebuilds the same exact multi-run
+lane and emits one content-addressed catalog of report IDs, hashes, sizes,
+lineages, chronology, and structural coverage. The catalog contains no result,
+W/D/L, engine-value, rating, probability, or local-path fields; its opaque
+report IDs still bind the full postgame reports they identify. Dry run is the
+default, and optional write publishes only the direct mode-0600 catalog. See
+[the selective report catalog contract](docs/selective-game-report-catalog.md).
 
 ## Tactical candidates from local PGN
 

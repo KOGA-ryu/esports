@@ -22,6 +22,7 @@ from probability_lab.classification_evidence import (
     _row_hash,
     derive_game_classification_evidence,
     read_classification_evidence,
+    resolve_classification_evidence_ids,
 )
 from probability_lab.performance_replay import (
     PerformanceReplayError,
@@ -47,6 +48,39 @@ def _fixture(path: Path):
 
 
 class ClassificationEvidenceTests(unittest.TestCase):
+    def test_bounded_id_resolution_is_exact_and_absence_is_not_a_claim(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lab.sqlite3"
+            persisted, analysis, book, evidence = _fixture(path)
+            ClassificationEvidenceStore(path).record(
+                evidence, source_analysis=analysis, book=book
+            )
+            resolved = resolve_classification_evidence_ids(
+                path,
+                persisted.run_id,
+                (analysis.game.source_game_id, "absent-source-game"),
+                book=book,
+            )
+
+            self.assertEqual(
+                {analysis.game.source_game_id: evidence.evidence_id},
+                dict(resolved),
+            )
+            with self.assertRaisesRegex(ClassificationEvidenceError, "repeat"):
+                resolve_classification_evidence_ids(
+                    path,
+                    persisted.run_id,
+                    (analysis.game.source_game_id, analysis.game.source_game_id),
+                    book=book,
+                )
+            with self.assertRaisesRegex(ClassificationEvidenceError, "bound"):
+                resolve_classification_evidence_ids(
+                    path,
+                    persisted.run_id,
+                    tuple(f"game-{index}" for index in range(101)),
+                    book=book,
+                )
+
     def test_v2_guards_block_replace_for_every_declared_key_and_upgrade_v1(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "lab.sqlite3"
