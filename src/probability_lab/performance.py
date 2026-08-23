@@ -58,6 +58,8 @@ MAX_PERFORMANCE_BATCH_GAMES = 100
 MAX_PERFORMANCE_GAME_OFFSET = 10_000
 MAX_PERFORMANCE_BATCH_POSITIONS = 5_000
 MAX_CHESSCOM_RAW_OBSERVATION_BYTES = 64 * 1024 * 1024
+_MAX_PERFORMANCE_SOURCE_STORE_BYTES = 8 * 1024 * 1024 * 1024
+_SQLITE_SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
 _TAG_RE = re.compile(r'^\[([A-Za-z0-9_]+)\s+"((?:\\.|[^"\\])*)"\]\s*$')
 _UCI_MOVE_RE = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$", re.ASCII)
 
@@ -370,6 +372,59 @@ class ValidatedPerformanceSourceBundle:
             raise PerformanceTrustError(
                 "source bundle chronology overlap audit is inconsistent"
             )
+
+
+@dataclass(frozen=True, slots=True)
+class _ValidatedPerformanceInventoryReceipt:
+    """Private exact inventory lineage returned by the same full replay."""
+
+    bundle_id: str
+    username: str
+    year: int
+    month: int
+    json_acquisition_id: str
+    pgn_acquisition_id: str
+    json_content_hash: str
+    pgn_content_hash: str
+    json_retrieved_at_utc: datetime
+    pgn_retrieved_at_utc: datetime
+    game_count: int
+
+    def __post_init__(self) -> None:
+        for value, name in (
+            (self.bundle_id, "inventory receipt bundle_id"),
+            (self.username, "inventory receipt username"),
+            (self.json_acquisition_id, "inventory receipt json acquisition"),
+            (self.pgn_acquisition_id, "inventory receipt pgn acquisition"),
+        ):
+            require_nonempty(value, name)
+        if (
+            type(self.year) is not int
+            or not 2007 <= self.year <= 9999
+            or type(self.month) is not int
+            or not 1 <= self.month <= 12
+            or type(self.game_count) is not int
+            or not 1 <= self.game_count <= MAX_MONTH_GAMES
+        ):
+            raise PerformanceTrustError(
+                "performance inventory receipt bounds are invalid"
+            )
+        for value in (self.json_content_hash, self.pgn_content_hash):
+            if (
+                not isinstance(value, str)
+                or re.fullmatch(r"[0-9a-f]{64}", value) is None
+            ):
+                raise PerformanceTrustError(
+                    "performance inventory receipt content hash is invalid"
+                )
+        require_utc(
+            self.json_retrieved_at_utc,
+            "inventory receipt JSON retrieval",
+        )
+        require_utc(
+            self.pgn_retrieved_at_utc,
+            "inventory receipt PGN retrieval",
+        )
 
 
 def _chronology_overlap_pair_count(
@@ -956,12 +1011,184 @@ def _verify_raw_observation(
         raise PerformanceTrustError(error) from None
 
 
+_DirectFileGeneration = tuple[int, int, int, int, int, int, int]
+_PerformanceSourceGeneration = tuple[
+    _DirectFileGeneration,
+    _DirectFileGeneration,
+    _DirectFileGeneration,
+]
+
+
+def _direct_source_file_generation(
+    path: Path,
+    *,
+    maximum_bytes: int,
+    check_sqlite_sidecars: bool,
+) -> _DirectFileGeneration:
+    """Bind one direct immutable source member without reading its payload."""
+
+    error = "performance source file generation is invalid"
+    if (
+        not isinstance(path, Path)
+        or not path.is_absolute()
+        or not hasattr(os, "O_NOFOLLOW")
+        or not hasattr(os, "O_DIRECTORY")
+    ):
+        raise PerformanceTrustError(error)
+    parent_fd: int | None = None
+    descriptor: int | None = None
+    try:
+        if path.resolve(strict=True) != path:
+            raise PerformanceTrustError(error)
+        directory_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | os.O_NOFOLLOW
+            | os.O_DIRECTORY
+        )
+        parent_fd = os.open(path.parent, directory_flags)
+        parent_metadata = os.fstat(parent_fd)
+        parent_by_path = os.lstat(path.parent)
+        if (
+            not stat.S_ISDIR(parent_metadata.st_mode)
+            or (parent_metadata.st_dev, parent_metadata.st_ino)
+            != (parent_by_path.st_dev, parent_by_path.st_ino)
+        ):
+            raise PerformanceTrustError(error)
+        if check_sqlite_sidecars:
+            for suffix in _SQLITE_SIDECAR_SUFFIXES:
+                try:
+                    os.stat(
+                        path.name + suffix,
+                        dir_fd=parent_fd,
+                        follow_symlinks=False,
+                    )
+                except FileNotFoundError:
+                    continue
+                raise PerformanceTrustError(error)
+        descriptor = os.open(
+            path.name,
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | os.O_NOFOLLOW,
+            dir_fd=parent_fd,
+        )
+        metadata = os.fstat(descriptor)
+        by_parent = os.stat(
+            path.name,
+            dir_fd=parent_fd,
+            follow_symlinks=False,
+        )
+        by_path = os.lstat(path)
+        generation = lambda item: (
+            item.st_dev,
+            item.st_ino,
+            item.st_uid,
+            stat.S_IMODE(item.st_mode),
+            item.st_size,
+            item.st_mtime_ns,
+            item.st_ctime_ns,
+        )
+        expected = generation(metadata)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.geteuid()
+            or bool(stat.S_IMODE(metadata.st_mode) & 0o022)
+            or not 1 <= metadata.st_size <= maximum_bytes
+            or generation(by_parent) != expected
+            or generation(by_path) != expected
+        ):
+            raise PerformanceTrustError(error)
+        if check_sqlite_sidecars:
+            for suffix in _SQLITE_SIDECAR_SUFFIXES:
+                try:
+                    os.stat(
+                        path.name + suffix,
+                        dir_fd=parent_fd,
+                        follow_symlinks=False,
+                    )
+                except FileNotFoundError:
+                    continue
+                raise PerformanceTrustError(error)
+        return expected
+    except PerformanceTrustError:
+        raise
+    except (OSError, TypeError, ValueError):
+        raise PerformanceTrustError(error) from None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
+def _performance_source_database_generation(
+    database_path: Path,
+) -> _DirectFileGeneration:
+    return _direct_source_file_generation(
+        database_path,
+        maximum_bytes=_MAX_PERFORMANCE_SOURCE_STORE_BYTES,
+        check_sqlite_sidecars=True,
+    )
+
+
+def _performance_source_generation(
+    database_path: Path,
+    *,
+    json_content_hash: str,
+    pgn_content_hash: str,
+) -> _PerformanceSourceGeneration:
+    """Bind the SQLite store and both exact retained raw observations."""
+
+    for value in (json_content_hash, pgn_content_hash):
+        if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+            raise PerformanceTrustError(
+                "performance source generation content hash is invalid"
+            )
+    resolved_database = database_path.resolve(strict=True)
+    evidence_root = resolved_database.parent / f"{resolved_database.name}.evidence"
+
+    def raw_path(content_hash: str) -> Path:
+        return (
+            evidence_root
+            / "raw"
+            / "sha256"
+            / content_hash[:2]
+            / f"{content_hash}.bin"
+        )
+
+    database_generation = _performance_source_database_generation(
+        resolved_database
+    )
+    json_generation = _direct_source_file_generation(
+        raw_path(json_content_hash),
+        maximum_bytes=MAX_CHESSCOM_RAW_OBSERVATION_BYTES,
+        check_sqlite_sidecars=False,
+    )
+    pgn_generation = _direct_source_file_generation(
+        raw_path(pgn_content_hash),
+        maximum_bytes=MAX_CHESSCOM_RAW_OBSERVATION_BYTES,
+        check_sqlite_sidecars=False,
+    )
+    if _performance_source_database_generation(
+        resolved_database
+    ) != database_generation:
+        raise PerformanceTrustError(
+            "performance source store changed while binding raw observations"
+        )
+    return database_generation, json_generation, pgn_generation
+
+
 def _verify_inventory_source_bundle(
     database_path: Path,
     *,
     bundle: sqlite3.Row,
     contract: ChessComBundleContract,
-) -> tuple[int, int, int, int, int]:
+) -> tuple[
+    tuple[int, int, int, int, int],
+    _ValidatedPerformanceInventoryReceipt,
+]:
     """Require the full retained-byte inventory replay for one exact bundle."""
 
     # Lazy import avoids the inventory -> performance_replay -> performance
@@ -1032,6 +1259,19 @@ def _verify_inventory_source_bundle(
         raise PerformanceTrustError(
             "bundle metadata differs from retained-source replay"
         )
+    receipt = _ValidatedPerformanceInventoryReceipt(
+        bundle_id=trusted.bundle_id,
+        username=trusted.username,
+        year=trusted.year,
+        month=trusted.month,
+        json_acquisition_id=trusted.json_acquisition_id,
+        pgn_acquisition_id=trusted.pgn_acquisition_id,
+        json_content_hash=trusted.json_content_hash,
+        pgn_content_hash=trusted.pgn_content_hash,
+        json_retrieved_at_utc=trusted.json_retrieved_at_utc,
+        pgn_retrieved_at_utc=trusted.pgn_retrieved_at_utc,
+        game_count=trusted.game_count,
+    )
     coverage = (
         trusted.json_raw_game_count,
         trusted.pgn_raw_game_count,
@@ -1045,26 +1285,31 @@ def _verify_inventory_source_bundle(
                 "legacy bundle made an unsupported subset-coverage claim"
             )
         item_count = int(bundle["item_count"])
-        return (item_count, item_count, 0, 0, 0)
-    if any(type(value) is not int for value in coverage):
-        raise PerformanceTrustError("bundle coverage receipt is incomplete")
-    return (
-        int(coverage[0]),
-        int(coverage[1]),
-        int(coverage[2]),
-        int(coverage[3]),
-        int(coverage[4]),
-    )
+        normalized = (item_count, item_count, 0, 0, 0)
+    else:
+        if any(type(value) is not int for value in coverage):
+            raise PerformanceTrustError("bundle coverage receipt is incomplete")
+        normalized = (
+            int(coverage[0]),
+            int(coverage[1]),
+            int(coverage[2]),
+            int(coverage[3]),
+            int(coverage[4]),
+        )
+    return normalized, receipt
 
 
-def _read_validated_performance_source_bundle(
+def _read_validated_performance_source_bundle_with_inventory_receipt(
     database_path: Path,
     *,
     username: str,
     acquisition_id: str | None,
     source_selector: PerformanceSourceSelector | None,
-) -> ValidatedPerformanceSourceBundle:
-    """Read and replay one exact source bundle without engine or store writes."""
+) -> tuple[
+    ValidatedPerformanceSourceBundle,
+    _ValidatedPerformanceInventoryReceipt,
+]:
+    """Replay one exact source bundle and its private inventory receipt."""
 
     username = require_nonempty(username, "username")
     if acquisition_id is not None:
@@ -1126,13 +1371,13 @@ def _read_validated_performance_source_bundle(
             content_hash=bundle["pgn_content_hash"],
             recorded_path=bundle["pgn_raw_content_path"],
         )
-        coverage = _verify_inventory_source_bundle(
+        coverage, inventory_receipt = _verify_inventory_source_bundle(
             database_path,
             bundle=bundle,
             contract=contract,
         )
     elif contract.source_replay_strategy == CHESSCOM_STANDARD_SUBSET_REPLAY_V1:
-        coverage = _verify_inventory_source_bundle(
+        coverage, inventory_receipt = _verify_inventory_source_bundle(
             database_path, bundle=bundle, contract=contract
         )
     else:
@@ -1286,7 +1531,7 @@ def _read_validated_performance_source_bundle(
             item.source_game_id,
         )
     )
-    return ValidatedPerformanceSourceBundle(
+    source = ValidatedPerformanceSourceBundle(
         contract=contract,
         bundle_id=str(bundle["bundle_id"]),
         username=username.casefold(),
@@ -1304,6 +1549,27 @@ def _read_validated_performance_source_bundle(
         exclusions=tuple(exclusions),
         games=tuple(games),
     )
+    return source, inventory_receipt
+
+
+def _read_validated_performance_source_bundle(
+    database_path: Path,
+    *,
+    username: str,
+    acquisition_id: str | None,
+    source_selector: PerformanceSourceSelector | None,
+) -> ValidatedPerformanceSourceBundle:
+    """Read and replay one exact source bundle without engine or store writes."""
+
+    source, _inventory_receipt = (
+        _read_validated_performance_source_bundle_with_inventory_receipt(
+            database_path,
+            username=username,
+            acquisition_id=acquisition_id,
+            source_selector=source_selector,
+        )
+    )
+    return source
 
 
 def read_validated_performance_source_bundle(

@@ -140,8 +140,8 @@ class CohortPerformanceProductionTests(unittest.TestCase):
                 with (
                     patch.object(
                         production,
-                        "build_cohort_candidate_expansion_source_binding",
-                        return_value=detached,
+                        "_build_cohort_candidate_expansion_source_binding_plan",
+                        return_value=detached.binding_result.plan,
                     ),
                     patch.object(
                         production,

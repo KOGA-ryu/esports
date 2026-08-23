@@ -1444,71 +1444,17 @@ def _pack_source_windows(
 
 
 def build_cohort_plan(manifest: CohortManifest) -> CohortPlan:
+    """Build the compatibility view from one complete routed source replay."""
+
     if not isinstance(manifest, CohortManifest):
         raise CohortError("manifest must be CohortManifest")
-    if _manifest_uses_source_replayed_persistence(manifest):
-        from probability_lab.cohort_performance_routing import (
-            _cohort_plan_view_from_validated,
-            build_cohort_performance_plan,
-        )
-
-        routed = build_cohort_performance_plan(manifest)
-        return _cohort_plan_view_from_validated(routed)
-    player_plans: list[CohortPlayerPlan] = []
-    total_games = 0
-    total_positions = 0
-    for player in manifest.players:
-        player_game_ids: set[str] = set()
-        windows: list[CohortBatchWindow] = []
-        player_games = 0
-        player_positions = 0
-        for source in player.sources:
-            _require_source_inventory(player, source)
-            games = _read_source_games(player, source)
-            for game in games:
-                if game.source_game_id in player_game_ids:
-                    raise CohortError("one player selection repeats a logical source game")
-                player_game_ids.add(game.source_game_id)
-            source_windows = _pack_source_windows(
-                player,
-                source,
-                games,
-                batch_games=manifest.analysis.batch_games,
-            )
-            windows.extend(source_windows)
-            player_games += len(games)
-            player_positions += sum(len(item.uci_game.moves) + 1 for item in games)
-        player_plan = CohortPlayerPlan(
-            username=player.username,
-            store_path=player.store_path,
-            windows=tuple(windows),
-            game_count=player_games,
-            position_count=player_positions,
-        )
-        if len(player_plan.windows) > manifest.analysis.max_runs_per_player:
-            raise CohortError("planned windows exceed max_runs_per_player")
-        if player_games > min(MAX_REPLAY_GAMES, MAX_DESCRIPTIVE_GAMES):
-            raise CohortError("one player exceeds downstream game bounds")
-        player_moves = player_positions - player_games
-        if player_positions > min(MAX_REPLAY_POSITIONS, MAX_DESCRIPTIVE_POSITIONS):
-            raise CohortError("one player exceeds downstream position bounds")
-        if player_moves > min(MAX_REPLAY_TRANSITIONS, MAX_DESCRIPTIVE_MOVES):
-            raise CohortError("one player exceeds downstream move bounds")
-        if player_positions > MAX_DESCRIPTIVE_OPENING_ROWS:
-            raise CohortError("one player exceeds the opening-row bound")
-        player_plans.append(player_plan)
-        total_games += player_games
-        total_positions += player_positions
-    if total_games > manifest.analysis.max_total_games:
-        raise CohortError("planned games exceed the manifest bound")
-    if total_positions > manifest.analysis.max_total_positions:
-        raise CohortError("planned positions exceed the manifest bound")
-    return CohortPlan(
-        manifest_id=manifest.manifest_id,
-        players=tuple(player_plans),
-        total_games=total_games,
-        total_positions=total_positions,
+    from probability_lab.cohort_performance_routing import (
+        _cohort_plan_view_from_validated,
+        build_cohort_performance_plan,
     )
+
+    routed = build_cohort_performance_plan(manifest)
+    return _cohort_plan_view_from_validated(routed)
 
 
 def _source_replayed_plan_context(
@@ -1963,15 +1909,13 @@ def build_cohort_player_profile_evidence(
     if player is None:
         raise CohortError("profile username is not present in the cohort manifest")
 
-    uses_source_replayed = _manifest_uses_source_replayed_persistence(manifest)
-    routed_windows: dict[tuple[object, ...], object] = {}
-    expected_run_versions: dict[str, int] | None = None
-    if uses_source_replayed:
-        _, plan, routed_windows, expected_run_versions = (
-            _source_replayed_plan_context(manifest)
-        )
-    else:
-        plan = build_cohort_plan(manifest)
+    # The routed boundary handles both v1-compatible and v2-required sources.
+    # Building it once avoids a separate replay merely to decide which planner
+    # should perform the same complete source reconstruction.
+    uses_source_replayed = True
+    _, plan, routed_windows, expected_run_versions = (
+        _source_replayed_plan_context(manifest)
+    )
     player_plan = next(
         item for item in plan.players if item.username == clean_username
     )

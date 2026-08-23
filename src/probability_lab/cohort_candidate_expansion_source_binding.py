@@ -332,7 +332,113 @@ class _FreshCohortSourceBindingWitness:
         ):
             raise CohortCandidateExpansionSourceBindingError(
                 "fresh source-binding witness source identities disagree"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _FreshCohortSourceBindingPlanWitness:
+    """Private one-use proof of a freshly rebuilt binding-plan component."""
+
+    manifest: CohortManifest
+    binding_plan: CandidateExpansionSourceBindingPlan
+
+    def __post_init__(self) -> None:
+        if type(self.manifest) is not CohortManifest:
+            raise CohortCandidateExpansionSourceBindingError(
+                "fresh binding-plan witness manifest is not exact"
             )
+        if not isinstance(
+            self.binding_plan,
+            CandidateExpansionSourceBindingPlan,
+        ):
+            raise CohortCandidateExpansionSourceBindingError(
+                "fresh binding-plan witness plan is not typed"
+            )
+        self.binding_plan.__post_init__()
+        expansion = self.binding_plan.source_plan
+        inventory = expansion.source_inventory
+        if (
+            inventory.manifest_id != self.manifest.manifest_id
+            or expansion.source_inventory is not inventory
+        ):
+            raise CohortCandidateExpansionSourceBindingError(
+                "fresh binding-plan witness source identities disagree"
+            )
+
+
+_FRESH_COHORT_SOURCE_BINDING_PLAN_CAPTURE: ContextVar[
+    list[_FreshCohortSourceBindingPlanWitness] | None
+] = ContextVar("fresh_cohort_source_binding_plan_capture", default=None)
+
+
+@contextmanager
+def _capture_built_cohort_candidate_expansion_source_binding_plan_witnesses() -> Iterator[
+    list[_FreshCohortSourceBindingPlanWitness]
+]:
+    """Capture only binding plans rebuilt in one private lexical stack."""
+
+    captured: list[_FreshCohortSourceBindingPlanWitness] = []
+    token = _FRESH_COHORT_SOURCE_BINDING_PLAN_CAPTURE.set(captured)
+    try:
+        yield captured
+    finally:
+        _FRESH_COHORT_SOURCE_BINDING_PLAN_CAPTURE.reset(token)
+
+
+def _record_fresh_cohort_source_binding_plan(
+    manifest: CohortManifest,
+    binding_plan: CandidateExpansionSourceBindingPlan,
+) -> None:
+    captured = _FRESH_COHORT_SOURCE_BINDING_PLAN_CAPTURE.get()
+    if captured is not None:
+        captured.append(
+            _FreshCohortSourceBindingPlanWitness(
+                manifest=manifest,
+                binding_plan=binding_plan,
+            )
+        )
+
+
+def _consume_fresh_cohort_source_binding_plan(
+    manifest: CohortManifest,
+    binding_plan: CandidateExpansionSourceBindingPlan,
+) -> CandidateExpansionSourceBindingPlan | None:
+    """Consume one exact component witness or require public plan replay."""
+
+    captured = _FRESH_COHORT_SOURCE_BINDING_PLAN_CAPTURE.get()
+    if captured is None or not all(
+        isinstance(item, _FreshCohortSourceBindingPlanWitness)
+        for item in captured
+    ):
+        return None
+    try:
+        matching = tuple(
+            (index, witness)
+            for index, witness in enumerate(captured)
+            if witness.manifest is manifest
+            and witness.binding_plan is binding_plan
+        )
+    except AttributeError:
+        return None
+    if len(matching) > 1:
+        raise CohortCandidateExpansionSourceBindingError(
+            "fresh binding plan emitted multiple lexical witnesses"
+        )
+    if not matching:
+        return None
+    index, witness = matching[0]
+    del captured[index]
+    try:
+        witness.__post_init__()
+    except (
+        AttributeError,
+        CandidateExpansionSourceBindingError,
+        CohortCandidateExpansionSourceBindingError,
+        TypeError,
+        ValueError,
+    ):
+        return None
+    return witness.binding_plan
 
 
 _FRESH_COHORT_SOURCE_BINDING_CAPTURE: ContextVar[
@@ -438,6 +544,45 @@ def _completed_receipt(
         ) from exc
 
 
+def _build_cohort_candidate_expansion_source_binding_plan(
+    manifest: CohortManifest,
+    *,
+    expansion_policy: CandidateExpansionPolicy = DEFAULT_CANDIDATE_EXPANSION_POLICY,
+    expansion_bounds: CandidateExpansionBounds = CandidateExpansionBounds(),
+    binding_policy: CandidateExpansionSourceBindingPolicy = CandidateExpansionSourceBindingPolicy(),
+    operator_store_bindings: Mapping[str, Path] | None = None,
+) -> CandidateExpansionSourceBindingPlan:
+    """Rebuild one private binding component without a public result replay."""
+
+    if not isinstance(manifest, CohortManifest):
+        raise CohortCandidateExpansionSourceBindingError(
+            "manifest must be CohortManifest"
+        )
+    try:
+        _inventory, expansion_plan = _rebuild_cohort_candidate_expansion(
+            manifest,
+            policy=expansion_policy,
+            bounds=expansion_bounds,
+        )
+        binding_plan = (
+            _build_candidate_expansion_source_binding_plan_from_validated_source(
+                expansion_plan,
+                policy=binding_policy,
+                operator_store_bindings=operator_store_bindings,
+            )
+        )
+    except (
+        CandidateExpansionError,
+        CandidateExpansionSourceBindingError,
+        DomainValidationError,
+    ) as exc:
+        raise CohortCandidateExpansionSourceBindingError(
+            "manifest-replayed expansion source-binding failed"
+        ) from exc
+    _record_fresh_cohort_source_binding_plan(manifest, binding_plan)
+    return binding_plan
+
+
 def build_cohort_candidate_expansion_source_binding(
     manifest: CohortManifest,
     *,
@@ -453,23 +598,16 @@ def build_cohort_candidate_expansion_source_binding(
         raise CohortCandidateExpansionSourceBindingError("manifest must be CohortManifest")
     if type(write_output) is not bool:
         raise CohortCandidateExpansionSourceBindingError("write_output must be boolean")
-    try:
-        inventory, expansion_plan = _rebuild_cohort_candidate_expansion(
-            manifest,
-            policy=expansion_policy,
-            bounds=expansion_bounds,
-        )
-        binding = CandidateExpansionSourceBindingResult(
-            _build_candidate_expansion_source_binding_plan_from_validated_source(
-                expansion_plan,
-                policy=binding_policy,
-                operator_store_bindings=operator_store_bindings,
-            )
-        )
-    except (CandidateExpansionError, CandidateExpansionSourceBindingError, DomainValidationError) as exc:
-        raise CohortCandidateExpansionSourceBindingError(
-            "manifest-replayed expansion source-binding failed"
-        ) from exc
+    binding_plan = _build_cohort_candidate_expansion_source_binding_plan(
+        manifest,
+        expansion_policy=expansion_policy,
+        expansion_bounds=expansion_bounds,
+        binding_policy=binding_policy,
+        operator_store_bindings=operator_store_bindings,
+    )
+    expansion_plan = binding_plan.source_plan
+    inventory = expansion_plan.source_inventory
+    binding = CandidateExpansionSourceBindingResult(binding_plan)
     binding_mapping = binding.plan._unchecked_to_mapping()
     raw = (canonical_json(binding_mapping) + "\n").encode("utf-8")
     artifact_id = binding_mapping["artifact_id"]

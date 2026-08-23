@@ -115,6 +115,9 @@ from probability_lab.cohort_analysis_work_plan import (
     _build_cohort_analysis_work_plan_mapping_from_frozen_inputs,
 )
 from probability_lab.cohort_derivation_slice import (
+    DEFAULT_MAX_DERIVATION_GAMES_PER_SLICE,
+    DEFAULT_MAX_DERIVATION_POSITIONS_PER_SLICE,
+    DEFAULT_MAX_DERIVATION_RUNS_PER_SLICE,
     _run_cohort_derivation_slice_mapping_from_frozen_inputs,
 )
 from probability_lab.cohort_candidate_expansion_acquisition import (
@@ -1081,6 +1084,9 @@ def _derive_chess_cohort_analysis_slice(args: argparse.Namespace) -> int:
         load_candidate_expansion_operator_store_bindings(store_bindings_path),
         clone_root,
         exact_username=args.username,
+        max_runs_per_invocation=args.max_runs,
+        max_games_per_invocation=args.max_games,
+        max_positions_per_invocation=args.max_positions,
         allow_derived_writes=args.allow_derived_writes,
     )
     _print_json(mapping)
@@ -3717,6 +3723,33 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "exact canonical username already selected by the master work policy; "
             "default is selection rank 1"
+        ),
+    )
+    derivation_slice_parser.add_argument(
+        "--max-runs",
+        type=int,
+        default=DEFAULT_MAX_DERIVATION_RUNS_PER_SLICE,
+        help=(
+            "maximum whole persisted runs in this content-addressed slice "
+            f"(default: {DEFAULT_MAX_DERIVATION_RUNS_PER_SLICE})"
+        ),
+    )
+    derivation_slice_parser.add_argument(
+        "--max-games",
+        type=int,
+        default=DEFAULT_MAX_DERIVATION_GAMES_PER_SLICE,
+        help=(
+            "maximum games across selected whole runs "
+            f"(default: {DEFAULT_MAX_DERIVATION_GAMES_PER_SLICE})"
+        ),
+    )
+    derivation_slice_parser.add_argument(
+        "--max-positions",
+        type=int,
+        default=DEFAULT_MAX_DERIVATION_POSITIONS_PER_SLICE,
+        help=(
+            "maximum replayed positions across selected whole runs "
+            f"(default: {DEFAULT_MAX_DERIVATION_POSITIONS_PER_SLICE})"
         ),
     )
     derivation_slice_parser.add_argument(

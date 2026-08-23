@@ -11,20 +11,18 @@ separate explicit permission.
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Final, Iterator, Protocol
 
 from probability_lab.canonical import canonical_json, semantic_id
 from probability_lab.chesscom_bundle_contracts import (
     CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1,
     CHESSCOM_STANDARD_SUBSET_REPLAY_V1,
     chesscom_bundle_contract_registry_id,
-)
-from probability_lab.chesscom_inventory import (
-    read_trusted_chesscom_bundle_inventory,
 )
 from probability_lab.cohort import (
     CohortBatchWindow,
@@ -45,7 +43,9 @@ from probability_lab.performance import (
     PerformanceSourceSelector,
     ValidatedPerformanceGame,
     ValidatedPerformanceSourceBundle,
-    read_validated_performance_source_bundle,
+    _performance_source_database_generation,
+    _performance_source_generation,
+    _read_validated_performance_source_bundle_with_inventory_receipt,
 )
 from probability_lab.performance_evidence import (
     PerformanceRecordResult,
@@ -101,6 +101,216 @@ MAX_COHORT_ROUTING_PLAN_BYTES: Final = 16 * 1024 * 1024
 
 class CohortPerformanceRoutingError(DomainValidationError):
     """A cohort source cannot be deterministically routed or replayed."""
+
+
+_StoreGeneration = tuple[int, int, int, int, int, int, int]
+_SourceReplayGeneration = tuple[
+    _StoreGeneration,
+    _StoreGeneration,
+    _StoreGeneration,
+]
+_SourceGenerationKey = tuple[Path, str, str]
+_SourceReplayKey = tuple[
+    Path,
+    str,
+    int,
+    int,
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    int,
+]
+
+
+def _source_store_generation(path: Path) -> _StoreGeneration:
+    """Return one direct, owner-bound, sidecar-free source DB generation."""
+
+    try:
+        return _performance_source_database_generation(path)
+    except (DomainValidationError, OSError, TypeError, ValueError) as exc:
+        raise CohortPerformanceRoutingError(
+            "scoped source replay store generation is invalid"
+        ) from exc
+
+
+def _source_replay_generation(
+    path: Path,
+    source: CohortSource,
+) -> _SourceReplayGeneration:
+    """Bind the store plus exact JSON and PGN raw observations."""
+
+    return _source_replay_generation_from_hashes(
+        path,
+        json_content_hash=source.json_content_hash,
+        pgn_content_hash=source.pgn_content_hash,
+    )
+
+
+def _source_replay_generation_from_hashes(
+    path: Path,
+    *,
+    json_content_hash: str,
+    pgn_content_hash: str,
+) -> _SourceReplayGeneration:
+    """Bind one exact source generation from its retained raw hashes."""
+
+    try:
+        return _performance_source_generation(
+            path,
+            json_content_hash=json_content_hash,
+            pgn_content_hash=pgn_content_hash,
+        )
+    except (DomainValidationError, OSError, TypeError, ValueError) as exc:
+        raise CohortPerformanceRoutingError(
+            "scoped source replay evidence generation is invalid"
+        ) from exc
+
+
+def _source_generation_key(
+    path: Path,
+    source: CohortSource,
+) -> _SourceGenerationKey:
+    return path, source.json_content_hash, source.pgn_content_hash
+
+
+def _source_replay_key(
+    store_path: Path,
+    username: str,
+    source: CohortSource,
+) -> _SourceReplayKey:
+    return (
+        store_path,
+        username,
+        source.year,
+        source.month,
+        source.bundle_id,
+        source.json_acquisition_id,
+        source.pgn_acquisition_id,
+        source.json_content_hash,
+        source.pgn_content_hash,
+        source.json_retrieved_at_utc,
+        source.pgn_retrieved_at_utc,
+        source.game_count,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ScopedSourceReplayEntry:
+    generation: _SourceReplayGeneration
+    source: ValidatedPerformanceSourceBundle
+
+
+@dataclass(slots=True)
+class _ScopedSourceReplayPool:
+    """Bounded, lexical reuse of exact source replays; never a public receipt."""
+
+    entries: dict[_SourceReplayKey, _ScopedSourceReplayEntry] = field(
+        default_factory=dict
+    )
+    generations: dict[_SourceGenerationKey, _SourceReplayGeneration] = field(
+        default_factory=dict
+    )
+    generation_sources: dict[_SourceGenerationKey, CohortSource] = field(
+        default_factory=dict
+    )
+    hit_count: int = 0
+    miss_count: int = 0
+
+    def observe_generation(
+        self,
+        path: Path,
+        source: CohortSource,
+    ) -> _SourceReplayGeneration:
+        generation_key = _source_generation_key(path, source)
+        current = _source_replay_generation(path, source)
+        expected = self.generations.get(generation_key)
+        if expected is None:
+            if len(self.generations) >= MAX_COHORT_ROUTING_SOURCES * 2:
+                raise CohortPerformanceRoutingError(
+                    "scoped source replay store count exceeds its bound"
+                )
+            self.generations[generation_key] = current
+            self.generation_sources[generation_key] = source
+        elif current != expected:
+            raise CohortPerformanceRoutingError(
+                "source store changed during scoped authenticated replay reuse"
+            )
+        return current
+
+    def verify_exit(self) -> None:
+        if len(self.entries) > MAX_COHORT_ROUTING_SOURCES * 2:
+            raise CohortPerformanceRoutingError(
+                "scoped source replay entry count exceeds its bound"
+            )
+        if set(self.generation_sources) != set(self.generations):
+            raise CohortPerformanceRoutingError(
+                "scoped source replay generation sources are inconsistent"
+            )
+        for generation_key, expected in sorted(
+            self.generations.items(),
+            key=lambda item: tuple(str(value) for value in item[0]),
+        ):
+            path = generation_key[0]
+            if _source_replay_generation(
+                path,
+                self.generation_sources[generation_key],
+            ) != expected:
+                raise CohortPerformanceRoutingError(
+                    "source store changed before scoped replay release"
+                )
+
+
+_SCOPED_SOURCE_REPLAY_POOL: ContextVar[_ScopedSourceReplayPool | None] = (
+    ContextVar("cohort_scoped_source_replay_pool", default=None)
+)
+
+
+@contextmanager
+def _reuse_validated_performance_source_replays() -> Iterator[
+    _ScopedSourceReplayPool
+]:
+    """Reuse exact bundle DTOs only inside one fully checked call stack.
+
+    Public builders and validators never open this scope. The frozen-input
+    work-plan orchestrator uses it to avoid reparsing identical PGNs while the
+    direct store generation remains unchanged. Every observed store is checked
+    again on release, including when the operation itself fails.
+    """
+
+    if _SCOPED_SOURCE_REPLAY_POOL.get() is not None:
+        raise CohortPerformanceRoutingError(
+            "scoped source replay reuse cannot be nested"
+        )
+    pool = _ScopedSourceReplayPool()
+    token = _SCOPED_SOURCE_REPLAY_POOL.set(pool)
+    try:
+        try:
+            yield pool
+        except Exception as primary:
+            try:
+                pool.verify_exit()
+            except Exception as postcondition:
+                failures = ExceptionGroup(
+                    "source replay operation and release checks failed",
+                    [primary, postcondition],
+                )
+                raise CohortPerformanceRoutingError(
+                    "scoped source replay operation and release failed"
+                ) from failures
+            raise
+        else:
+            try:
+                pool.verify_exit()
+            except Exception as postcondition:
+                raise CohortPerformanceRoutingError(
+                    "scoped source replay release failed"
+                ) from postcondition
+    finally:
+        _SCOPED_SOURCE_REPLAY_POOL.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -795,70 +1005,19 @@ def _validate_manifest_structure(manifest: object) -> None:
         ) from exc
 
 
-def _require_exact_inventory_source(
-    *, store_path: Path, username: str, source: CohortSource
-) -> None:
-    inventory = read_trusted_chesscom_bundle_inventory(
-        store_path,
-        username=username,
-        year=source.year,
-        month=source.month,
-        max_bundles=64,
-    )
-    if inventory.truncated:
-        raise CohortPerformanceRoutingError(
-            "trusted source inventory is truncated"
-        )
-    matches = tuple(
-        item
-        for item in inventory.bundles
-        if (
-            item.bundle_id,
-            item.json_acquisition_id,
-            item.pgn_acquisition_id,
-        )
-        == (
-            source.bundle_id,
-            source.json_acquisition_id,
-            source.pgn_acquisition_id,
-        )
-    )
-    if len(matches) != 1:
-        raise CohortPerformanceRoutingError(
-            f"exact cohort source is unavailable for {username} {source.month_key}"
-        )
-    row = matches[0]
-    if (
-        row.json_content_hash,
-        row.pgn_content_hash,
-        utc_text(row.json_retrieved_at_utc),
-        utc_text(row.pgn_retrieved_at_utc),
-        row.game_count,
-    ) != (
-        source.json_content_hash,
-        source.pgn_content_hash,
-        source.json_retrieved_at_utc,
-        source.pgn_retrieved_at_utc,
-        source.game_count,
-    ):
-        raise CohortPerformanceRoutingError(
-            "cohort source metadata differs from the exact trusted inventory"
-        )
-
-
-def _replay_source(
+def _replay_source_uncached(
     *, store_path: Path, username: str, source: CohortSource
 ) -> ValidatedPerformanceSourceBundle:
-    _require_exact_inventory_source(
-        store_path=store_path,
-        username=username,
-        source=source,
-    )
     try:
-        replayed = read_validated_performance_source_bundle(
-            store_path,
-            username=username,
-            bundle_id=source.bundle_id,
+        replayed, inventory_receipt = (
+            _read_validated_performance_source_bundle_with_inventory_receipt(
+                store_path,
+                username=username,
+                acquisition_id=None,
+                source_selector=PerformanceSourceSelector(
+                    bundle_id=source.bundle_id
+                ),
+            )
         )
     except DomainValidationError as exc:
         raise CohortPerformanceRoutingError(
@@ -884,6 +1043,78 @@ def _replay_source(
         raise CohortPerformanceRoutingError(
             "cohort source replay differs from the frozen manifest lineage"
         )
+    if (
+        inventory_receipt.username,
+        inventory_receipt.year,
+        inventory_receipt.month,
+        inventory_receipt.bundle_id,
+        inventory_receipt.json_acquisition_id,
+        inventory_receipt.pgn_acquisition_id,
+        inventory_receipt.json_content_hash,
+        inventory_receipt.pgn_content_hash,
+        utc_text(inventory_receipt.json_retrieved_at_utc),
+        utc_text(inventory_receipt.pgn_retrieved_at_utc),
+        inventory_receipt.game_count,
+    ) != (
+        username,
+        source.year,
+        source.month,
+        source.bundle_id,
+        source.json_acquisition_id,
+        source.pgn_acquisition_id,
+        source.json_content_hash,
+        source.pgn_content_hash,
+        source.json_retrieved_at_utc,
+        source.pgn_retrieved_at_utc,
+        source.game_count,
+    ):
+        raise CohortPerformanceRoutingError(
+            "cohort source metadata differs from the exact trusted inventory"
+        )
+    return replayed
+
+
+def _replay_source(
+    *, store_path: Path, username: str, source: CohortSource
+) -> ValidatedPerformanceSourceBundle:
+    """Replay one source, with optional exact-generation lexical reuse."""
+
+    pool = _SCOPED_SOURCE_REPLAY_POOL.get()
+    if pool is None:
+        return _replay_source_uncached(
+            store_path=store_path,
+            username=username,
+            source=source,
+        )
+    key = _source_replay_key(store_path, username, source)
+    generation = pool.observe_generation(store_path, source)
+    cached = pool.entries.get(key)
+    if cached is not None:
+        if cached.generation != generation:
+            raise CohortPerformanceRoutingError(
+                "cached source replay differs from its store generation"
+            )
+        pool.hit_count += 1
+        return cached.source
+    if len(pool.entries) >= MAX_COHORT_ROUTING_SOURCES * 2:
+        raise CohortPerformanceRoutingError(
+            "scoped source replay entry count exceeds its bound"
+        )
+    replayed = _replay_source_uncached(
+        store_path=store_path,
+        username=username,
+        source=source,
+    )
+    after = pool.observe_generation(store_path, source)
+    if after != generation:
+        raise CohortPerformanceRoutingError(
+            "source store changed while populating scoped replay"
+        )
+    pool.entries[key] = _ScopedSourceReplayEntry(
+        generation=generation,
+        source=replayed,
+    )
+    pool.miss_count += 1
     return replayed
 
 

@@ -41,6 +41,7 @@ from probability_lab.cohort_performance_routing import (
     CohortPerformancePlan,
     _default_engine_factory,
     _execution,
+    _replay_source,
     build_cohort_performance_plan,
     validate_cohort_performance_plan,
 )
@@ -48,7 +49,6 @@ from probability_lab.domain import DomainValidationError
 from probability_lab.performance import (
     CompleteStockfishPerformanceEngine,
     PerformanceSourceSelector,
-    read_validated_performance_source_bundle,
 )
 from probability_lab.performance_evidence import (
     run_performance_batch,
@@ -1320,15 +1320,15 @@ def _replay_exact_player_sources(
 ) -> None:
     for source in origin_player.sources:
         try:
-            origin = read_validated_performance_source_bundle(
-                origin_player.store_path,
+            origin = _replay_source(
+                store_path=origin_player.store_path,
                 username=origin_player.username,
-                bundle_id=source.bundle_id,
+                source=source,
             )
-            copied = read_validated_performance_source_bundle(
-                analysis_player.store_path,
+            copied = _replay_source(
+                store_path=analysis_player.store_path,
                 username=analysis_player.username,
-                bundle_id=source.bundle_id,
+                source=source,
             )
         except DomainValidationError as exc:
             raise CohortPerformanceSliceError(

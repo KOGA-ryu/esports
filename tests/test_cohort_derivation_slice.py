@@ -128,30 +128,40 @@ def _error_outcome(plan) -> AnalysisPipelineResult:
         if item.username == plan.selected_username
     )
     games = []
+    selected_run_ids = set(plan.selected_run_ids)
+    failure_recorded = False
     for run in selected.run_audits:
-        if run.status != "derivation-required":
+        if run.run_id not in selected_run_ids:
             continue
         for game_id in run.source_game_ids:
+            classification_failed = not failure_recorded
+            failure_recorded = True
             games.append(
                 AnalysisGameAudit(
                     source_run_id=run.run_id,
                     source_game_id=game_id,
-                    status="error",
+                    status="error" if classification_failed else "existing",
                     move_vocabulary=AnalysisLayerAudit(
                         layer="move_vocabulary",
-                        status="error",
-                        evidence_id=None,
+                        status="existing",
+                        evidence_id="move-game-evidence-v1:" + "a" * 64,
                         inserted_rows=(),
-                        error_type="SyntheticError",
-                        error_message="synthetic move failure",
                     ),
                     chess_classification=AnalysisLayerAudit(
                         layer="chess_classification",
-                        status="error",
-                        evidence_id=None,
+                        status=("error" if classification_failed else "existing"),
+                        evidence_id=(
+                            None
+                            if classification_failed
+                            else "game-classification-evidence-v1:" + "b" * 64
+                        ),
                         inserted_rows=(),
-                        error_type="SyntheticError",
-                        error_message="synthetic classification failure",
+                        error_type=("SyntheticError" if classification_failed else None),
+                        error_message=(
+                            "synthetic classification failure"
+                            if classification_failed
+                            else None
+                        ),
                     ),
                 )
             )
@@ -189,6 +199,85 @@ class CohortDerivationSliceTests(unittest.TestCase):
         self.assertTrue(rendered.endswith(b"\n"))
         self.assertNotIn(str(clone_root), str(mapping))
         self.assertFalse(mapping["claim_boundary"]["derived_pipeline_executed"])
+        self.assertEqual(
+            mapping["selection"]["run_ids"],
+            [item["run_id"] for item in mapping["selection"]["runs"]],
+        )
+        self.assertEqual(
+            mapping["selection"]["position_count"],
+            sum(item["position_count"] for item in mapping["selection"]["runs"]),
+        )
+
+    def test_policy_selects_a_bounded_whole_run_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            with _work_fixture(root) as (_source, _clone_root, work_plan):
+                player = next(
+                    item
+                    for item in work_plan.players
+                    if item.selection_status == "selected-derivation"
+                )
+                required = tuple(
+                    sorted(
+                        (
+                            item
+                            for item in player.run_audits
+                            if item.status == "derivation-required"
+                        ),
+                        key=lambda item: (
+                            item.bundle_id,
+                            item.requested_game_offset,
+                            item.run_id,
+                        ),
+                    )
+                )
+                self.assertGreaterEqual(len(required), 2)
+                first = required[0]
+                one = derivation._build_cohort_derivation_slice_plan_from_validated_work_plan(
+                    work_plan,
+                    derivation.CohortDerivationSlicePolicy(
+                        max_runs_per_invocation=1,
+                        max_games_per_invocation=100,
+                        max_positions_per_invocation=10_000,
+                    ),
+                )
+                two_policy = derivation.CohortDerivationSlicePolicy(
+                    max_runs_per_invocation=2,
+                    max_games_per_invocation=sum(
+                        len(item.source_game_ids) for item in required[:2]
+                    ),
+                    max_positions_per_invocation=sum(
+                        item.position_count for item in required[:2]
+                    ),
+                )
+                two = derivation._build_cohort_derivation_slice_plan_from_validated_work_plan(
+                    work_plan,
+                    two_policy,
+                )
+                one_plan_id = one._unchecked_plan_id
+                two_plan_id = two._unchecked_plan_id
+                with self.assertRaisesRegex(
+                    derivation.CohortDerivationSliceError,
+                    "first required whole run exceeds",
+                ):
+                    derivation._build_cohort_derivation_slice_plan_from_validated_work_plan(
+                        work_plan,
+                        derivation.CohortDerivationSlicePolicy(
+                            max_positions_per_invocation=first.position_count - 1
+                        ),
+                    )
+
+        self.assertEqual((first.run_id,), one.selected_run_ids)
+        self.assertEqual(first.source_game_ids, one.selected_game_ids)
+        self.assertEqual(first.position_count, one.selected_position_count)
+        self.assertEqual(first.transition_count, one.selected_transition_count)
+        self.assertEqual(len(required) - 1, one.remaining_run_count)
+        self.assertEqual(
+            sum(len(item.source_game_ids) for item in required[1:]),
+            one.remaining_game_count,
+        )
+        self.assertEqual(tuple(item.run_id for item in required[:2]), two.selected_run_ids)
+        self.assertNotEqual(one_plan_id, two_plan_id)
 
     def test_dry_execution_replays_but_never_reaches_pipeline_or_snapshots(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -242,12 +331,27 @@ class CohortDerivationSliceTests(unittest.TestCase):
         target = next(
             item for item in final.players if item.username == plan.selected_username
         )
-        self.assertEqual((), target.derivation_work_game_ids)
-        self.assertEqual((), target.missing_move_game_ids)
-        self.assertEqual((), target.missing_classification_game_ids)
+        before_target = next(
+            item
+            for item in work_plan.players
+            if item.username == plan.selected_username
+        )
+        remaining = set(before_target.derivation_work_game_ids) - set(
+            plan.selected_game_ids
+        )
+        self.assertEqual(remaining, set(target.derivation_work_game_ids))
         self.assertEqual(
-            target.performance_complete_game_ids,
-            target.validated_derived_game_ids,
+            set(before_target.missing_move_game_ids) - set(plan.selected_game_ids),
+            set(target.missing_move_game_ids),
+        )
+        self.assertEqual(
+            set(before_target.missing_classification_game_ids)
+            - set(plan.selected_game_ids),
+            set(target.missing_classification_game_ids),
+        )
+        self.assertEqual(
+            set(before_target.validated_derived_game_ids) | set(plan.selected_game_ids),
+            set(target.validated_derived_game_ids),
         )
         self.assertEqual(source_before[1], source_after[1])
         self.assertEqual(source_before[0].st_ino, source_after[0].st_ino)
@@ -259,21 +363,40 @@ class CohortDerivationSliceTests(unittest.TestCase):
             root = Path(temporary).resolve()
             with _work_fixture(root) as (_source, _clone_root, work_plan):
                 plan = _slice(work_plan)
-                with patch.object(
-                    derivation,
-                    "run_analysis_pipeline",
-                    return_value=_error_outcome(plan),
+                outcome = _error_outcome(plan)
+                self.assertEqual(1, outcome.error_games)
+                first = outcome.games[0]
+                with (
+                    patch.object(
+                        derivation,
+                        "run_analysis_pipeline",
+                        return_value=outcome,
+                    ),
+                    patch.object(
+                        derivation,
+                        "_build_cohort_analysis_work_plan_from_validated_production",
+                        side_effect=AssertionError(
+                            "partial failure reached final work-plan replay"
+                        ),
+                    ) as final_replay,
                 ):
                     with self.assertRaisesRegex(
                         derivation.CohortDerivationSliceError,
                         "partial progress",
-                    ):
+                    ) as observed:
                         derivation._execute_validated_cohort_derivation_slice(
                             plan,
                             derivation.CohortDerivationPermissions(
                                 allow_derived_writes=True
                             ),
                         )
+                message = str(observed.exception)
+
+        self.assertIn(first.source_run_id, message)
+        self.assertIn(first.source_game_id, message)
+        self.assertIn("chess_classification", message)
+        self.assertNotIn("move_vocabulary", message)
+        final_replay.assert_not_called()
 
     def test_non_target_workspace_mutation_and_target_replacement_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -367,7 +490,20 @@ class CohortDerivationSliceTests(unittest.TestCase):
                 with self.assertRaises(derivation.CohortDerivationSliceError):
                     replace(plan, selected_username="forged-player")
                 with self.assertRaises(derivation.CohortDerivationSliceError):
-                    replace(plan, selected_run_ids=tuple(reversed(plan.selected_run_ids)))
+                    replace(
+                        plan,
+                        selected_run_ids=(plan.selected_run_ids[0] + "x",),
+                    )
+                with self.assertRaises(derivation.CohortDerivationSliceError):
+                    replace(
+                        plan,
+                        selected_position_count=plan.selected_position_count + 1,
+                    )
+                with self.assertRaises(derivation.CohortDerivationSliceError):
+                    replace(
+                        plan,
+                        remaining_game_count=plan.remaining_game_count + 1,
+                    )
                 with self.assertRaises(derivation.CohortDerivationSliceError):
                     _slice(work_plan, username="not-selected")
                 forged_permissions = object.__new__(
@@ -423,6 +559,57 @@ class CohortDerivationSliceTests(unittest.TestCase):
             self.assertEqual(before, tuple(root.iterdir()))
             self.assertFalse(runner.call_args.kwargs["allow_derived_writes"])
             self.assertIsNone(runner.call_args.kwargs["exact_username"])
+            self.assertEqual(4, runner.call_args.kwargs["max_runs_per_invocation"])
+            self.assertEqual(200, runner.call_args.kwargs["max_games_per_invocation"])
+            self.assertEqual(
+                20_000,
+                runner.call_args.kwargs["max_positions_per_invocation"],
+            )
+            with (
+                patch.object(cli, "load_cohort_manifest", return_value=object()),
+                patch.object(
+                    cli,
+                    "load_candidate_expansion_source_binding_policy",
+                    return_value=object(),
+                ),
+                patch.object(
+                    cli,
+                    "load_candidate_expansion_operator_store_bindings",
+                    return_value={},
+                ),
+                patch.object(
+                    cli,
+                    "_run_cohort_derivation_slice_mapping_from_frozen_inputs",
+                    return_value={"mode": "dry-run-read-only"},
+                ) as bounded_runner,
+            ):
+                status = cli.main(
+                    [
+                        "derive-chess-cohort-analysis-slice",
+                        "--manifest",
+                        str(manifest),
+                        "--binding-policy",
+                        str(policy),
+                        "--store-bindings",
+                        str(bindings),
+                        "--clone-root",
+                        str(clone_root),
+                        "--max-runs",
+                        "2",
+                        "--max-games",
+                        "75",
+                        "--max-positions",
+                        "7000",
+                    ]
+                )
+            self.assertEqual(0, status)
+            self.assertEqual(2, bounded_runner.call_args.kwargs["max_runs_per_invocation"])
+            self.assertEqual(75, bounded_runner.call_args.kwargs["max_games_per_invocation"])
+            self.assertEqual(
+                7000,
+                bounded_runner.call_args.kwargs["max_positions_per_invocation"],
+            )
+            self.assertEqual(before, tuple(root.iterdir()))
 
     def test_public_api_has_no_durable_writer_outcome(self) -> None:
         self.assertNotIn("_run_cohort_derivation_slice_mapping_from_frozen_inputs", derivation.__all__)

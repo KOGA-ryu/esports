@@ -11,6 +11,7 @@ from unittest.mock import PropertyMock, patch
 from probability_lab import cli
 from probability_lab import cohort_analysis_work_plan as work
 from probability_lab import cohort_performance_production as production
+from probability_lab import cohort_performance_routing as routing
 from probability_lab import cohort_performance_slices as slices
 from probability_lab.canonical import semantic_id
 from probability_lab.cohort_expanded_sources import (
@@ -90,10 +91,15 @@ def _replay(username: str, count: int, *, shared: str | None = None):
     run_id = semantic_id("performance-analysis-run-v1", {"username": username})
     audit = work.CohortDerivationRunAudit(
         run_id=run_id,
+        bundle_id=semantic_id("chesscom-month-bundle-v2", {"username": username}),
         source_game_ids=game_ids,
         missing_move_game_ids=game_ids,
         missing_classification_game_ids=game_ids,
         status="derivation-required",
+        requested_game_offset=0,
+        requested_max_games=len(game_ids),
+        position_count=len(game_ids) * 3,
+        transition_count=len(game_ids) * 2,
     )
     return work._PlayerReplay(
         username=username,
@@ -117,6 +123,52 @@ def _replay(username: str, count: int, *, shared: str | None = None):
 
 
 class CohortAnalysisWorkPlanTests(unittest.TestCase):
+    def test_frozen_input_builder_owns_one_lexical_source_replay_scope(self) -> None:
+        events: list[str] = []
+        result = object()
+        expected = object()
+
+        @contextmanager
+        def replay_scope():
+            events.append("entered")
+            try:
+                yield
+            finally:
+                events.append("released")
+
+        def fresh(*_args, **_kwargs):
+            self.assertEqual(["entered"], events)
+            return result
+
+        def build(value, policy):
+            self.assertIs(result, value)
+            self.assertIs(work.DEFAULT_COHORT_ANALYSIS_WORK_POLICY, policy)
+            self.assertEqual(["entered"], events)
+            return expected
+
+        with (
+            patch.object(
+                routing,
+                "_reuse_validated_performance_source_replays",
+                side_effect=replay_scope,
+            ),
+            patch.object(work, "_fresh_production_result", side_effect=fresh),
+            patch.object(
+                work,
+                "_build_cohort_analysis_work_plan_from_validated_production",
+                side_effect=build,
+            ),
+        ):
+            observed = work.build_cohort_analysis_work_plan_from_frozen_inputs(
+                object(),  # type: ignore[arg-type]
+                object(),  # type: ignore[arg-type]
+                {},
+                Path("/tmp/probability-lab-analysis-clones"),
+            )
+
+        self.assertIs(expected, observed)
+        self.assertEqual(["entered", "released"], events)
+
     def test_clone_replay_selects_exact_derivation_runs_without_outcomes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
@@ -170,9 +222,17 @@ class CohortAnalysisWorkPlanTests(unittest.TestCase):
                 persisted = (
                     SimpleNamespace(
                         run_id=run_id,
+                        bundle_id=semantic_id(
+                            "chesscom-month-bundle-v2",
+                            {"outcome-blind": True},
+                        ),
+                        requested_game_offset=0,
+                        requested_max_games=len(complete_ids),
                         games=tuple(
                             SimpleNamespace(
-                                game=SimpleNamespace(source_game_id=game_id)
+                                game=SimpleNamespace(source_game_id=game_id),
+                                positions=(object(), object(), object()),
+                                transitions=(object(), object()),
                             )
                             for game_id in complete_ids
                         ),
@@ -292,6 +352,24 @@ class CohortAnalysisWorkPlanTests(unittest.TestCase):
                 )
                 with self.assertRaises(work.CohortAnalysisWorkPlanError):
                     replace(plan, players=(wrong_player,)).to_mapping()
+                run = plan.players[0].run_audits[0]
+                forged_run = replace(
+                    run,
+                    position_count=run.position_count + 1,
+                    transition_count=run.transition_count + 1,
+                )
+                forged_player = replace(
+                    plan.players[0],
+                    run_audits=(forged_run, *plan.players[0].run_audits[1:]),
+                )
+                forged_plan = replace(plan, players=(forged_player,))
+                with patch.object(
+                    work,
+                    "validate_cohort_performance_production_slice_result",
+                    return_value=result,
+                ):
+                    with self.assertRaises(work.CohortAnalysisWorkPlanError):
+                        forged_plan.to_mapping()
 
     def test_derived_state_drift_makes_old_public_plan_stale(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

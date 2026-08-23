@@ -19,9 +19,9 @@ from probability_lab.candidate_expansion_source_binding import (
 from probability_lab.canonical import semantic_id
 from probability_lab.cohort import CohortManifest
 from probability_lab.cohort_candidate_expansion_source_binding import (
-    _capture_built_cohort_candidate_expansion_source_binding_witnesses,
-    _consume_fresh_cohort_source_binding,
-    build_cohort_candidate_expansion_source_binding,
+    _build_cohort_candidate_expansion_source_binding_plan,
+    _capture_built_cohort_candidate_expansion_source_binding_plan_witnesses,
+    _consume_fresh_cohort_source_binding_plan,
 )
 from probability_lab.cohort_expanded_sources import (
     ExpandedCohortAnalysisReadiness,
@@ -522,14 +522,16 @@ def _build_source_contract_from_frozen_inputs(
     if not isinstance(binding_policy, CandidateExpansionSourceBindingPolicy):
         raise CohortPerformanceProductionSliceError("binding policy is not typed")
     try:
-        with _capture_built_cohort_candidate_expansion_source_binding_witnesses():
-            binding = build_cohort_candidate_expansion_source_binding(
+        with _capture_built_cohort_candidate_expansion_source_binding_plan_witnesses():
+            binding_plan = _build_cohort_candidate_expansion_source_binding_plan(
                 base_manifest,
                 binding_policy=binding_policy,
                 operator_store_bindings=operator_store_bindings,
-                write_output=False,
             )
-            fresh_plan = _consume_fresh_cohort_source_binding(binding)
+            fresh_plan = _consume_fresh_cohort_source_binding_plan(
+                base_manifest,
+                binding_plan,
+            )
             source_contract = (
                 _build_expanded_cohort_source_contract_from_validated_binding(
                     base_manifest,
@@ -538,7 +540,7 @@ def _build_source_contract_from_frozen_inputs(
                 if fresh_plan is not None
                 else build_expanded_cohort_source_contract(
                     base_manifest,
-                    binding.binding_result.plan,
+                    binding_plan,
                 )
             )
     except (DomainValidationError, ValueError, TypeError) as exc:

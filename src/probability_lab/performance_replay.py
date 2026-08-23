@@ -56,9 +56,12 @@ from probability_lab.performance import (
     PerformanceSourceSelector,
     PlayerGamePerformance,
     ValidatedPerformanceGame,
+    ValidatedPerformanceSourceBundle,
+    _PerformanceSourceGeneration,
+    _performance_source_generation,
+    _read_validated_performance_source_bundle_with_inventory_receipt,
     derive_performance_game,
     performance_game_fingerprint,
-    read_validated_performance_source_bundle,
     _pgn_headers,
     _start_time,
     _trusted_bundle,
@@ -1703,6 +1706,113 @@ def _verify_strict_source_slice(
         raise PerformanceReplayError("run games are not the exact pending source slice")
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedV2SourceReplay:
+    """One exact source replay reusable only inside one public reader call."""
+
+    source: ValidatedPerformanceSourceBundle
+    json_content_hash: str
+    pgn_content_hash: str
+    generation: _PerformanceSourceGeneration
+
+
+def _v2_source_cache_key(run: sqlite3.Row) -> tuple[str, ...]:
+    return tuple(
+        str(run[field])
+        for field in (
+            "username",
+            "bundle_id",
+            "json_acquisition_id",
+            "pgn_acquisition_id",
+            "json_parser_version",
+            "pgn_parser_version",
+            "trust_contract_version",
+        )
+    )
+
+
+def _read_v2_source_for_cache(
+    database_path: Path,
+    run: sqlite3.Row,
+) -> _CachedV2SourceReplay:
+    """Perform one complete source replay, then bind all retained files."""
+
+    try:
+        source, inventory_receipt = (
+            _read_validated_performance_source_bundle_with_inventory_receipt(
+                database_path,
+                username=str(run["username"]),
+                acquisition_id=None,
+                source_selector=PerformanceSourceSelector(
+                    bundle_id=str(run["bundle_id"])
+                ),
+            )
+        )
+        generation = _performance_source_generation(
+            database_path,
+            json_content_hash=inventory_receipt.json_content_hash,
+            pgn_content_hash=inventory_receipt.pgn_content_hash,
+        )
+    except Exception as exc:
+        raise PerformanceReplayError(
+            "v2 performance source bundle failed complete replay"
+        ) from exc
+    if (
+        source.username,
+        source.bundle_id,
+        source.json_acquisition_id,
+        source.pgn_acquisition_id,
+        source.contract.json_parser_version,
+        source.contract.pgn_parser_version,
+        source.contract.trust_contract_version,
+        inventory_receipt.username,
+        inventory_receipt.bundle_id,
+        inventory_receipt.json_acquisition_id,
+        inventory_receipt.pgn_acquisition_id,
+    ) != (
+        str(run["username"]),
+        str(run["bundle_id"]),
+        str(run["json_acquisition_id"]),
+        str(run["pgn_acquisition_id"]),
+        str(run["json_parser_version"]),
+        str(run["pgn_parser_version"]),
+        str(run["trust_contract_version"]),
+        str(run["username"]),
+        str(run["bundle_id"]),
+        str(run["json_acquisition_id"]),
+        str(run["pgn_acquisition_id"]),
+    ):
+        raise PerformanceReplayError(
+            "v2 run source lineage differs from complete source replay"
+        )
+    return _CachedV2SourceReplay(
+        source=source,
+        json_content_hash=inventory_receipt.json_content_hash,
+        pgn_content_hash=inventory_receipt.pgn_content_hash,
+        generation=generation,
+    )
+
+
+def _require_cached_v2_source_current(
+    database_path: Path,
+    cached: _CachedV2SourceReplay,
+) -> None:
+    try:
+        current = _performance_source_generation(
+            database_path,
+            json_content_hash=cached.json_content_hash,
+            pgn_content_hash=cached.pgn_content_hash,
+        )
+    except Exception as exc:
+        raise PerformanceReplayError(
+            "v2 cached source generation is unavailable"
+        ) from exc
+    if current != cached.generation:
+        raise PerformanceReplayError(
+            "v2 cached source generation changed during replay"
+        )
+
+
 def _verify_v2_source_slice(
     connection: sqlite3.Connection,
     database_path: Path,
@@ -1710,15 +1820,12 @@ def _verify_v2_source_slice(
     run: sqlite3.Row,
     engine: PerformanceEngineContract,
     analyses: tuple[PerformanceGameAnalysis, ...],
+    source: ValidatedPerformanceSourceBundle,
 ) -> PerformanceSourcePersistenceReceipt:
-    """Replay one v2 source receipt and exact pending window without an engine."""
+    """Verify one v2 run against a same-call complete source replay."""
 
     try:
-        source = read_validated_performance_source_bundle(
-            database_path,
-            username=str(run["username"]),
-            bundle_id=str(run["bundle_id"]),
-        )
+        source.__post_init__()
         receipt = build_performance_source_persistence_receipt(source)
     except Exception as exc:
         raise PerformanceReplayError(
@@ -2316,6 +2423,10 @@ def read_persisted_performance_runs(
             completions_by_game = _group(completion_rows)
 
             output_by_run: dict[str, PersistedPerformanceRun] = {}
+            v2_source_cache: dict[
+                tuple[str, ...],
+                _CachedV2SourceReplay,
+            ] = {}
             for run_id, run in run_by_id.items():
                 engine = engines[str(run["config_id"])]
                 analyses: list[PerformanceGameAnalysis] = []
@@ -2396,12 +2507,26 @@ def read_persisted_performance_runs(
                     )
                 source_receipt = None
                 if performance_run_version(run_id) == 2:
+                    source_key = _v2_source_cache_key(run)
+                    cached_source = v2_source_cache.get(source_key)
+                    if cached_source is None:
+                        cached_source = _read_v2_source_for_cache(
+                            resolved_database_path,
+                            run,
+                        )
+                        v2_source_cache[source_key] = cached_source
+                    else:
+                        _require_cached_v2_source_current(
+                            resolved_database_path,
+                            cached_source,
+                        )
                     source_receipt = _verify_v2_source_slice(
                         connection,
                         resolved_database_path,
                         run=run,
                         engine=engine,
                         analyses=tuple(analyses),
+                        source=cached_source.source,
                     )
                 try:
                     reconstructed = PersistedPerformanceRun(
@@ -2433,9 +2558,19 @@ def read_persisted_performance_runs(
                     )
                 output_by_run[run_id] = reconstructed
 
-            if positions_by_game or transitions_by_game or summaries_by_game or completions_by_game:
+            if (
+                positions_by_game
+                or transitions_by_game
+                or summaries_by_game
+                or completions_by_game
+            ):
                 raise PerformanceReplayError(
                     "selected child rows reference an unselected performance game"
+                )
+            for cached_source in v2_source_cache.values():
+                _require_cached_v2_source_current(
+                    resolved_database_path,
+                    cached_source,
                 )
             connection.rollback()
     except (LedgerNotFoundError, PerformanceReplayError):

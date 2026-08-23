@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from probability_lab import performance_replay as replay_module
 from probability_lab.performance import (
     PerformanceTrustError,
     analyse_performance_games,
@@ -50,6 +51,87 @@ from test_performance_source_contracts import (
 
 
 class PerformancePersistenceV2Tests(unittest.TestCase):
+    def test_multi_run_reader_replays_one_exact_v2_source_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "source.sqlite3"
+            _, bundle_id = _create_legacy(path)
+            engine = _FakeEngine()
+            first = run_performance_source_batch(
+                path,
+                username=USERNAME,
+                bundle_id=bundle_id,
+                engine=engine,
+                clock=lambda: RETRIEVED,
+                game_offset=0,
+                max_games=1,
+            )
+            second = run_performance_source_batch(
+                path,
+                username=USERNAME,
+                bundle_id=bundle_id,
+                engine=engine,
+                clock=lambda: RETRIEVED,
+                game_offset=1,
+                max_games=1,
+            )
+            assert first.run_id is not None and second.run_id is not None
+            reader = (
+                replay_module._read_validated_performance_source_bundle_with_inventory_receipt
+            )
+            with patch.object(
+                replay_module,
+                "_read_validated_performance_source_bundle_with_inventory_receipt",
+                wraps=reader,
+            ) as source_replay:
+                runs = read_persisted_performance_runs(
+                    path,
+                    run_ids=(second.run_id, first.run_id),
+                )
+
+        self.assertEqual(1, source_replay.call_count)
+        self.assertEqual(
+            (second.run_id, first.run_id),
+            tuple(item.run_id for item in runs),
+        )
+
+    def test_multi_run_source_cache_rejects_generation_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "source.sqlite3"
+            _, bundle_id = _create_legacy(path)
+            engine = _FakeEngine()
+            first = run_performance_source_batch(
+                path,
+                username=USERNAME,
+                bundle_id=bundle_id,
+                engine=engine,
+                clock=lambda: RETRIEVED,
+                game_offset=0,
+                max_games=1,
+            )
+            second = run_performance_source_batch(
+                path,
+                username=USERNAME,
+                bundle_id=bundle_id,
+                engine=engine,
+                clock=lambda: RETRIEVED,
+                game_offset=1,
+                max_games=1,
+            )
+            assert first.run_id is not None and second.run_id is not None
+            with patch.object(
+                replay_module,
+                "_performance_source_generation",
+                side_effect=(("generation-a",), ("generation-b",)),
+            ):
+                with self.assertRaisesRegex(
+                    PerformanceReplayError,
+                    "cached source generation changed",
+                ):
+                    read_persisted_performance_runs(
+                        path,
+                        run_ids=(first.run_id, second.run_id),
+                    )
+
     def test_policy_and_receipt_are_content_addressed_and_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "source.sqlite3"
@@ -446,7 +528,7 @@ class PerformancePersistenceV2Tests(unittest.TestCase):
                 connection.commit()
             with patch(
                 "probability_lab.performance_replay."
-                "read_validated_performance_source_bundle",
+                "_read_validated_performance_source_bundle_with_inventory_receipt",
                 side_effect=AssertionError("source replay must not run"),
             ):
                 with self.assertRaisesRegex(PerformanceReplayError, "cell-size"):

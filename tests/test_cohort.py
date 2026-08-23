@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import probability_lab.cohort as cohort_module
+import probability_lab.cohort_performance_routing as routing_module
 from probability_lab.cohort import (
     CohortAnalysis,
     CohortEngine,
@@ -293,18 +294,20 @@ class CohortTests(unittest.TestCase):
             store = root / "source.sqlite3"
             _create_source_store(store)
             manifest = _manifest(root, store, batch_games=1)
-            original = cohort_module.read_validated_performance_source_bundle
+            original = (
+                routing_module._read_validated_performance_source_bundle_with_inventory_receipt
+            )
             with patch.object(
-                cohort_module,
-                "read_validated_performance_source_bundle",
+                routing_module,
+                "_read_validated_performance_source_bundle_with_inventory_receipt",
                 wraps=original,
             ) as reader:
                 plan = build_cohort_plan(manifest)
 
         self.assertEqual(2, len(plan.players[0].windows))
-        # One replay decides whether v2 routing is required; one materializes
-        # the clean legacy source. Window packing never reparses the month.
-        self.assertEqual(2, reader.call_count)
+        # One routed replay both selects the persistence contract and
+        # materializes the source. Window packing never reparses the month.
+        self.assertEqual(1, reader.call_count)
 
     def test_greedy_window_packing_is_deterministic(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -319,17 +322,23 @@ class CohortTests(unittest.TestCase):
                 )
                 for index in range(101)
             )
-            with patch(
-                "probability_lab.cohort._require_source_inventory",
-                return_value=object(),
-            ), patch(
-                "probability_lab.cohort._read_source_games", return_value=games
-            ):
-                first = build_cohort_plan(manifest)
-                second = build_cohort_plan(manifest)
+            player = manifest.players[0]
+            source = player.sources[0]
+            first = cohort_module._pack_source_windows(
+                player,
+                source,
+                games,
+                batch_games=manifest.analysis.batch_games,
+            )
+            second = cohort_module._pack_source_windows(
+                player,
+                source,
+                games,
+                batch_games=manifest.analysis.batch_games,
+            )
 
             self.assertEqual(first, second)
-            windows = first.players[0].windows
+            windows = first
             self.assertEqual((98, 3), tuple(item.max_games for item in windows))
             self.assertEqual((4_998, 153), tuple(item.requested_positions for item in windows))
 

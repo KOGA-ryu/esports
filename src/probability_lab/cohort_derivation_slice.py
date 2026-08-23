@@ -26,6 +26,7 @@ from probability_lab.cohort_analysis_work_plan import (
     DEFAULT_COHORT_ANALYSIS_WORK_POLICY,
     CohortAnalysisWorkPlan,
     CohortAnalysisWorkPolicy,
+    CohortDerivationRunAudit,
     CohortPlayerAnalysisWork,
     _build_cohort_analysis_work_plan_from_validated_production,
     build_cohort_analysis_work_plan_from_frozen_inputs,
@@ -39,20 +40,25 @@ from probability_lab.cohort_performance_slices import (
 from probability_lab.domain import DomainValidationError
 from probability_lab.move_vocabulary import DEFAULT_MOVE_VOCABULARY
 from probability_lab.opening_classification import load_bundled_lichess_openings
+from probability_lab.performance import MAX_PERFORMANCE_BATCH_GAMES
 from probability_lab.performance_replay import (
+    MAX_REPLAY_GAMES,
     MAX_REPLAY_POSITIONS,
-    MAX_REPLAY_TRANSITIONS,
+    MAX_REPLAY_RUN_IDS,
     PerformanceReplayBounds,
 )
 
 
 COHORT_DERIVATION_SLICE_POLICY_VERSION: Final = (
-    "chess-cohort-derivation-slice-policy-v1"
+    "chess-cohort-derivation-slice-policy-v2"
 )
 COHORT_DERIVATION_SLICE_PLAN_VERSION: Final = (
-    "chess-cohort-derivation-slice-plan-v1"
+    "chess-cohort-derivation-slice-plan-v2"
 )
 MAX_COHORT_DERIVATION_SLICE_BYTES: Final = 2 * 1024 * 1024
+DEFAULT_MAX_DERIVATION_RUNS_PER_SLICE: Final = 4
+DEFAULT_MAX_DERIVATION_GAMES_PER_SLICE: Final = MAX_PERFORMANCE_BATCH_GAMES * 2
+DEFAULT_MAX_DERIVATION_POSITIONS_PER_SLICE: Final = 20_000
 
 
 class CohortDerivationSliceError(DomainValidationError):
@@ -79,11 +85,28 @@ def _canonical_ids(value: object, name: str, *, maximum: int) -> tuple[str, ...]
     return rows
 
 
+def _ordered_unique_ids(
+    value: object,
+    name: str,
+    *,
+    maximum: int,
+) -> tuple[str, ...]:
+    if type(value) is not tuple or len(value) > maximum:
+        raise CohortDerivationSliceError(f"{name} exceeds its bound")
+    rows = tuple(_text(item, f"{name} item") for item in value)
+    if len(rows) != len(set(rows)):
+        raise CohortDerivationSliceError(f"{name} contains duplicates")
+    return rows
+
+
 @dataclass(frozen=True, slots=True)
 class CohortDerivationSlicePolicy:
-    """Exact optional selector for one already-ranked derivation player unit."""
+    """Exact selector and whole-run execution bounds for one ranked player."""
 
     exact_username: str | None = None
+    max_runs_per_invocation: int = DEFAULT_MAX_DERIVATION_RUNS_PER_SLICE
+    max_games_per_invocation: int = DEFAULT_MAX_DERIVATION_GAMES_PER_SLICE
+    max_positions_per_invocation: int = DEFAULT_MAX_DERIVATION_POSITIONS_PER_SLICE
     max_plan_bytes: int = MAX_COHORT_DERIVATION_SLICE_BYTES
     contract_version: str = COHORT_DERIVATION_SLICE_POLICY_VERSION
 
@@ -98,6 +121,25 @@ class CohortDerivationSlicePolicy:
             raise CohortDerivationSliceError(
                 "exact derivation username is not canonical"
             )
+        for value, name, maximum in (
+            (
+                self.max_runs_per_invocation,
+                "derivation run cap",
+                MAX_REPLAY_RUN_IDS,
+            ),
+            (
+                self.max_games_per_invocation,
+                "derivation game cap",
+                MAX_REPLAY_GAMES,
+            ),
+            (
+                self.max_positions_per_invocation,
+                "derivation position cap",
+                MAX_REPLAY_POSITIONS,
+            ),
+        ):
+            if type(value) is not int or not 1 <= value <= maximum:
+                raise CohortDerivationSliceError(f"{name} is invalid")
         if (
             type(self.max_plan_bytes) is not int
             or not 64 * 1024
@@ -112,9 +154,15 @@ class CohortDerivationSlicePolicy:
         return {
             "automatic_execution": False,
             "contract_version": self.contract_version,
+            "execution_unit": "bounded-prefix-of-whole-persisted-runs-v1",
             "exact_username": self.exact_username,
+            "max_games_per_invocation": self.max_games_per_invocation,
             "max_plan_bytes": self.max_plan_bytes,
-            "selection_order": "existing-work-plan-selection-rank-v1",
+            "max_positions_per_invocation": self.max_positions_per_invocation,
+            "max_runs_per_invocation": self.max_runs_per_invocation,
+            "selection_order": (
+                "existing-player-rank-then-bundle-offset-run-id-v2"
+            ),
             "unit_count": 1,
         }
 
@@ -194,13 +242,74 @@ def _choose_player(
     return matching[0]
 
 
-def _required_run_ids(player: CohortPlayerAnalysisWork) -> tuple[str, ...]:
+def _required_run_audits(
+    player: CohortPlayerAnalysisWork,
+) -> tuple[CohortDerivationRunAudit, ...]:
     return tuple(
         sorted(
-            item.run_id
-            for item in player.run_audits
-            if item.status == "derivation-required"
+            (
+                item
+                for item in player.run_audits
+                if item.status == "derivation-required"
+            ),
+            key=lambda item: (
+                item.bundle_id,
+                item.requested_game_offset,
+                item.run_id,
+            ),
         )
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _DerivationRunPrefix:
+    run_ids: tuple[str, ...]
+    game_ids: tuple[str, ...]
+    position_count: int
+    transition_count: int
+    remaining_run_count: int
+    remaining_game_count: int
+
+
+def _bounded_run_prefix(
+    player: CohortPlayerAnalysisWork,
+    policy: CohortDerivationSlicePolicy,
+) -> _DerivationRunPrefix:
+    required = _required_run_audits(player)
+    selected: list[CohortDerivationRunAudit] = []
+    game_count = 0
+    position_count = 0
+    for audit in required:
+        next_game_count = game_count + len(audit.source_game_ids)
+        next_position_count = position_count + audit.position_count
+        if (
+            len(selected) + 1 > policy.max_runs_per_invocation
+            or next_game_count > policy.max_games_per_invocation
+            or next_position_count > policy.max_positions_per_invocation
+        ):
+            break
+        selected.append(audit)
+        game_count = next_game_count
+        position_count = next_position_count
+    if required and not selected:
+        first = required[0]
+        raise CohortDerivationSliceError(
+            "first required whole run exceeds derivation slice policy bounds: "
+            f"games={len(first.source_game_ids)}, "
+            f"positions={first.position_count}"
+        )
+    selected_ids = {item.run_id for item in selected}
+    selected_games = tuple(
+        sorted(game_id for item in selected for game_id in item.source_game_ids)
+    )
+    remaining = tuple(item for item in required if item.run_id not in selected_ids)
+    return _DerivationRunPrefix(
+        run_ids=tuple(item.run_id for item in selected),
+        game_ids=selected_games,
+        position_count=sum(item.position_count for item in selected),
+        transition_count=sum(item.transition_count for item in selected),
+        remaining_run_count=len(remaining),
+        remaining_game_count=sum(len(item.source_game_ids) for item in remaining),
     )
 
 
@@ -215,6 +324,10 @@ class CohortDerivationSlicePlan:
     selected_player_work_id: str | None
     selected_run_ids: tuple[str, ...]
     selected_game_ids: tuple[str, ...]
+    selected_position_count: int
+    selected_transition_count: int
+    remaining_run_count: int
+    remaining_game_count: int
     contract_version: str = COHORT_DERIVATION_SLICE_PLAN_VERSION
 
     def __post_init__(self) -> None:
@@ -235,12 +348,40 @@ class CohortDerivationSlicePlan:
         self.policy.__post_init__()
         if self.status not in {"no-selected-derivation", "selected-derivation"}:
             raise CohortDerivationSliceError("derivation slice status is unsupported")
-        _canonical_ids(self.selected_run_ids, "selected derivation run IDs", maximum=64)
+        _ordered_unique_ids(
+            self.selected_run_ids,
+            "selected derivation run IDs",
+            maximum=self.policy.max_runs_per_invocation,
+        )
         _canonical_ids(
             self.selected_game_ids,
             "selected derivation game IDs",
-            maximum=self.work_plan.policy.max_derivation_games_per_unit,
+            maximum=self.policy.max_games_per_invocation,
         )
+        for value, name, maximum in (
+            (
+                self.selected_position_count,
+                "selected derivation position count",
+                self.policy.max_positions_per_invocation,
+            ),
+            (
+                self.selected_transition_count,
+                "selected derivation transition count",
+                self.policy.max_positions_per_invocation,
+            ),
+            (
+                self.remaining_run_count,
+                "remaining derivation run count",
+                MAX_REPLAY_RUN_IDS,
+            ),
+            (
+                self.remaining_game_count,
+                "remaining derivation game count",
+                self.work_plan.policy.max_derivation_games_per_unit,
+            ),
+        ):
+            if type(value) is not int or not 0 <= value <= maximum:
+                raise CohortDerivationSliceError(f"{name} is invalid")
         selected = _choose_player(self.work_plan, self.policy)
         if selected is None:
             if (
@@ -249,17 +390,26 @@ class CohortDerivationSlicePlan:
                 or self.selected_player_work_id is not None
                 or self.selected_run_ids
                 or self.selected_game_ids
+                or self.selected_position_count
+                or self.selected_transition_count
+                or self.remaining_run_count
+                or self.remaining_game_count
             ):
                 raise CohortDerivationSliceError(
                     "empty derivation slice claims selected work"
                 )
             return
+        prefix = _bounded_run_prefix(selected, self.policy)
         if (
             self.status != "selected-derivation"
             or self.selected_username != selected.username
             or self.selected_player_work_id != _player_work_id(selected)
-            or self.selected_run_ids != _required_run_ids(selected)
-            or self.selected_game_ids != selected.derivation_work_game_ids
+            or self.selected_run_ids != prefix.run_ids
+            or self.selected_game_ids != prefix.game_ids
+            or self.selected_position_count != prefix.position_count
+            or self.selected_transition_count != prefix.transition_count
+            or self.remaining_run_count != prefix.remaining_run_count
+            or self.remaining_game_count != prefix.remaining_game_count
             or not self.selected_run_ids
             or not self.selected_game_ids
         ):
@@ -268,6 +418,29 @@ class CohortDerivationSlicePlan:
             )
 
     def _content_mapping(self) -> dict[str, object]:
+        run_mappings: list[dict[str, object]] = []
+        if self.selected_username is not None:
+            player = next(
+                item
+                for item in self.work_plan.players
+                if item.username == self.selected_username
+            )
+            by_run_id = {item.run_id: item for item in player.run_audits}
+            run_mappings = [
+                {
+                    "bundle_id": by_run_id[run_id].bundle_id,
+                    "game_count": len(by_run_id[run_id].source_game_ids),
+                    "game_ids": list(by_run_id[run_id].source_game_ids),
+                    "position_count": by_run_id[run_id].position_count,
+                    "requested_game_offset": (
+                        by_run_id[run_id].requested_game_offset
+                    ),
+                    "requested_max_games": by_run_id[run_id].requested_max_games,
+                    "run_id": run_id,
+                    "transition_count": by_run_id[run_id].transition_count,
+                }
+                for run_id in self.selected_run_ids
+            ]
         return {
             "contract_version": self.contract_version,
             "policy": self.policy.to_mapping(),
@@ -275,10 +448,16 @@ class CohortDerivationSlicePlan:
                 "game_count": len(self.selected_game_ids),
                 "game_ids": list(self.selected_game_ids),
                 "player_work_id": self.selected_player_work_id,
+                "position_count": self.selected_position_count,
+                "remaining_game_count": self.remaining_game_count,
+                "remaining_run_count": self.remaining_run_count,
                 "run_count": len(self.selected_run_ids),
                 "run_ids": list(self.selected_run_ids),
+                "runs": run_mappings,
                 "status": self.status,
+                "transition_count": self.selected_transition_count,
                 "username": self.selected_username,
+                "whole_run_prefix": True,
             },
             "source_work_plan_id": self.work_plan._unchecked_plan_id,
         }
@@ -319,6 +498,11 @@ def _build_cohort_derivation_slice_plan_from_validated_work_plan(
     work_plan.__post_init__()
     policy.__post_init__()
     selected = _choose_player(work_plan, policy)
+    prefix = (
+        _DerivationRunPrefix((), (), 0, 0, 0, 0)
+        if selected is None
+        else _bounded_run_prefix(selected, policy)
+    )
     plan = CohortDerivationSlicePlan(
         work_plan=work_plan,
         policy=policy,
@@ -331,10 +515,12 @@ def _build_cohort_derivation_slice_plan_from_validated_work_plan(
         selected_player_work_id=(
             None if selected is None else _player_work_id(selected)
         ),
-        selected_run_ids=() if selected is None else _required_run_ids(selected),
-        selected_game_ids=(
-            () if selected is None else selected.derivation_work_game_ids
-        ),
+        selected_run_ids=prefix.run_ids,
+        selected_game_ids=prefix.game_ids,
+        selected_position_count=prefix.position_count,
+        selected_transition_count=prefix.transition_count,
+        remaining_run_count=prefix.remaining_run_count,
+        remaining_game_count=prefix.remaining_game_count,
     )
     raw = (canonical_json(plan._unchecked_mapping()) + "\n").encode("utf-8")
     if len(raw) > policy.max_plan_bytes:
@@ -492,10 +678,11 @@ def _assert_pipeline_result(
         for item in plan.work_plan.players
         if item.username == plan.selected_username
     )
+    selected_run_ids = set(plan.selected_run_ids)
     expected = {
         (audit.run_id, game_id)
         for audit in selected.run_audits
-        if audit.status == "derivation-required"
+        if audit.run_id in selected_run_ids
         for game_id in audit.source_game_ids
     }
     observed = {(item.source_run_id, item.source_game_id) for item in outcome.games}
@@ -503,6 +690,24 @@ def _assert_pipeline_result(
         raise CohortDerivationSliceError(
             "derivation pipeline games differ from selected run coverage"
         )
+
+
+def _pipeline_failure_diagnostics(outcome: AnalysisPipelineResult) -> str:
+    failures = sorted(
+        (
+            item.source_run_id,
+            item.source_game_id,
+            layer.layer,
+        )
+        for item in outcome.games
+        for layer in (item.move_vocabulary, item.chess_classification)
+        if layer.status == "error"
+    )
+    shown = failures[:8]
+    detail = ", ".join("/".join(item) for item in shown)
+    if len(failures) > len(shown):
+        detail += f", plus {len(failures) - len(shown)} more"
+    return detail or "unidentified-layer"
 
 
 def _assert_final_work_plan(
@@ -529,6 +734,10 @@ def _assert_final_work_plan(
             )
     prior = before_by_name[target]
     current = after_by_name[target]
+    selected_game_ids = set(plan.selected_game_ids)
+    selected_run_ids = set(plan.selected_run_ids)
+    prior_audits = {item.run_id: item for item in prior.run_audits}
+    current_audits = {item.run_id: item for item in current.run_audits}
     if (
         current.source_plan_ids != prior.source_plan_ids
         or current.selected_game_ids != prior.selected_game_ids
@@ -537,18 +746,43 @@ def _assert_final_work_plan(
         or current.performance_pending_game_ids != prior.performance_pending_game_ids
         or current.provenance_deferred_game_ids
         != prior.provenance_deferred_game_ids
-        or current.missing_move_game_ids
-        or current.missing_classification_game_ids
-        or current.derivation_work_game_ids
+        or set(current.missing_move_game_ids)
+        != set(prior.missing_move_game_ids) - selected_game_ids
+        or set(current.missing_classification_game_ids)
+        != set(prior.missing_classification_game_ids) - selected_game_ids
+        or set(current.derivation_work_game_ids)
+        != set(prior.derivation_work_game_ids) - selected_game_ids
         or set(current.validated_derived_game_ids)
-        != set(prior.validated_derived_game_ids) | set(prior.derivation_work_game_ids)
-        or tuple(item.run_id for item in current.run_audits)
-        != tuple(item.run_id for item in prior.run_audits)
-        or any(item.status != "validated-derived" for item in current.run_audits)
+        != set(prior.validated_derived_game_ids) | selected_game_ids
+        or set(current_audits) != set(prior_audits)
     ):
         raise CohortDerivationSliceError(
-            "derivation target did not become fully source-validated"
+            "derivation target coverage differs from the exact selected prefix"
         )
+    for run_id in sorted(prior_audits):
+        old = prior_audits[run_id]
+        new = current_audits[run_id]
+        if run_id not in selected_run_ids:
+            if new._mapping() != old._mapping():
+                raise CohortDerivationSliceError(
+                    "derivation changed an unselected target run"
+                )
+            continue
+        if (
+            new.run_id != old.run_id
+            or new.bundle_id != old.bundle_id
+            or new.source_game_ids != old.source_game_ids
+            or new.requested_game_offset != old.requested_game_offset
+            or new.requested_max_games != old.requested_max_games
+            or new.position_count != old.position_count
+            or new.transition_count != old.transition_count
+            or new.status != "validated-derived"
+            or new.missing_move_game_ids
+            or new.missing_classification_game_ids
+        ):
+            raise CohortDerivationSliceError(
+                "selected derivation run did not become fully source-validated"
+            )
 
 
 def _execute_validated_cohort_derivation_slice(
@@ -604,9 +838,9 @@ def _execute_validated_cohort_derivation_slice(
             move_vocabulary=move_vocabulary,
             clock=clock,
             replay_bounds=PerformanceReplayBounds(
-                max_games=max(1, len(plan.selected_game_ids)),
-                max_positions=MAX_REPLAY_POSITIONS,
-                max_transitions=MAX_REPLAY_TRANSITIONS,
+                max_games=len(plan.selected_game_ids),
+                max_positions=plan.selected_position_count,
+                max_transitions=plan.selected_transition_count,
             ),
         )
     except Exception as exc:
@@ -654,6 +888,11 @@ def _execute_validated_cohort_derivation_slice(
             "derivation operation produced no result"
         )
     _assert_pipeline_result(outcome, plan)
+    if outcome.error_games:
+        raise CohortDerivationSliceError(
+            "derivation slice made partial progress; failed layers: "
+            f"{_pipeline_failure_diagnostics(outcome)}; rebuild current work state"
+        )
 
     try:
         final_work_plan = _build_cohort_analysis_work_plan_from_validated_production(
@@ -664,10 +903,6 @@ def _execute_validated_cohort_derivation_slice(
         raise CohortDerivationSliceError(
             "derivation final work replay failed"
         ) from exc
-    if outcome.error_games:
-        raise CohortDerivationSliceError(
-            "derivation slice made partial progress; rebuild current work state"
-        )
     _assert_final_work_plan(work_plan, final_work_plan, plan)
     return final_work_plan
 
@@ -708,12 +943,20 @@ def _run_cohort_derivation_slice_mapping_from_frozen_inputs(
     clone_root: Path,
     *,
     exact_username: str | None = None,
+    max_runs_per_invocation: int = DEFAULT_MAX_DERIVATION_RUNS_PER_SLICE,
+    max_games_per_invocation: int = DEFAULT_MAX_DERIVATION_GAMES_PER_SLICE,
+    max_positions_per_invocation: int = DEFAULT_MAX_DERIVATION_POSITIONS_PER_SLICE,
     allow_derived_writes: bool = False,
     work_policy: CohortAnalysisWorkPolicy = DEFAULT_COHORT_ANALYSIS_WORK_POLICY,
 ) -> Mapping[str, object]:
     """Private same-call CLI orchestration without duplicate public replay."""
 
-    policy = CohortDerivationSlicePolicy(exact_username=exact_username)
+    policy = CohortDerivationSlicePolicy(
+        exact_username=exact_username,
+        max_runs_per_invocation=max_runs_per_invocation,
+        max_games_per_invocation=max_games_per_invocation,
+        max_positions_per_invocation=max_positions_per_invocation,
+    )
     work_plan = build_cohort_analysis_work_plan_from_frozen_inputs(
         base_manifest,
         binding_policy,
@@ -745,7 +988,11 @@ def _run_cohort_derivation_slice_mapping_from_frozen_inputs(
         ),
         "requested_selection": {
             "game_count": len(slice_plan.selected_game_ids),
+            "position_count": slice_plan.selected_position_count,
+            "remaining_game_count": slice_plan.remaining_game_count,
+            "remaining_run_count": slice_plan.remaining_run_count,
             "run_count": len(slice_plan.selected_run_ids),
+            "transition_count": slice_plan.selected_transition_count,
             "username": slice_plan.selected_username,
         },
         "write_permission_requested": True,
@@ -755,6 +1002,9 @@ def _run_cohort_derivation_slice_mapping_from_frozen_inputs(
 __all__ = [
     "COHORT_DERIVATION_SLICE_PLAN_VERSION",
     "COHORT_DERIVATION_SLICE_POLICY_VERSION",
+    "DEFAULT_MAX_DERIVATION_GAMES_PER_SLICE",
+    "DEFAULT_MAX_DERIVATION_POSITIONS_PER_SLICE",
+    "DEFAULT_MAX_DERIVATION_RUNS_PER_SLICE",
     "DEFAULT_COHORT_DERIVATION_SLICE_POLICY",
     "CohortDerivationPermissions",
     "CohortDerivationSliceError",

@@ -1,6 +1,6 @@
 # Derivation-first cohort analysis work plan
 
-`chess-cohort-analysis-work-plan-v1` is the read-only control-plane boundary
+`chess-cohort-analysis-work-plan-v2` is the read-only control-plane boundary
 between the current expanded analysis copies and any separately authorized
 execution. It answers one operational question: which already-persisted runs
 should receive deterministic move/opening derivation before another expensive
@@ -31,6 +31,13 @@ missing move or classification rows, the plan retains every game in that run as
 the idempotent work unit. This matches `run_analysis_pipeline`, avoids inventing
 a partial-run executor, and keeps actual missing-row categories separate from
 the larger work unit.
+
+Each retained run audit also carries its source bundle, source-bound requested
+game offset, requested maximum, exact game count, position count, and
+transition count. Those facts are obtained during the same typed persisted-run
+replay already needed to authenticate derivation coverage. The later slice
+planner therefore does not perform a redundant second full position replay
+merely to size work.
 
 Fully row-present runs are not accepted by row count. They must pass the
 existing descriptive typed replay across persisted performance, move evidence,

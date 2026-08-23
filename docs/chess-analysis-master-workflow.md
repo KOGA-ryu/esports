@@ -261,7 +261,7 @@ readiness, or effective sample size. See
 ## P9b: derivation-first master work planning
 
 After each bounded performance slice, rebuild the read-only
-`chess-cohort-analysis-work-plan-v1` boundary. It audits the analysis copies,
+`chess-cohort-analysis-work-plan-v2` boundary. It audits the analysis copies,
 conserves every selected player-game entry across performance-pending,
 validated-derived, whole-run derivation, and provenance-deferred states, then
 ranks the cheap deterministic derivation units before any further engine
@@ -275,14 +275,17 @@ execute either lane. Feed exact run IDs or window IDs into their existing,
 separately permissioned commands, then discard the stale plan and replay this
 gate. See [`cohort-analysis-work-plan.md`](cohort-analysis-work-plan.md).
 
-## P9c: one-player deterministic derivation slices
+## P9c: bounded whole-run deterministic derivation slices
 
-Execute at most one already-selected derivation player unit through
-`chess-cohort-derivation-slice-plan-v1`. Dry run is the default; a separate
+Execute a content-addressed prefix of whole persisted runs from at most one
+already-selected derivation player unit through
+`chess-cohort-derivation-slice-plan-v2`. The default is at most four runs, 200
+games, and 20,000 positions. Dry run is the default; a separate
 `allow_derived_writes` permission is required to append move-vocabulary and
 opening-classification evidence to that player's analysis clone. The executor
 rechecks every origin and workspace binding, forbids changes outside the target
-clone, and returns only a freshly replayed current master work plan.
+clone, proves selected runs became validated while unselected runs stayed
+exact, and returns only a freshly replayed current master work plan.
 
 The slice cannot start Stockfish, acquire sources, publish an output artifact,
 or unlock model work. A partial layer result may have made valid append-only

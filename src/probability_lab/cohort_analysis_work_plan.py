@@ -14,6 +14,7 @@ import re
 from typing import Final, Mapping
 
 from probability_lab import cohort_performance_production as production_module
+from probability_lab import cohort_performance_routing as routing_module
 from probability_lab.canonical import canonical_json, semantic_id
 from probability_lab.candidate_expansion_source_binding import (
     CandidateExpansionSourceBindingPolicy,
@@ -50,6 +51,10 @@ from probability_lab.descriptive_analysis import (
     build_descriptive_report,
 )
 from probability_lab.domain import DomainValidationError
+from probability_lab.performance import (
+    MAX_PERFORMANCE_BATCH_GAMES,
+    MAX_PERFORMANCE_GAME_OFFSET,
+)
 from probability_lab.performance_replay import (
     MAX_REPLAY_GAMES,
     MAX_REPLAY_POSITIONS,
@@ -67,7 +72,7 @@ from probability_lab.performance_run_contracts import (
 COHORT_ANALYSIS_WORK_POLICY_VERSION: Final = (
     "chess-cohort-analysis-work-policy-v1"
 )
-COHORT_ANALYSIS_WORK_PLAN_VERSION: Final = "chess-cohort-analysis-work-plan-v1"
+COHORT_ANALYSIS_WORK_PLAN_VERSION: Final = "chess-cohort-analysis-work-plan-v2"
 MAX_DERIVATION_PLAYER_UNITS: Final = MAX_COHORT_PLAYERS
 MAX_DERIVATION_GAMES_PER_UNIT: Final = MAX_REPLAY_GAMES
 MAX_COHORT_ANALYSIS_WORK_PLAN_BYTES: Final = 8 * 1024 * 1024
@@ -208,15 +213,21 @@ class CohortDerivationRunAudit:
     """Exact persisted run coverage and its deterministic derivation state."""
 
     run_id: str
+    bundle_id: str
     source_game_ids: tuple[str, ...]
     missing_move_game_ids: tuple[str, ...]
     missing_classification_game_ids: tuple[str, ...]
     status: str
+    requested_game_offset: int
+    requested_max_games: int
+    position_count: int
+    transition_count: int
 
     def __post_init__(self) -> None:
         _identity(self.run_id, "derivation run ID")
         if PERFORMANCE_RUN_ID_RE.fullmatch(self.run_id) is None:
             raise CohortAnalysisWorkPlanError("derivation run ID is unsupported")
+        _identity(self.bundle_id, "derivation run bundle ID")
         games = _canonical_ids(
             self.source_game_ids,
             "derivation run games",
@@ -224,6 +235,34 @@ class CohortDerivationRunAudit:
         )
         if not games:
             raise CohortAnalysisWorkPlanError("derivation run cannot be empty")
+        if (
+            type(self.requested_game_offset) is not int
+            or not 0
+            <= self.requested_game_offset
+            <= MAX_PERFORMANCE_GAME_OFFSET
+        ):
+            raise CohortAnalysisWorkPlanError(
+                "derivation run game offset is invalid"
+            )
+        if (
+            type(self.requested_max_games) is not int
+            or not len(games)
+            <= self.requested_max_games
+            <= MAX_PERFORMANCE_BATCH_GAMES
+        ):
+            raise CohortAnalysisWorkPlanError(
+                "derivation run requested game bound is invalid"
+            )
+        if (
+            type(self.position_count) is not int
+            or not len(games) <= self.position_count <= MAX_REPLAY_POSITIONS
+            or type(self.transition_count) is not int
+            or not len(games) <= self.transition_count <= MAX_REPLAY_TRANSITIONS
+            or self.position_count != self.transition_count + len(games)
+        ):
+            raise CohortAnalysisWorkPlanError(
+                "derivation run replay counts are invalid"
+            )
         missing_move = set(
             _canonical_ids(
                 self.missing_move_game_ids,
@@ -255,13 +294,19 @@ class CohortDerivationRunAudit:
     def _mapping(self) -> dict[str, object]:
         self.__post_init__()
         return {
+            "bundle_id": self.bundle_id,
+            "game_count": len(self.source_game_ids),
             "missing_classification_game_ids": list(
                 self.missing_classification_game_ids
             ),
             "missing_move_game_ids": list(self.missing_move_game_ids),
+            "position_count": self.position_count,
+            "requested_game_offset": self.requested_game_offset,
+            "requested_max_games": self.requested_max_games,
             "run_id": self.run_id,
             "source_game_ids": list(self.source_game_ids),
             "status": self.status,
+            "transition_count": self.transition_count,
         }
 
 
@@ -680,6 +725,7 @@ def _audit_analysis_player(
         run.run_id: tuple(sorted(item.game.source_game_id for item in run.games))
         for run in persisted
     }
+    persisted_by_run_id = {run.run_id: run for run in persisted}
     replayed_rows = tuple(
         game_id for run_id in sorted(run_game_ids) for game_id in run_game_ids[run_id]
     )
@@ -709,6 +755,7 @@ def _audit_analysis_player(
     audits: list[CohortDerivationRunAudit] = []
     fully_derived_run_ids: list[str] = []
     for run_id in run_ids:
+        persisted_run = persisted_by_run_id[run_id]
         games = set(run_game_ids[run_id])
         moves = set(move_by_run.get(run_id, ()))
         classifications = set(classification_by_run.get(run_id, ()))
@@ -728,10 +775,19 @@ def _audit_analysis_player(
         audits.append(
             CohortDerivationRunAudit(
                 run_id=run_id,
+                bundle_id=persisted_run.bundle_id,
                 source_game_ids=tuple(sorted(games)),
                 missing_move_game_ids=missing_move,
                 missing_classification_game_ids=missing_classification,
                 status=status,
+                requested_game_offset=persisted_run.requested_game_offset,
+                requested_max_games=persisted_run.requested_max_games,
+                position_count=sum(
+                    len(item.positions) for item in persisted_run.games
+                ),
+                transition_count=sum(
+                    len(item.transitions) for item in persisted_run.games
+                ),
             )
         )
     expected_validated = tuple(
@@ -1433,17 +1489,25 @@ def build_cohort_analysis_work_plan_from_frozen_inputs(
         raise CohortAnalysisWorkPlanError(
             "analysis work policy preflight failed"
         ) from exc
-    result = _fresh_production_result(
-        base_manifest,
-        binding_policy,
-        operator_store_bindings,
-        clone_root,
-        policy,
-    )
-    return _build_cohort_analysis_work_plan_from_validated_production(
-        result,
-        policy,
-    )
+    try:
+        with routing_module._reuse_validated_performance_source_replays():
+            result = _fresh_production_result(
+                base_manifest,
+                binding_policy,
+                operator_store_bindings,
+                clone_root,
+                policy,
+            )
+            return _build_cohort_analysis_work_plan_from_validated_production(
+                result,
+                policy,
+            )
+    except CohortAnalysisWorkPlanError:
+        raise
+    except (DomainValidationError, OSError, TypeError, ValueError) as exc:
+        raise CohortAnalysisWorkPlanError(
+            "analysis work scoped source replay failed"
+        ) from exc
 
 
 def _build_cohort_analysis_work_plan_mapping_from_frozen_inputs(

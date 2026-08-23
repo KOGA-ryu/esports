@@ -1016,22 +1016,28 @@ engine values, fitting, scoring, effective-sample-size claims, and holdout use
 remain outside the boundary. See
 [`docs/cohort-analysis-work-plan.md`](docs/cohort-analysis-work-plan.md).
 
-Execute one already-ranked deterministic derivation unit under a separate
-permission boundary:
+Execute a bounded whole-run prefix from one already-ranked deterministic
+derivation unit under a separate permission boundary:
 
 ```sh
 python -m probability_lab derive-chess-cohort-analysis-slice \
   --manifest /ABS/base-analysis-manifest.json \
   --binding-policy /ABS/exact-source-binding-policy.json \
   --store-bindings /ABS/private-store-bindings.json \
-  --clone-root /ABS/private-analysis-copy
+  --clone-root /ABS/private-analysis-copy \
+  --max-runs 4 \
+  --max-games 200 \
+  --max-positions 20000
 ```
 
 This is read-only unless `--allow-derived-writes` is present. With explicit
 permission it may append only move/classification evidence to the selected
-analysis clone, then returns a freshly replayed current work plan. It never
-starts Stockfish, touches an acquisition origin, publishes a result artifact,
-or advances to fitting/scoring. See
+analysis clone, then returns a freshly replayed current work plan. The caps are
+content-addressed, selection never splits a persisted run, and the default
+bounded prefix keeps large player units resumable without paying full replay
+overhead once per run. It never starts Stockfish,
+touches an acquisition origin, publishes a result artifact, or advances to
+fitting/scoring. See
 [`docs/cohort-derivation-slices.md`](docs/cohort-derivation-slices.md).
 
 ## Deliberate non-goals
