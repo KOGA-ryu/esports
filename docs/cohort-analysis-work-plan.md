@@ -107,11 +107,12 @@ python -m probability_lab plan-chess-cohort-analysis-work \
   --clone-root /ABS/private-analysis-copy
 ```
 
-There is no `--write`, `--run-engine`, or derivation permission. A later
-operator can feed one selected unit's exact run IDs to the existing
-`derive-chess-analysis` boundary, or an exact queued window ID to the existing
-cohort performance runner, only under that command's separate authority. After
-any execution, this plan is stale and must be rebuilt.
+There is no `--write`, `--run-engine`, or derivation permission. Feed one
+selected unit to the separately permissioned
+`derive-chess-cohort-analysis-slice` boundary, or an exact queued window ID to
+the cohort performance runner. After any execution, this plan is stale and
+must be rebuilt. See
+[`cohort-derivation-slices.md`](cohort-derivation-slices.md).
 
 No candidate inventory, feature row, coefficient, calibration artifact,
 probability, matchup score, source acquisition, or holdout result is created.

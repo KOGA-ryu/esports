@@ -275,6 +275,21 @@ execute either lane. Feed exact run IDs or window IDs into their existing,
 separately permissioned commands, then discard the stale plan and replay this
 gate. See [`cohort-analysis-work-plan.md`](cohort-analysis-work-plan.md).
 
+## P9c: one-player deterministic derivation slices
+
+Execute at most one already-selected derivation player unit through
+`chess-cohort-derivation-slice-plan-v1`. Dry run is the default; a separate
+`allow_derived_writes` permission is required to append move-vocabulary and
+opening-classification evidence to that player's analysis clone. The executor
+rechecks every origin and workspace binding, forbids changes outside the target
+clone, and returns only a freshly replayed current master work plan.
+
+The slice cannot start Stockfish, acquire sources, publish an output artifact,
+or unlock model work. A partial layer result may have made valid append-only
+progress, but it emits no durable success receipt: discard the stale slice and
+replay P9b before another attempt. See
+[`cohort-derivation-slices.md`](cohort-derivation-slices.md).
+
 ## P10: partition, dependence, and model lock
 
 Before training rows can exist, freeze content-addressed development,
