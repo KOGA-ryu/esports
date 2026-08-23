@@ -52,6 +52,18 @@ from probability_lab.chesscom_variant_quarantine import (
     ChessComStandardSubsetEvidenceStore,
 )
 from probability_lab.clock_evidence import load_clock_evidence_batch
+from probability_lab.temporal_decision_evidence import (
+    build_temporal_decision_evidence,
+)
+from probability_lab.cohort_temporal_source_adapter import (
+    _build_cohort_temporal_source_audit_projection_from_file,
+)
+from probability_lab.temporal_evidence_store import (
+    _materialize_cohort_temporal_evidence_store_mapping_from_file,
+)
+from probability_lab.temporal_feature_readiness import (
+    _build_cohort_temporal_feature_readiness_projection_from_file,
+)
 from probability_lab.game_analysis_report import (
     GameAnalysisReportError,
     GameAnalysisReportPolicy,
@@ -113,6 +125,14 @@ from probability_lab.cohort_training import (
     CohortTrainingChronologyMode,
     build_cohort_matchup_training_dataset_from_file,
 )
+from probability_lab.matchup_experiment_seal import (
+    build_prospective_matchup_experiment_seal_result,
+    load_prospective_matchup_experiment_seal,
+)
+from probability_lab.synthetic_matchup_experiment import (
+    build_synthetic_matchup_experiment_result,
+    load_synthetic_matchup_simulation_policy,
+)
 from probability_lab.performance import (
     MAX_PERFORMANCE_BATCH_POSITIONS,
     CompleteStockfishPerformanceEngine,
@@ -165,6 +185,9 @@ from probability_lab.selective_analysis_batch_workflow import (
     SelectiveAnalysisBatchBounds,
     SelectiveAnalysisMultiRunWorkflowRequest,
     _resolve_selective_analysis_multi_run_workflow,
+)
+from probability_lab.selective_analysis_delivery import (
+    _deliver_selective_analysis_and_bytes,
 )
 from probability_lab.selective_game_report_catalog import (
     _build_selective_game_report_catalog_and_bytes,
@@ -419,6 +442,107 @@ def _analyze_chess_clock_pgn(args: argparse.Namespace) -> int:
             "mode": "read-only-source-neutral-clock-evidence",
             **batch.to_mapping(),
             "output_file_writes": 0,
+        }
+    )
+    return 0
+
+
+def _analyze_chess_temporal_decisions(args: argparse.Namespace) -> int:
+    batch = load_clock_evidence_batch(
+        args.pgn,
+        source_id=args.source_id,
+        max_games=args.max_games,
+        game_offset=args.game_offset,
+    )
+    evidence = build_temporal_decision_evidence(batch)
+    mapping = evidence.to_mapping()
+    _print_json(
+        {
+            "claim_boundary": mapping["claim_boundary"],
+            "coverage": mapping["coverage"],
+            "evidence_id": mapping["evidence_id"],
+            "feature_registry_id": mapping["feature_registry"]["registry_id"],
+            "mode": "read-only-raw-temporal-decision-evidence",
+            "output_file_writes": 0,
+            "policy_id": mapping["policy"]["policy_id"],
+            "source_clock_batch_id": mapping["source_clock_receipt"][
+                "clock_batch_id"
+            ],
+        }
+    )
+    return 0
+
+
+def _audit_cohort_temporal_sources(args: argparse.Namespace) -> int:
+    mapping = _build_cohort_temporal_source_audit_projection_from_file(args.manifest)
+    _print_json(
+        {
+            "adapter_id": mapping["adapter_id"],
+            "claim_boundary": mapping["claim_boundary"],
+            "coverage": mapping["coverage"],
+            "manifest_id": mapping["manifest_id"],
+            "mode": "strict-read-only-authenticated-temporal-source-audit",
+            "output_file_writes": 0,
+            "policy_id": mapping["policy_id"],
+            "source_inventory_id": mapping["source_inventory_id"],
+        }
+    )
+    return 0
+
+
+def _materialize_cohort_temporal_evidence_store(args: argparse.Namespace) -> int:
+    mapping = _materialize_cohort_temporal_evidence_store_mapping_from_file(
+        args.manifest,
+        args.output_directory,
+        write_output=args.write,
+    )
+    _print_json(
+        {
+            **mapping,
+            "engine_processes_started": 0,
+            "mode": "authenticated-temporal-evidence-store",
+            "network_requests": 0,
+            "output_write_requested": args.write,
+        }
+    )
+    return 0
+
+
+def _audit_cohort_temporal_feature_readiness(args: argparse.Namespace) -> int:
+    mapping = _build_cohort_temporal_feature_readiness_projection_from_file(
+        args.manifest,
+        args.work_directory,
+    )
+    coverage = mapping["coverage"]
+    if not isinstance(coverage, dict):
+        raise DomainValidationError("temporal readiness coverage must be a mapping")
+    _print_json(
+        {
+            "audit_id": mapping["audit_id"],
+            "blockers": mapping["blockers"],
+            "claim_boundary": mapping["claim_boundary"],
+            "concentration": mapping["concentration"],
+            "contract_version": mapping["contract_version"],
+            "coverage": {
+                key: coverage[key]
+                for key in (
+                    "complete_clock_triplet_count",
+                    "control_coverages",
+                    "decision_count",
+                    "elapsed_missing_count",
+                    "elapsed_observed_count",
+                    "game_count",
+                    "lineage_count",
+                    "target_side_count",
+                )
+            },
+            "chronology": mapping["chronology"],
+            "engine_processes_started": 0,
+            "mode": "read-only-temporal-feature-readiness",
+            "network_requests": 0,
+            "output_file_writes": 0,
+            "policy": mapping["policy"],
+            "source_store": mapping["source_store"],
         }
     )
     return 0
@@ -1002,6 +1126,35 @@ def _audit_chess_candidate_partition(args: argparse.Namespace) -> int:
         spec_path=_absolute_path(args.spec, "--spec"),
         write_output=args.write,
     )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _seal_chess_matchup_experiment_v1(args: argparse.Namespace) -> int:
+    """Validate or publish a source-free prospective policy; never execute it."""
+
+    seal = load_prospective_matchup_experiment_seal(
+        _canonical_direct_input_path(args.spec, "--spec")
+    )
+    result = build_prospective_matchup_experiment_seal_result(
+        seal,
+        _canonical_direct_directory(args.output_directory, "--output-directory"),
+        write_output=args.write,
+    )
+    _print_json(result.to_mapping())
+    return 0
+
+
+def _simulate_chess_matchup_experiment_v1(args: argparse.Namespace) -> int:
+    """Replay a deterministic synthetic corpus; never acquire, fit, or score."""
+
+    seal = load_prospective_matchup_experiment_seal(
+        _canonical_direct_input_path(args.seal, "--seal")
+    )
+    policy = load_synthetic_matchup_simulation_policy(
+        _canonical_direct_input_path(args.policy, "--policy")
+    )
+    result = build_synthetic_matchup_experiment_result(seal, policy)
     _print_json(result.to_mapping())
     return 0
 
@@ -1969,6 +2122,23 @@ def _catalog_selective_chess_reports_v1(args: argparse.Namespace) -> int:
             },
         }
     )
+    return 0
+
+
+def _deliver_selective_chess_analysis_v1(args: argparse.Namespace) -> int:
+    """Replay once into a complete deterministic report-and-catalog delivery."""
+
+    output_directory = _canonical_direct_directory(
+        args.output_directory,
+        "selective analysis delivery directory",
+    )
+    request = _selective_analysis_multi_run_request_from_args(args)
+    _result, canonical = _deliver_selective_analysis_and_bytes(
+        request,
+        output_directory,
+        write_output=args.write,
+    )
+    _print_json(json.loads(canonical))
     return 0
 
 
@@ -3050,6 +3220,63 @@ def build_parser() -> argparse.ArgumentParser:
     clock_parser.add_argument("--game-offset", type=int, default=0)
     clock_parser.set_defaults(handler=_analyze_chess_clock_pgn)
 
+    temporal_parser = subparsers.add_parser(
+        "analyze-chess-temporal-decisions",
+        help=(
+            "derive replay-safe raw clock, phase, and forcedness observations "
+            "from an exact local PGN without writes"
+        ),
+    )
+    temporal_parser.add_argument("pgn", type=Path)
+    temporal_parser.add_argument(
+        "--source-id",
+        help="optional portable source label; defaults to the exact PGN hash",
+    )
+    temporal_parser.add_argument("--max-games", type=int, default=20)
+    temporal_parser.add_argument("--game-offset", type=int, default=0)
+    temporal_parser.set_defaults(handler=_analyze_chess_temporal_decisions)
+
+    temporal_source_parser = subparsers.add_parser(
+        "audit-cohort-temporal-sources",
+        help=(
+            "build one frozen cohort manifest replay and bind raw temporal decisions "
+            "to authenticated games and source clocks without writes"
+        ),
+    )
+    temporal_source_parser.add_argument("manifest", type=Path)
+    temporal_source_parser.set_defaults(handler=_audit_cohort_temporal_sources)
+
+    temporal_store_parser = subparsers.add_parser(
+        "materialize-cohort-temporal-evidence-store",
+        help=(
+            "plan or explicitly publish one normalized authenticated temporal "
+            "SQLite snapshot without acquisition, engine work, or modeling"
+        ),
+    )
+    temporal_store_parser.add_argument("manifest", type=Path)
+    temporal_store_parser.add_argument("output_directory", type=Path)
+    temporal_store_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create or exactly reuse only the canonical mode-0600 SQLite store",
+    )
+    temporal_store_parser.set_defaults(
+        handler=_materialize_cohort_temporal_evidence_store
+    )
+
+    temporal_readiness_parser = subparsers.add_parser(
+        "audit-cohort-temporal-feature-readiness",
+        help=(
+            "audit strictly-prior player/control/color/phase history readiness "
+            "from one authenticated temporal store replay without writes"
+        ),
+    )
+    temporal_readiness_parser.add_argument("manifest", type=Path)
+    temporal_readiness_parser.add_argument("work_directory", type=Path)
+    temporal_readiness_parser.set_defaults(
+        handler=_audit_cohort_temporal_feature_readiness
+    )
+
     backtest_parser = subparsers.add_parser(
         "backtest-pgn", help="ingest and chronologically backtest a local PGN"
     )
@@ -3457,6 +3684,57 @@ def build_parser() -> argparse.ArgumentParser:
     )
     candidate_partition_parser.set_defaults(handler=_audit_chess_candidate_partition)
 
+    matchup_experiment_seal_parser = subparsers.add_parser(
+        "seal-chess-matchup-experiment-v1",
+        help=(
+            "validate or publish one outcome-free prospective matchup policy "
+            "without acquisition, fitting, scoring, or holdout access"
+        ),
+    )
+    matchup_experiment_seal_parser.add_argument(
+        "--spec",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 prospective seal JSON",
+    )
+    matchup_experiment_seal_parser.add_argument(
+        "--output-directory",
+        type=Path,
+        required=True,
+        help="existing absolute direct directory for the content-addressed seal",
+    )
+    matchup_experiment_seal_parser.add_argument(
+        "--write",
+        action="store_true",
+        help="create or exactly reuse only the canonical mode-0600 seal",
+    )
+    matchup_experiment_seal_parser.set_defaults(
+        handler=_seal_chess_matchup_experiment_v1
+    )
+
+    synthetic_matchup_parser = subparsers.add_parser(
+        "simulate-chess-matchup-experiment-v1",
+        help=(
+            "replay one deterministic synthetic matchup corpus without source "
+            "acquisition, Stockfish, fitting, scoring, or artifact writes"
+        ),
+    )
+    synthetic_matchup_parser.add_argument(
+        "--seal",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 prospective experiment seal",
+    )
+    synthetic_matchup_parser.add_argument(
+        "--policy",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 synthetic simulation policy",
+    )
+    synthetic_matchup_parser.set_defaults(
+        handler=_simulate_chess_matchup_experiment_v1
+    )
+
     candidate_master_parser = subparsers.add_parser(
         "audit-chess-candidate-master",
         help=(
@@ -3813,6 +4091,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     selective_catalog_parser.set_defaults(
         handler=_catalog_selective_chess_reports_v1
+    )
+
+    selective_delivery_parser = subparsers.add_parser(
+        "deliver-selective-chess-analysis-v1",
+        help=(
+            "replay one exact retained multi-run lane into every Report v2 and "
+            "its catalog without starting Stockfish"
+        ),
+    )
+    _add_selective_analysis_multi_run_arguments(selective_delivery_parser)
+    selective_delivery_parser.add_argument(
+        "--output-directory",
+        type=Path,
+        required=True,
+        help="existing absolute direct directory for reports and their catalog",
+    )
+    selective_delivery_parser.add_argument(
+        "--write",
+        action="store_true",
+        help=(
+            "create or exactly reuse canonical mode-0600 reports and then the catalog"
+        ),
+    )
+    selective_delivery_parser.set_defaults(
+        handler=_deliver_selective_chess_analysis_v1
     )
 
     tactical_report_parser = subparsers.add_parser(

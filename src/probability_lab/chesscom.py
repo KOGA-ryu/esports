@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import tempfile
 from threading import Lock
 import time
@@ -2599,13 +2600,81 @@ def load_validated_chesscom_pgn_read_only(
     if str(row["raw_content_path"]) != str(relative_path):
         raise LedgerConflictError("Chess.com PGN evidence path is not content-addressed")
     evidence_root = database_path.parent / f"{database_path.name}.evidence"
-    raw_path = evidence_root / relative_path
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        raise ChessComResponseError(
+            "Chess.com PGN evidence requires direct no-follow filesystem reads"
+        )
+    common_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW
+    directory_flags = common_flags | os.O_DIRECTORY
+    file_flags = common_flags | getattr(os, "O_NONBLOCK", 0)
+    descriptors: list[int] = []
     try:
-        body = raw_path.read_bytes()
+        current = os.open(evidence_root, directory_flags)
+        descriptors.append(current)
+        for component in relative_path.parts[:-1]:
+            current = os.open(component, directory_flags, dir_fd=current)
+            descriptors.append(current)
+        raw_descriptor = os.open(
+            relative_path.name,
+            file_flags,
+            dir_fd=current,
+        )
+        descriptors.append(raw_descriptor)
+        initial = os.fstat(raw_descriptor)
+        if (
+            not stat.S_ISREG(initial.st_mode)
+            or not 1 <= initial.st_size <= MAX_RESPONSE_BYTES
+        ):
+            raise ChessComResponseError(
+                "Chess.com PGN evidence bytes are missing or excessive"
+            )
+        remaining = initial.st_size
+        chunks: list[bytes] = []
+        digest = hashlib.sha256()
+        while remaining:
+            chunk = os.read(raw_descriptor, min(64 * 1024, remaining))
+            if not chunk:
+                raise LedgerConflictError(
+                    "Chess.com PGN evidence changed during verification"
+                )
+            chunks.append(chunk)
+            digest.update(chunk)
+            remaining -= len(chunk)
+        final = os.fstat(raw_descriptor)
+        if (
+            os.read(raw_descriptor, 1)
+            or not stat.S_ISREG(final.st_mode)
+            or (
+                initial.st_dev,
+                initial.st_ino,
+                initial.st_size,
+                initial.st_mtime_ns,
+                initial.st_ctime_ns,
+            )
+            != (
+                final.st_dev,
+                final.st_ino,
+                final.st_size,
+                final.st_mtime_ns,
+                final.st_ctime_ns,
+            )
+        ):
+            raise LedgerConflictError(
+                "Chess.com PGN evidence changed during verification"
+            )
+        body = b"".join(chunks)
+        if digest.hexdigest() != content_hash:
+            raise LedgerConflictError("Chess.com PGN evidence failed hash verification")
+    except (ChessComResponseError, LedgerConflictError):
+        raise
     except OSError:
         raise ChessComResponseError("Chess.com PGN evidence bytes are unavailable") from None
-    if hashlib.sha256(body).hexdigest() != content_hash:
-        raise LedgerConflictError("Chess.com PGN evidence failed hash verification")
+    finally:
+        for descriptor in reversed(descriptors):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
     return body
 
 

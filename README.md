@@ -649,6 +649,16 @@ report IDs still bind the full postgame reports they identify. Dry run is the
 default, and optional write publishes only the direct mode-0600 catalog. See
 [the selective report catalog contract](docs/selective-game-report-catalog.md).
 
+For normal production delivery, `deliver-selective-chess-analysis-v1` derives
+the complete Report v2 set and its catalog from one shared retained-source
+resolution. Dry run returns a content-addressed, path-private delivery receipt
+and creates nothing. Explicit `--write` preflights the entire destination set,
+processes direct mode-0600 reports before the catalog destination, and then
+verifies every exact byte string. It makes no historical created/reused claim,
+and a crash-safe retry may exactly reuse a partial report set. This removes the
+redundant second full replay from the ordinary report-plus-catalog workflow.
+See [selective analysis delivery](docs/selective-analysis-delivery.md).
+
 ## Tactical candidates from local PGN
 
 Inspect a bounded extraction plan without starting Stockfish or creating a
@@ -870,6 +880,105 @@ writer or `--write` option and shares a fresh in-process inventory only within
 that one call. It also reports fixed-month acquisition readiness from the same
 expansion/source-binding witnesses without collecting or writing. See
 [`docs/candidate-master.md`](docs/candidate-master.md).
+
+Freeze the source-free policy for a later prospective matchup experiment with
+an already reviewed canonical mode-0600 spec:
+
+```sh
+python -m probability_lab seal-chess-matchup-experiment-v1 \
+  --spec /absolute/private/prospective-matchup-seal.json \
+  --output-directory /absolute/private/seals
+```
+
+The seal fixes the exact Chess.com player/control estimand, player-month
+retrieval schedule, pregame feature/missingness policy, and dependence-aware
+evaluation policy. Dry run is the default. Optional `--write` publishes only
+the path-private content-addressed seal. It does not acquire evidence,
+construct rows, fit, score, or consume a holdout, and its local hash does not
+claim third-party timestamping or noninspection. See
+[`docs/matchup-experiment-seal.md`](docs/matchup-experiment-seal.md).
+
+Rehearse that future experiment immediately with deterministic synthetic games:
+
+```sh
+python -m probability_lab simulate-chess-matchup-experiment-v1 \
+  --seal /absolute/private/prospective-matchup-seal.json \
+  --policy /absolute/private/synthetic-simulation-policy.json
+```
+
+This command advances the sealed windows on a simulated clock and prints only
+a compact audit. It generates balanced repeated-player/pair schedules,
+pregame-only feature availability, typed missingness, known latent player
+truth, exact oracle W/D/L probabilities, and deterministic synthetic outcomes.
+It never fabricates Chess.com provenance: every ID and claim is explicitly
+synthetic, evaluation outcomes are visibly unsealed, and no fitter, scorer,
+engine, network client, writer, or source database is touched. See
+[`docs/synthetic-matchup-experiment.md`](docs/synthetic-matchup-experiment.md).
+
+Build the first raw evidence layer for player-specific temporal portfolios from
+an exact local PGN:
+
+```sh
+python -m probability_lab analyze-chess-temporal-decisions \
+  /absolute/path/to/clock-bearing-games.pgn \
+  --source-id portable-source-label
+```
+
+This read-only command joins server-accounted clock observations to exact
+pre-move board phase and legal-move forcedness. It caches shared replay states
+instead of expanding repeated opening branches. Source acquisition time and
+move-quality evidence remain explicitly unbound, and the output contains no
+psychological labels, player-relative normalization, fitted coefficients, or
+matchup probabilities. See
+[`docs/temporal-decision-evidence.md`](docs/temporal-decision-evidence.md).
+
+Authenticate those raw clock/mechanical observations against one frozen
+game-centered cohort without collecting, analyzing, fitting, or writing:
+
+```sh
+python -m probability_lab audit-cohort-temporal-sources \
+  /absolute/path/to/analysis-manifest.json
+```
+
+This strict read-only boundary performs one authenticated build, preserves
+every acquisition lineage, binds the PGN observations to stable games, exact
+player/color/control facts, separate source/derived clocks, and existing
+move-evidence identities, then emits only a compact coverage receipt. Full
+decisions remain typed and outcome-free; raw source hashes are opaque integrity
+commitments rather than model features. See
+[`docs/cohort-temporal-source-adapter.md`](docs/cohort-temporal-source-adapter.md).
+
+Materialize that authenticated decision layer as a normalized immutable SQLite
+snapshot, still dry-run by default:
+
+```sh
+python -m probability_lab materialize-cohort-temporal-evidence-store \
+  /absolute/path/to/analysis-manifest.json \
+  /absolute/private/mode-0700-output-directory
+```
+
+The plan builds and verifies deterministic SQLite bytes in memory and writes
+nothing. Explicit `--write` may publish only the content-addressed, direct
+mode-0600 snapshot. It stores game, lineage, decision, and exact identity joins
+without duplicating PGNs/FENs or projecting results, ratings, engine values,
+coefficients, probabilities, or holdout membership. See
+[`docs/temporal-evidence-store.md`](docs/temporal-evidence-store.md).
+
+Audit whether player-relative temporal histories are structurally available
+before any feature-row or model work:
+
+```sh
+python -m probability_lab audit-cohort-temporal-feature-readiness \
+  /absolute/path/to/analysis-manifest.json \
+  /absolute/private/mode-0700-work-directory
+```
+
+This read-only command replays the canonical store once, applies strict prior
+game and operational availability clocks, and reports exact 10/50/200-game
+window coverage by player, normalized control, color, phase, and pair. It does
+not read outcomes, construct feature vectors, estimate effective sample size,
+bind a holdout, fit, or write an artifact. See
+[`docs/temporal-feature-readiness.md`](docs/temporal-feature-readiness.md).
 
 After every selected player-month is frozen and bound to one exact bundle, the
 typed API in

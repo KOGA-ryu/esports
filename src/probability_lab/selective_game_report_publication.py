@@ -264,6 +264,7 @@ def _write_direct_canonical_bytes(
     raw: bytes,
     *,
     maximum: int,
+    expected_parent_identity: tuple[int, int] | None = None,
 ) -> _SelectiveGameReportWriteOutcome:
     """Create or exactly reuse bounded bytes through the pinned direct writer."""
 
@@ -277,12 +278,34 @@ def _write_direct_canonical_bytes(
         raise SelectiveGameReportPublicationError(
             "direct canonical publication bytes are empty or oversized"
         )
+    if (
+        expected_parent_identity is not None
+        and (
+            type(expected_parent_identity) is not tuple
+            or len(expected_parent_identity) != 2
+            or any(
+                isinstance(value, bool) or not isinstance(value, int)
+                for value in expected_parent_identity
+            )
+        )
+    ):
+        raise SelectiveGameReportPublicationError(
+            "direct canonical publication parent identity is malformed"
+        )
     digest = hashlib.sha256(raw).hexdigest()
     parent_fd = _open_direct_parent(path)
     stage_name: str | None = None
     stage_metadata: os.stat_result | None = None
     published_owned: os.stat_result | None = None
     try:
+        opened_parent = os.fstat(parent_fd)
+        if expected_parent_identity is not None and (
+            opened_parent.st_dev,
+            opened_parent.st_ino,
+        ) != expected_parent_identity:
+            raise SelectiveGameReportPublicationError(
+                "selective report publication parent differs from its pinned identity"
+            )
         try:
             existing, existing_metadata = _read_direct_at(
                 parent_fd, path, maximum=maximum

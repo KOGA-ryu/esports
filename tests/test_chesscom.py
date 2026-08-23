@@ -7,6 +7,7 @@ from email.message import Message
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -20,6 +21,7 @@ from probability_lab.chesscom import (
     CHESSCOM_MONTH_PGN_PARSER_VERSION,
     CHESSCOM_STRICT_BUNDLE_ASSESSOR_VERSION,
     CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION,
+    MAX_RESPONSE_BYTES,
     ChessComCollector,
     ChessComConsistencyError,
     ChessComEvidenceStore,
@@ -749,6 +751,47 @@ class ChessComTests(unittest.TestCase):
             ],
             [request.canonical_url for request, _ in client.calls],
         )
+
+    def test_read_only_validated_pgn_rejects_symlink_and_oversize_raw_evidence(self) -> None:
+        responses = [
+            _response(ChessComRequest.archives(USERNAME), INDEX.read_bytes()),
+            _response(ChessComRequest.month_json(USERNAME, 2025, 1), MONTH_JSON.read_bytes()),
+            _response(ChessComRequest.month_pgn(USERNAME, 2025, 1), MONTH_PGN.read_bytes()),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "lab.sqlite3"
+            result = ChessComCollector(
+                _SequenceClient(responses),  # type: ignore[arg-type]
+                ChessComEvidenceStore(path),
+                clock=lambda: RETRIEVED,
+            ).collect_latest_months(USERNAME, month_count=1)
+            pgn_id = result.months[0].pgn.acquisition.acquisition_id
+            with closing(sqlite3.connect(path)) as connection:
+                content_hash = connection.execute(
+                    "SELECT content_hash FROM source_observations_v2 WHERE acquisition_id = ?",
+                    (pgn_id,),
+                ).fetchone()[0]
+            raw_path = (
+                path.parent
+                / f"{path.name}.evidence"
+                / "raw"
+                / "sha256"
+                / content_hash[:2]
+                / f"{content_hash}.bin"
+            )
+            alternate = path.parent / "alternate-pgn.bin"
+            alternate.write_bytes(raw_path.read_bytes())
+            raw_path.unlink()
+            os.symlink(alternate, raw_path)
+            with self.assertRaisesRegex(ChessComResponseError, "unavailable"):
+                load_validated_chesscom_pgn_read_only(path, pgn_id)
+
+            raw_path.unlink()
+            raw_path.write_bytes(MONTH_PGN.read_bytes())
+            with raw_path.open("r+b") as stream:
+                stream.truncate(MAX_RESPONSE_BYTES + 1)
+            with self.assertRaisesRegex(ChessComResponseError, "excessive"):
+                load_validated_chesscom_pgn_read_only(path, pgn_id)
 
     def test_bundle_trust_is_scoped_to_its_exact_parser_versions(self) -> None:
         responses = [
