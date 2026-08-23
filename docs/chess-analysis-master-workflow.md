@@ -258,6 +258,23 @@ whole-cohort completion, derived move/classification completion, model
 readiness, or effective sample size. See
 [`cohort-performance-slices.md`](cohort-performance-slices.md).
 
+## P9b: derivation-first master work planning
+
+After each bounded performance slice, rebuild the read-only
+`chess-cohort-analysis-work-plan-v1` boundary. It audits the analysis copies,
+conserves every selected player-game entry across performance-pending,
+validated-derived, whole-run derivation, and provenance-deferred states, then
+ranks the cheap deterministic derivation units before any further engine
+window. Ranking uses only exact coverage and lineage; outcomes and feature
+values are not available to the rank key.
+
+The default policy selects at most four player units of at most 1,000 games,
+ordered by work-game count and canonical username. Existing engine windows are
+retained but queued until deterministic backlog is clear. The plan does not
+execute either lane. Feed exact run IDs or window IDs into their existing,
+separately permissioned commands, then discard the stale plan and replay this
+gate. See [`cohort-analysis-work-plan.md`](cohort-analysis-work-plan.md).
+
 ## P10: partition, dependence, and model lock
 
 Before training rows can exist, freeze content-addressed development,

@@ -111,6 +111,9 @@ from probability_lab.cohort_performance_production import (
     CohortPerformanceProductionSlicePermissions,
     _run_cohort_performance_production_slice_mapping_from_frozen_inputs,
 )
+from probability_lab.cohort_analysis_work_plan import (
+    _build_cohort_analysis_work_plan_mapping_from_frozen_inputs,
+)
 from probability_lab.cohort_candidate_expansion_acquisition import (
     execute_cohort_candidate_expansion_acquisition_from_file,
 )
@@ -1040,6 +1043,23 @@ def _run_chess_cohort_performance_slice(args: argparse.Namespace) -> int:
         permissions=CohortPerformanceProductionSlicePermissions(
             allow_engine_writes=args.allow_engine_writes
         ),
+    )
+    _print_json(mapping)
+    return 0
+
+
+def _plan_chess_cohort_analysis_work(args: argparse.Namespace) -> int:
+    """Replay clone coverage into exact work units without executing them."""
+
+    manifest_path = _absolute_path(args.manifest, "--manifest")
+    binding_policy_path = _absolute_path(args.binding_policy, "--binding-policy")
+    store_bindings_path = _absolute_path(args.store_bindings, "--store-bindings")
+    clone_root = _absolute_path(args.clone_root, "--clone-root")
+    mapping = _build_cohort_analysis_work_plan_mapping_from_frozen_inputs(
+        load_cohort_manifest(manifest_path),
+        load_candidate_expansion_source_binding_policy(binding_policy_path),
+        load_candidate_expansion_operator_store_bindings(store_bindings_path),
+        clone_root,
     )
     _print_json(mapping)
     return 0
@@ -3605,6 +3625,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicitly permit Stockfish to append only selected analysis clones",
     )
     performance_slice_parser.set_defaults(handler=_run_chess_cohort_performance_slice)
+
+    analysis_work_parser = subparsers.add_parser(
+        "plan-chess-cohort-analysis-work",
+        help=(
+            "replay frozen expanded sources and analysis clones into a "
+            "derivation-first work plan without executing or writing"
+        ),
+    )
+    analysis_work_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 frozen base cohort manifest",
+    )
+    analysis_work_parser.add_argument(
+        "--binding-policy",
+        type=Path,
+        required=True,
+        help="absolute canonical direct mode-0600 exact source-binding policy JSON",
+    )
+    analysis_work_parser.add_argument(
+        "--store-bindings",
+        type=Path,
+        required=True,
+        help="absolute canonical private player-to-store binding JSON",
+    )
+    analysis_work_parser.add_argument(
+        "--clone-root",
+        type=Path,
+        required=True,
+        help="existing absolute canonical private analysis-clone directory",
+    )
+    analysis_work_parser.set_defaults(handler=_plan_chess_cohort_analysis_work)
 
     acquisition_parser = subparsers.add_parser(
         "acquire-chess-candidate-expansion-sources",

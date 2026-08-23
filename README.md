@@ -997,6 +997,25 @@ atomically and a later failure remains resumable without changing the frozen
 acquisition stores. See
 [`docs/cohort-performance-slices.md`](docs/cohort-performance-slices.md).
 
+Once analysis copies contain a mixture of completed performance runs, missing
+derived rows, and pending engine windows, plan the cheapest exact next stage:
+
+```sh
+python -m probability_lab plan-chess-cohort-analysis-work \
+  --manifest /ABS/base-analysis-manifest.json \
+  --binding-policy /ABS/exact-source-binding-policy.json \
+  --store-bindings /ABS/private-store-bindings.json \
+  --clone-root /ABS/private-analysis-copy
+```
+
+The path-free, content-addressed plan ranks whole persisted player-run groups
+for deterministic move/classification derivation before queuing more Stockfish
+work. It retains exact game/run/window IDs, separates current coverage from
+conditional post-work coverage, and exposes no executor or write flag. Outcomes,
+engine values, fitting, scoring, effective-sample-size claims, and holdout use
+remain outside the boundary. See
+[`docs/cohort-analysis-work-plan.md`](docs/cohort-analysis-work-plan.md).
+
 ## Deliberate non-goals
 
 No live odds, wagering, money movement, market comparison, Discord alerts, AI
