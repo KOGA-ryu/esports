@@ -301,6 +301,10 @@ class BoardStructurePlayerStatisticsTests(unittest.TestCase):
         reverse = _summary(tuple(reversed(games)), tuple(reversed(vectors)))
         self.assertEqual(forward.to_mapping(), reverse.to_mapping())
         self.assertEqual(
+            forward.to_mapping()["display_schema"],
+            statistics.BOARD_STRUCTURE_PLAYER_STATISTICS_DISPLAY_SCHEMA,
+        )
+        self.assertEqual(
             render_board_structure_player_statistics_for_display(forward),
             render_board_structure_player_statistics_for_display(reverse),
         )

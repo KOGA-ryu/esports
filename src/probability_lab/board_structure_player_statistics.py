@@ -28,6 +28,9 @@ from probability_lab.domain import DomainValidationError
 
 
 PPM = 1_000_000
+BOARD_STRUCTURE_PLAYER_STATISTICS_DISPLAY_SCHEMA = (
+    "chess-board-structure-player-statistics-display-v1"
+)
 
 
 class BoardStructurePlayerStatisticsError(DomainValidationError):
@@ -245,6 +248,7 @@ class BoardStructurePlayerStatisticsSummary:
                 "style_intent_skill_quality_or_causality": False,
             },
             "descriptive_metric_registry_id": self.descriptive_metric_registry_id,
+            "display_schema": BOARD_STRUCTURE_PLAYER_STATISTICS_DISPLAY_SCHEMA,
             "global_statistics": self.global_statistics.to_mapping(),
             "players": [item.to_mapping() for item in self.players],
             "source_plan_v2_id": self.source_plan_v2_id,
@@ -639,6 +643,7 @@ def render_board_structure_player_statistics_for_display(
 
 
 __all__ = [
+    "BOARD_STRUCTURE_PLAYER_STATISTICS_DISPLAY_SCHEMA",
     "BoardStructurePlayerStatisticsError",
     "BoardStructurePlayerStatisticsSummary",
     "DescriptiveMetricStatistics",
