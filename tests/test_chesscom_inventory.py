@@ -16,12 +16,24 @@ from unittest.mock import patch
 import probability_lab.chesscom_inventory as inventory_module
 from probability_lab.canonical import semantic_id
 from probability_lab.cli import main
+from probability_lab.chesscom import ChessComRequest
 from probability_lab.chesscom_inventory import (
     ChessComInventoryError,
     MAX_CHESSCOM_INVENTORY_BUNDLES,
     TrustedChessComBundleInventory,
     TrustedChessComMonthBundle,
     read_trusted_chesscom_bundle_inventory,
+)
+from probability_lab.chesscom_variant_quarantine import (
+    ChessComStandardSubsetCollector,
+    ChessComStandardSubsetEvidenceStore,
+)
+from test_chesscom_variant_quarantine import (
+    _SequenceClient,
+    _declared_bughouse_pgn,
+    _first_pgn_only,
+    _mixed_json,
+    _response,
 )
 from test_performance_evidence import (
     RETRIEVED,
@@ -46,7 +58,249 @@ def _tree_snapshot(root: Path) -> tuple[tuple[str, int, int, str], ...]:
     )
 
 
+def _create_subset_source_store(database: Path) -> str:
+    json_request = ChessComRequest.month_json(USERNAME, 2025, 1)
+    pgn_request = ChessComRequest.month_pgn(USERNAME, 2025, 1)
+    store = ChessComStandardSubsetEvidenceStore(database)
+    collector = ChessComStandardSubsetCollector(
+        _SequenceClient(
+            [
+                _response(json_request, _mixed_json()),
+                _response(pgn_request, _first_pgn_only()),
+            ]
+        ),
+        store,
+        clock=lambda: RETRIEVED,
+    )
+    json_result = collector.collect(json_request)
+    pgn_result = collector.collect(pgn_request)
+    return store.record_month_bundle(
+        json_result,
+        pgn_result,
+        assessed_at_utc=RETRIEVED,
+    )
+
+
 class ChessComInventoryTests(unittest.TestCase):
+    def test_public_inventory_preserves_broad_quarantine_opponent_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "subset.sqlite3"
+            json_request = ChessComRequest.month_json(USERNAME, 2025, 1)
+            pgn_request = ChessComRequest.month_pgn(USERNAME, 2025, 1)
+            pgn_body = _declared_bughouse_pgn(malformed=True).replace(
+                b'[White "opponent-two"]',
+                b'[White "Not A ChessCom Handle"]',
+                1,
+            )
+            store = ChessComStandardSubsetEvidenceStore(database)
+            collector = ChessComStandardSubsetCollector(
+                _SequenceClient(
+                    [
+                        _response(json_request, _mixed_json()),
+                        _response(pgn_request, pgn_body),
+                    ]
+                ),
+                store,
+                clock=lambda: RETRIEVED,
+            )
+            bundle_id = store.record_month_bundle(
+                collector.collect(json_request),
+                collector.collect(pgn_request),
+                assessed_at_utc=RETRIEVED,
+            )
+            public = read_trusted_chesscom_bundle_inventory(
+                database,
+                username=USERNAME,
+                year=2025,
+                month=1,
+                max_bundles=2,
+            )
+            self.assertEqual((bundle_id,), tuple(
+                item.bundle_id for item in public.bundles
+            ))
+            with self.assertRaisesRegex(
+                ChessComInventoryError,
+                "do not parse under pinned parsers",
+            ):
+                inventory_module._read_trusted_chesscom_bundle_quarantine_routing(
+                    database,
+                    username=USERNAME,
+                    bundle_id=bundle_id,
+                )
+
+    def test_private_exact_subset_routing_reuses_one_parse_per_member(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "subset.sqlite3"
+            bundle_id = _create_subset_source_store(database)
+            public_before = read_trusted_chesscom_bundle_inventory(
+                database,
+                username=USERNAME,
+                year=2025,
+                month=1,
+                max_bundles=2,
+            )
+            json_parser = getattr(
+                inventory_module,
+                "_parse_chesscom_month_json_standard_subset_with_routing",
+            )
+            pgn_parser = getattr(
+                inventory_module,
+                "_parse_chesscom_month_pgn_standard_subset_with_routing",
+            )
+            with (
+                patch.object(
+                    inventory_module,
+                    "_parse_chesscom_month_json_standard_subset_with_routing",
+                    wraps=json_parser,
+                ) as json_replay,
+                patch.object(
+                    inventory_module,
+                    "_parse_chesscom_month_pgn_standard_subset_with_routing",
+                    wraps=pgn_parser,
+                ) as pgn_replay,
+            ):
+                replay = inventory_module._read_trusted_chesscom_bundle_quarantine_routing(
+                    database,
+                    username=USERNAME,
+                    bundle_id=bundle_id,
+                )
+            public_after = read_trusted_chesscom_bundle_inventory(
+                database,
+                username=USERNAME,
+                year=2025,
+                month=1,
+                max_bundles=2,
+            )
+
+        self.assertEqual(1, json_replay.call_count)
+        self.assertEqual(1, pgn_replay.call_count)
+        self.assertEqual(public_before.inventory_id, public_after.inventory_id)
+        self.assertEqual(public_before.to_mapping(), public_after.to_mapping())
+        self.assertFalse(replay.inventory.truncated)
+        self.assertEqual(
+            (bundle_id,),
+            tuple(item.bundle_id for item in replay.inventory.bundles),
+        )
+        routing = replay.routing
+        self.assertEqual(bundle_id, routing.trusted_bundle.bundle_id)
+        self.assertEqual(RETRIEVED, routing.json_parsed_at_utc)
+        self.assertEqual(RETRIEVED, routing.pgn_parsed_at_utc)
+        self.assertEqual(
+            (1,), tuple(item[0] for item in routing.json_admitted_members)
+        )
+        self.assertEqual(
+            (1,), tuple(item[0] for item in routing.pgn_admitted_members)
+        )
+        self.assertEqual(
+            (2,), tuple(item.record_number for item in routing.json_quarantines)
+        )
+        self.assertEqual((), routing.pgn_quarantines)
+
+    def test_private_exact_legacy_routing_conserves_zero_quarantine_members(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "source.sqlite3"
+            _, _, bundle_id = _create_source_store(database)
+            replay = inventory_module._read_trusted_chesscom_bundle_quarantine_routing(
+                database,
+                username=USERNAME,
+                bundle_id=bundle_id,
+            )
+        routing = replay.routing
+        self.assertIsNone(routing.trusted_bundle.json_raw_game_count)
+        self.assertIsNone(routing.trusted_bundle.pgn_raw_game_count)
+        self.assertEqual((), routing.json_quarantines)
+        self.assertEqual((), routing.pgn_quarantines)
+        self.assertEqual(
+            (1, 2), tuple(item[0] for item in routing.json_admitted_members)
+        )
+        self.assertEqual(
+            (1, 2), tuple(item[0] for item in routing.pgn_admitted_members)
+        )
+        self.assertEqual(RETRIEVED, routing.json_parsed_at_utc)
+        self.assertEqual(RETRIEVED, routing.pgn_parsed_at_utc)
+
+    def test_private_exact_routing_never_falls_back_to_a_different_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "source.sqlite3"
+            _, _, original_bundle = _create_source_store(database)
+            _, _, corrected_bundle = _create_corrected_pgn_bundle(database)
+            original = inventory_module._read_trusted_chesscom_bundle_quarantine_routing(
+                database,
+                username=USERNAME,
+                bundle_id=original_bundle,
+            )
+            self.assertEqual(
+                original_bundle, original.routing.trusted_bundle.bundle_id
+            )
+            self.assertNotEqual(
+                corrected_bundle, original.routing.trusted_bundle.bundle_id
+            )
+            missing_bundle = "chesscom-month-bundle-v2:" + "f" * 64
+            with self.assertRaisesRegex(ChessComInventoryError, "exact bundle_id"):
+                inventory_module._read_trusted_chesscom_bundle_quarantine_routing(
+                    database,
+                    username=USERNAME,
+                    bundle_id=missing_bundle,
+                )
+
+    def test_private_legacy_routing_rejects_persisted_parse_clock_tamper(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "source.sqlite3"
+            _, _, bundle_id = _create_source_store(database)
+            with closing(sqlite3.connect(database)) as connection:
+                connection.execute(
+                    "DROP TRIGGER "
+                    "chesscom_parsed_observations_v2_append_only_update"
+                )
+                connection.execute(
+                    "UPDATE chesscom_parsed_observations_v2 "
+                    "SET parsed_at_utc = '2025-02-02T00:00:00Z'"
+                )
+                connection.commit()
+            with self.assertRaisesRegex(
+                ChessComInventoryError, "legacy parse chronology differs"
+            ):
+                inventory_module._read_trusted_chesscom_bundle_quarantine_routing(
+                    database,
+                    username=USERNAME,
+                    bundle_id=bundle_id,
+                )
+
+    def test_private_routing_rejects_persisted_quarantine_mismatch_and_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "subset.sqlite3"
+            bundle_id = _create_subset_source_store(database)
+            with patch.object(
+                inventory_module,
+                "_MAX_CHESSCOM_INVENTORY_TOTAL_QUARANTINE_ROUTING_FACTS",
+                0,
+            ):
+                with self.assertRaisesRegex(
+                    ChessComInventoryError, "routing facts exceed"
+                ):
+                    inventory_module._read_trusted_chesscom_bundle_quarantine_routing(
+                        database,
+                        username=USERNAME,
+                        bundle_id=bundle_id,
+                    )
+            with closing(sqlite3.connect(database)) as connection:
+                connection.execute(
+                    "DROP TRIGGER chesscom_subset_quarantine_append_only_update"
+                )
+                connection.execute(
+                    "UPDATE chesscom_month_standard_subset_quarantines_v4 "
+                    "SET variant_detail = 'crazyhouse'"
+                )
+                connection.commit()
+            with self.assertRaisesRegex(
+                ChessComInventoryError, "quarantine rows differ"
+            ):
+                inventory_module._read_trusted_chesscom_bundle_quarantine_routing(
+                    database,
+                    username=USERNAME,
+                    bundle_id=bundle_id,
+                )
+
     def test_cli_lists_exact_bundle_ids_without_writes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

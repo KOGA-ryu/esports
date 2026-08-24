@@ -35,14 +35,18 @@ rows be replayed idempotently.
 Before derivation, the pipeline reads both current-policy evidence root tables
 in one bounded, read-only SQLite snapshot. A covered root is a scheduling
 selector only; the executor's final typed work-plan replay remains the complete
-source-validation boundary. Every layer is deterministically reconstructed
-once. Covered layers do not request a clock or rewrite rows, but still pass
-through the established idempotent store validation so a root selector cannot
-hide damaged provenance or child facts. A missing layer reuses that one
-derivation with the real availability timestamp and retains the existing
-per-game transaction-owning writer. If any layer fails, the executor reports a
-bounded list of exact run/game/layer identities before it attempts the final
-replay; recovery is a separate fresh invocation, never an automatic retry.
+source-validation boundary. The pipeline constructs one baseline object per
+game/layer for scheduling and clock choice; the private run verifier
+independently re-derives the expected objects from a complete source replay.
+Full source replay is therefore bounded by selected run and layer rather than
+repeated for every game. Covered layers do not request a clock or rewrite rows,
+but still pass through the established idempotent store validation so a root
+selector cannot hide damaged provenance or child facts. A missing layer
+retains its real availability timestamp and the existing per-game
+transaction-owning writer. If any layer fails, the executor reports a bounded
+list of exact run/game/layer identities plus the bounded exception type and
+message before it attempts the final replay; recovery is a separate fresh
+invocation, never an automatic retry.
 
 Selection and execution use no result, W/D/L count, feature value, engine
 score, future label, real-person identity inference, or holdout membership.

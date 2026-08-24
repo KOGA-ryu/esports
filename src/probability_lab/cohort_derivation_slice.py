@@ -698,13 +698,18 @@ def _pipeline_failure_diagnostics(outcome: AnalysisPipelineResult) -> str:
             item.source_run_id,
             item.source_game_id,
             layer.layer,
+            layer.error_type or "Exception",
+            layer.error_message or "analysis layer failed",
         )
         for item in outcome.games
         for layer in (item.move_vocabulary, item.chess_classification)
         if layer.status == "error"
     )
     shown = failures[:8]
-    detail = ", ".join("/".join(item) for item in shown)
+    detail = ", ".join(
+        f"{run_id}/{game_id}/{layer} [{error_type}: {error_message}]"
+        for run_id, game_id, layer, error_type, error_message in shown
+    )
     if len(failures) > len(shown):
         detail += f", plus {len(failures) - len(shown)} more"
     return detail or "unidentified-layer"

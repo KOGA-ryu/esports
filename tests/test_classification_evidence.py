@@ -3,12 +3,15 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from analysis_integration_support import (
+    LegalPositionEngine,
     create_legal_performance_run,
     later_clock,
     opening_book_for_moves,
@@ -18,18 +21,22 @@ from probability_lab.classification_evidence import (
     CLASSIFICATION_EVIDENCE_INSERT_GUARD_MIGRATION_ID,
     ClassificationEvidenceError,
     ClassificationEvidenceStore,
+    _ACTIVE_CLASSIFICATION_EVIDENCE_RUN_BATCH,
+    _ValidatedClassificationEvidenceRunBatch,
     _INSERT_GUARD_KEYS,
     _row_hash,
     derive_game_classification_evidence,
     read_classification_evidence,
     resolve_classification_evidence_ids,
 )
+from probability_lab.performance_evidence import run_performance_source_batch
 from probability_lab.performance_replay import (
     PerformanceReplayError,
     performance_row_content_hash,
     read_persisted_performance_runs,
 )
-from test_performance_evidence import _raw_path
+from test_performance_evidence import RETRIEVED, USERNAME, _raw_path
+from test_performance_source_contracts import _create_legacy
 
 
 def _fixture(path: Path):
@@ -47,7 +54,231 @@ def _fixture(path: Path):
     return persisted, analysis, book, evidence
 
 
+def _run_batch_fixture(path: Path):
+    _, bundle_id = _create_legacy(path)
+    result = run_performance_source_batch(
+        path,
+        username=USERNAME,
+        bundle_id=bundle_id,
+        engine=LegalPositionEngine(),
+        clock=lambda: RETRIEVED,
+        max_games=2,
+    )
+    assert result.run_id is not None
+    run_id = result.run_id
+    persisted = read_persisted_performance_runs(path, run_ids=(run_id,))[0]
+    if persisted.source_receipt is None:
+        raise AssertionError("batch fixture requires a v2 run")
+    book = opening_book_for_moves(persisted.games[0].game.uci_game.moves)
+    evidence_pairs = tuple(
+        (
+            derive_game_classification_evidence(
+                analysis,
+                source_run_id=run_id,
+                engine_contract=persisted.engine,
+                book=book,
+                derived_at_utc=later_clock(),
+            ),
+            analysis,
+        )
+        for analysis in persisted.games
+    )
+    return persisted, book, evidence_pairs
+
+
 class ClassificationEvidenceTests(unittest.TestCase):
+    def test_validated_run_batch_replays_once_for_writes_and_once_at_clean_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lab.sqlite3"
+            _, book, pairs = _run_batch_fixture(path)
+            store = ClassificationEvidenceStore(path)
+            with patch(
+                "probability_lab.classification_evidence.read_persisted_performance_runs",
+                wraps=read_persisted_performance_runs,
+            ) as replay:
+                with store._validated_run_batch(pairs, book=book):
+                    first = store.record(
+                        pairs[0][0], source_analysis=pairs[0][1], book=book
+                    )
+                    second = store.record(
+                        pairs[1][0], source_analysis=pairs[1][1], book=book
+                    )
+
+            self.assertEqual(2, replay.call_count)
+            self.assertEqual(1, first["evidence_set"])
+            self.assertEqual(1, second["evidence_set"])
+
+    def test_validated_run_batch_requires_exact_identities_and_rejects_forgery(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lab.sqlite3"
+            _, book, pairs = _run_batch_fixture(path)
+            store = ClassificationEvidenceStore(path)
+            evidence, analysis = pairs[0]
+            equal_evidence = replace(evidence)
+            equal_analysis = replace(analysis)
+            equal_book = opening_book_for_moves(analysis.game.uci_game.moves)
+            other_store = ClassificationEvidenceStore(path)
+
+            with store._validated_run_batch((pairs[0],), book=book):
+                active = _ACTIVE_CLASSIFICATION_EVIDENCE_RUN_BATCH.get()
+                assert active is not None
+                forged = _ValidatedClassificationEvidenceRunBatch(
+                    store=active.store,
+                    run_id=active.run_id,
+                    book=active.book,
+                    expected_pairs=active.expected_pairs,
+                    remaining_source_game_ids=set(active.remaining_source_game_ids),
+                    generation_receipt=active.generation_receipt,
+                    entry_persisted_run=active.entry_persisted_run,
+                )
+                bypass = object.__new__(_ValidatedClassificationEvidenceRunBatch)
+                for name in (
+                    "store",
+                    "run_id",
+                    "book",
+                    "expected_pairs",
+                    "remaining_source_game_ids",
+                    "generation_receipt",
+                    "entry_persisted_run",
+                ):
+                    object.__setattr__(bypass, name, getattr(active, name))
+
+                attempts = (
+                    (store, equal_evidence, analysis, book, "outside"),
+                    (store, evidence, equal_analysis, book, "outside"),
+                    (store, evidence, analysis, equal_book, "another book"),
+                    (other_store, evidence, analysis, book, "another store"),
+                )
+                for target_store, item_evidence, item_analysis, item_book, error in attempts:
+                    with self.subTest(error=error):
+                        with self.assertRaisesRegex(ClassificationEvidenceError, error):
+                            target_store.record(
+                                item_evidence,
+                                source_analysis=item_analysis,
+                                book=item_book,
+                            )
+
+                for forged_batch in (forged, bypass, replace(active)):
+                    token = _ACTIVE_CLASSIFICATION_EVIDENCE_RUN_BATCH.set(forged_batch)
+                    try:
+                        with self.assertRaisesRegex(
+                            ClassificationEvidenceError, "untrusted"
+                        ):
+                            store.record(
+                                evidence, source_analysis=analysis, book=book
+                            )
+                    finally:
+                        _ACTIVE_CLASSIFICATION_EVIDENCE_RUN_BATCH.reset(token)
+
+                counts = store.record(evidence, source_analysis=analysis, book=book)
+                with self.assertRaisesRegex(
+                    ClassificationEvidenceError, "already consumed"
+                ):
+                    store.record(evidence, source_analysis=analysis, book=book)
+
+            with self.assertRaisesRegex(ClassificationEvidenceError, "untrusted|expired"):
+                active.consume(store, evidence, analysis, book)
+        self.assertEqual(1, counts["evidence_set"])
+
+    def test_validated_run_batch_rejects_mixed_duplicate_out_of_batch_and_oversize_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "lab.sqlite3"
+            _, book, pairs = _run_batch_fixture(path)
+            store = ClassificationEvidenceStore(path)
+            other_run_id, _ = create_legal_performance_run(
+                root / "other.sqlite3",
+                game_offset=1,
+            )
+            other = read_persisted_performance_runs(
+                root / "other.sqlite3", run_ids=(other_run_id,)
+            )[0]
+            other_analysis = other.games[0]
+            other_evidence = derive_game_classification_evidence(
+                other_analysis,
+                source_run_id=other.run_id,
+                engine_contract=other.engine,
+                book=book,
+                derived_at_utc=later_clock(),
+            )
+            with self.assertRaisesRegex(ClassificationEvidenceError, "requires one v2"):
+                with store._validated_run_batch(
+                    ((other_evidence, other_analysis),), book=book
+                ):
+                    self.fail("v1 source run was admitted")
+            with self.assertRaisesRegex(ClassificationEvidenceError, "mixes source runs"):
+                with store._validated_run_batch(
+                    (pairs[0], (other_evidence, other_analysis)), book=book
+                ):
+                    self.fail("mixed source runs were admitted")
+            with self.assertRaisesRegex(ClassificationEvidenceError, "repeats a source game"):
+                with store._validated_run_batch((pairs[0], pairs[0]), book=book):
+                    self.fail("duplicate game was admitted")
+            with self.assertRaisesRegex(ClassificationEvidenceError, "batch exceeds"):
+                with store._validated_run_batch(
+                    tuple(pairs[0] for _ in range(101)), book=book
+                ):
+                    self.fail("oversize batch was admitted")
+            with self.assertRaisesRegex(ClassificationEvidenceError, "batch exceeds"):
+                with store._validated_run_batch((), book=book):
+                    self.fail("empty batch was admitted")
+            with self.assertRaisesRegex(ClassificationEvidenceError, "pair is invalid"):
+                with store._validated_run_batch(((pairs[0][0], "not-analysis"),), book=book):
+                    self.fail("malformed pair was admitted")
+            with self.assertRaisesRegex(ClassificationEvidenceError, "outside"):
+                with store._validated_run_batch((pairs[0],), book=book):
+                    store.record(pairs[1][0], source_analysis=pairs[1][1], book=book)
+            with self.assertRaisesRegex(ClassificationEvidenceError, "before every"):
+                with store._validated_run_batch((pairs[0],), book=book):
+                    pass
+
+    def test_public_singleton_record_keeps_complete_v2_source_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lab.sqlite3"
+            _, book, pairs = _run_batch_fixture(path)
+            store = ClassificationEvidenceStore(path)
+            with patch(
+                "probability_lab.classification_evidence.read_persisted_performance_runs",
+                wraps=read_persisted_performance_runs,
+            ) as replay:
+                counts = store.record(
+                    pairs[0][0], source_analysis=pairs[0][1], book=book
+                )
+        self.assertEqual(1, replay.call_count)
+        self.assertEqual(1, counts["evidence_set"])
+
+    def test_validated_run_batch_rejects_source_mutation_before_use(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lab.sqlite3"
+            persisted, book, pairs = _run_batch_fixture(path)
+            store = ClassificationEvidenceStore(path)
+            raw_path = _raw_path(path, persisted.json_acquisition_id)
+            with self.assertRaisesRegex(
+                ClassificationEvidenceError, "source generation changed"
+            ):
+                with store._validated_run_batch((pairs[0],), book=book):
+                    raw_path.write_bytes(raw_path.read_bytes() + b" ")
+                    store.record(
+                        pairs[0][0], source_analysis=pairs[0][1], book=book
+                    )
+
+    def test_validated_run_batch_rejects_database_rebind_at_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "lab.sqlite3"
+            _, book, pairs = _run_batch_fixture(path)
+            store = ClassificationEvidenceStore(path)
+            replacement = root / "replacement.sqlite3"
+            with self.assertRaisesRegex(
+                ClassificationEvidenceError, "database path changed|source generation changed"
+            ):
+                with store._validated_run_batch((pairs[0],), book=book):
+                    store.record(
+                        pairs[0][0], source_analysis=pairs[0][1], book=book
+                    )
+                    replacement.write_bytes(path.read_bytes())
+                    os.replace(replacement, path)
+
     def test_bounded_id_resolution_is_exact_and_absence_is_not_a_claim(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "lab.sqlite3"

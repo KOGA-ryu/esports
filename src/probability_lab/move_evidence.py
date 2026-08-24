@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import closing
-from dataclasses import replace
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import json
 import os
@@ -11,17 +12,24 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+from typing import Iterator
 
 from probability_lab.canonical import canonical_json, semantic_id
 from probability_lab.domain import DomainValidationError, parse_utc_text, utc_text
 from probability_lab.ledger import LedgerConflictError, LedgerNotFoundError
 from probability_lab.performance import (
+    MAX_PERFORMANCE_BATCH_GAMES,
     PERFORMANCE_CONTRACT_VERSION,
     PerformanceEngineContract,
     PerformanceEvidenceError,
+    _PerformanceSourceGeneration,
+    _performance_source_generation,
 )
-from probability_lab.performance_replay import performance_row_content_hash
-from probability_lab.performance_replay import read_persisted_performance_runs
+from probability_lab.performance_replay import (
+    PersistedPerformanceRun,
+    performance_row_content_hash,
+    read_persisted_performance_runs,
+)
 from probability_lab.performance_run_contracts import (
     PerformanceRunContractError,
     performance_run_version,
@@ -50,6 +58,7 @@ MAX_MOVE_EVIDENCE_PLIES = 700
 MAX_MOVE_EVIDENCE_POSITIONS = MAX_MOVE_EVIDENCE_PLIES + 1
 MAX_MOVE_EVIDENCE_SMALL_CELL_BYTES = 64 * 1024
 MAX_MOVE_EVIDENCE_PV_CELL_BYTES = 2 * 1024 * 1024
+MAX_MOVE_EVIDENCE_RUN_BATCH_GAMES = MAX_PERFORMANCE_BATCH_GAMES
 
 _MOVE_EVIDENCE_ID_RE = re.compile(r"^move-game-evidence-v1:[0-9a-f]{64}$")
 
@@ -1332,6 +1341,270 @@ def _verify_v2_source_replay(
         raise LedgerConflictError("v2 move evidence source replay failed") from exc
 
 
+@dataclass(frozen=True, slots=True)
+class _MoveEvidenceRunGenerationReceipt:
+    """Exact source-file generation retained by one private v2 batch scope.
+
+    The derived-evidence tables are intentionally append-only during the
+    scope, so their file size and timestamps cannot remain fixed.  The direct
+    database binding (device, inode, owner, mode) and exact immutable raw
+    JSON/PGN generations must remain fixed instead.
+    """
+
+    run_id: str
+    persisted_run: PersistedPerformanceRun
+    json_content_hash: str
+    pgn_content_hash: str
+    source_generation: _PerformanceSourceGeneration
+
+    @property
+    def database_binding(self) -> tuple[int, int, int, int]:
+        return self.source_generation[0][:4]
+
+
+def _run_raw_content_hashes(
+    database_path: Path,
+    persisted: PersistedPerformanceRun,
+) -> tuple[str, str]:
+    """Read the two exact source hashes already authenticated by the replay."""
+
+    acquisition_ids = (
+        persisted.json_acquisition_id,
+        persisted.pgn_acquisition_id,
+    )
+    if len(set(acquisition_ids)) != len(acquisition_ids):
+        raise LedgerConflictError("move evidence batch source acquisitions collide")
+    try:
+        with closing(_connect(database_path, read_only=True)) as connection:
+            rows = connection.execute(
+                "SELECT acquisition_id, content_hash FROM source_observations_v2 "
+                "WHERE acquisition_id IN (?, ?) "
+                "AND length(CAST(acquisition_id AS BLOB)) <= ? "
+                "AND length(CAST(content_hash AS BLOB)) <= ? "
+                "ORDER BY acquisition_id",
+                (*acquisition_ids, MAX_MOVE_EVIDENCE_SMALL_CELL_BYTES, 64),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise LedgerConflictError(
+            "move evidence batch source hashes are unavailable"
+        ) from exc
+    hashes = {str(row["acquisition_id"]): str(row["content_hash"]) for row in rows}
+    if set(hashes) != set(acquisition_ids) or any(
+        re.fullmatch(r"[0-9a-f]{64}", value) is None for value in hashes.values()
+    ):
+        raise LedgerConflictError("move evidence batch source hashes are invalid")
+    return hashes[persisted.json_acquisition_id], hashes[persisted.pgn_acquisition_id]
+
+
+def _capture_move_evidence_run_generation(
+    database_path: Path,
+    persisted: PersistedPerformanceRun,
+) -> _MoveEvidenceRunGenerationReceipt:
+    """Capture immutable v2 source generations immediately after full replay."""
+
+    if persisted.source_receipt is None:
+        raise LedgerConflictError("move evidence batch source receipt is missing")
+    json_content_hash, pgn_content_hash = _run_raw_content_hashes(
+        database_path,
+        persisted,
+    )
+    try:
+        generation = _performance_source_generation(
+            _regular_database_path(database_path),
+            json_content_hash=json_content_hash,
+            pgn_content_hash=pgn_content_hash,
+        )
+    except Exception as exc:
+        raise LedgerConflictError(
+            "move evidence batch source generation is unavailable"
+        ) from exc
+    return _MoveEvidenceRunGenerationReceipt(
+        run_id=persisted.run_id,
+        persisted_run=persisted,
+        json_content_hash=json_content_hash,
+        pgn_content_hash=pgn_content_hash,
+        source_generation=generation,
+    )
+
+
+def _require_move_evidence_run_generation_current(
+    database_path: Path,
+    receipt: _MoveEvidenceRunGenerationReceipt,
+) -> None:
+    """Reject source/raw mutation or direct-file rebind around a fast write."""
+
+    try:
+        current = _performance_source_generation(
+            _regular_database_path(database_path),
+            json_content_hash=receipt.json_content_hash,
+            pgn_content_hash=receipt.pgn_content_hash,
+        )
+    except Exception as exc:
+        raise LedgerConflictError(
+            "move evidence batch source generation is unavailable"
+        ) from exc
+    if current[0][:4] != receipt.database_binding:
+        raise LedgerConflictError("move evidence batch database binding changed")
+    if current[1:] != receipt.source_generation[1:]:
+        raise LedgerConflictError("move evidence batch raw source generation changed")
+
+
+def _verify_move_evidence_run_batch_exit(
+    database_path: Path,
+    receipt: _MoveEvidenceRunGenerationReceipt,
+) -> None:
+    """Complete the scope with one current replay and source-generation check."""
+
+    _require_move_evidence_run_generation_current(database_path, receipt)
+    try:
+        replayed = read_persisted_performance_runs(
+            database_path,
+            run_ids=(receipt.run_id,),
+        )
+    except Exception as exc:
+        raise LedgerConflictError(
+            "move evidence batch source replay changed before scope exit"
+        ) from exc
+    if len(replayed) != 1 or replayed[0] != receipt.persisted_run:
+        raise LedgerConflictError(
+            "move evidence batch source replay changed before scope exit"
+        )
+    _require_move_evidence_run_generation_current(database_path, receipt)
+
+
+@dataclass(slots=True)
+class _ValidatedMoveEvidenceRunBatch:
+    """One-use exact v2 replay proof scoped to one store instance."""
+
+    store: object
+    run_id: str
+    evidence_by_id: dict[str, MoveGameEvidence]
+    generation_receipt: _MoveEvidenceRunGenerationReceipt
+    remaining_evidence_ids: set[str] = field(default_factory=set)
+
+    def consume(self, store: object, evidence: MoveGameEvidence) -> None:
+        if (
+            _ACTIVE_MOVE_EVIDENCE_RUN_BATCH.get() is not self
+            or _TRUSTED_MOVE_EVIDENCE_RUN_BATCHES.get(id(self)) is not self
+        ):
+            raise MoveVocabularyError(
+                "move evidence batch is untrusted or expired"
+            )
+        if self.store is not store:
+            raise MoveVocabularyError("move evidence batch belongs to another store")
+        _require_move_evidence_run_generation_current(
+            store.database_path,
+            self.generation_receipt,
+        )
+        expected = self.evidence_by_id.get(evidence.evidence_id)
+        if expected is None or expected is not evidence:
+            raise MoveVocabularyError("move evidence is outside the validated batch")
+        if evidence.evidence_id not in self.remaining_evidence_ids:
+            raise MoveVocabularyError("move evidence batch entry was already consumed")
+        self.remaining_evidence_ids.remove(evidence.evidence_id)
+
+    def recheck_after_record(self, store: object) -> None:
+        if (
+            _ACTIVE_MOVE_EVIDENCE_RUN_BATCH.get() is not self
+            or _TRUSTED_MOVE_EVIDENCE_RUN_BATCHES.get(id(self)) is not self
+        ):
+            raise MoveVocabularyError(
+                "move evidence batch is untrusted or expired"
+            )
+        if self.store is not store:
+            raise MoveVocabularyError("move evidence batch belongs to another store")
+        _require_move_evidence_run_generation_current(
+            store.database_path,
+            self.generation_receipt,
+        )
+
+
+_ACTIVE_MOVE_EVIDENCE_RUN_BATCH: ContextVar[_ValidatedMoveEvidenceRunBatch | None] = (
+    ContextVar("active_move_evidence_run_batch", default=None)
+)
+# A lexical ContextVar alone cannot distinguish the object issued by
+# ``_validated_run_batch`` from a structurally copied private dataclass.  Keep
+# the capability registry deliberately short-lived: it contains only a batch
+# owned by a live context manager and is removed on every exit path.
+_TRUSTED_MOVE_EVIDENCE_RUN_BATCHES: dict[int, _ValidatedMoveEvidenceRunBatch] = {}
+
+
+def _validate_move_evidence_run_batch(
+    database_path: Path,
+    evidences: tuple[MoveGameEvidence, ...],
+) -> tuple[
+    str,
+    dict[str, MoveGameEvidence],
+    _MoveEvidenceRunGenerationReceipt,
+]:
+    """Authenticate one bounded v2 run and each exact proposed evidence value."""
+
+    if (
+        type(evidences) is not tuple
+        or not 1 <= len(evidences) <= MAX_MOVE_EVIDENCE_RUN_BATCH_GAMES
+    ):
+        raise MoveVocabularyError("move evidence batch size is outside its bound")
+    if not all(isinstance(item, MoveGameEvidence) for item in evidences):
+        raise MoveVocabularyError("move evidence batch requires MoveGameEvidence")
+    for evidence in evidences:
+        _require_bounds(evidence)
+        _require_input_cell_bounds(evidence)
+    run_ids = {item.source_run_id for item in evidences}
+    game_ids = {item.source_game_id for item in evidences}
+    evidence_ids = {item.evidence_id for item in evidences}
+    if len(run_ids) != 1:
+        raise MoveVocabularyError("move evidence batch cannot mix source runs")
+    if len(game_ids) != len(evidences) or len(evidence_ids) != len(evidences):
+        raise MoveVocabularyError("move evidence batch contains duplicate games")
+    run_id = evidences[0].source_run_id
+    try:
+        if performance_run_version(run_id) != 2:
+            raise MoveVocabularyError("move evidence batch requires one v2 source run")
+    except PerformanceRunContractError as exc:
+        raise MoveVocabularyError("move evidence batch source_run_id is malformed") from exc
+    try:
+        persisted_rows = read_persisted_performance_runs(
+            database_path,
+            run_ids=(run_id,),
+        )
+        if len(persisted_rows) != 1:
+            raise LedgerConflictError("move evidence batch source replay is ambiguous")
+        persisted = persisted_rows[0]
+        if persisted.run_id != run_id or persisted.source_receipt is None:
+            raise LedgerConflictError(
+                "move evidence batch is not bound to one source-replayed run"
+            )
+        analyses = {item.game.source_game_id: item for item in persisted.games}
+        if len(analyses) != len(persisted.games):
+            raise LedgerConflictError("move evidence batch source replay repeats a game")
+        expected_by_id: dict[str, MoveGameEvidence] = {}
+        for evidence in evidences:
+            analysis = analyses.get(evidence.source_game_id)
+            if analysis is None or persisted.engine.config_id != evidence.source_engine_config_id:
+                raise LedgerConflictError(
+                    "move evidence batch game is absent from its source-replayed run"
+                )
+            expected = derive_move_game_evidence(
+                analysis,
+                source_run_id=persisted.run_id,
+                engine_contract=persisted.engine,
+                derived_at_utc=evidence.derived_at_utc,
+                vocabulary=evidence.parameters,
+            )
+            if expected != evidence:
+                raise LedgerConflictError(
+                    "move evidence batch differs from its complete source replay"
+                )
+            expected_by_id[evidence.evidence_id] = evidence
+        return (
+            run_id,
+            expected_by_id,
+            _capture_move_evidence_run_generation(database_path, persisted),
+        )
+    except (LedgerConflictError, LedgerNotFoundError, MoveVocabularyError) as exc:
+        raise LedgerConflictError("move evidence batch source replay failed") from exc
+
+
 def _verify_recorded_move_snapshot(
     connection: sqlite3.Connection,
     evidence: MoveGameEvidence,
@@ -1461,12 +1734,61 @@ class MoveEvidenceStore:
                     + f"('{MOVE_EVIDENCE_INSERT_GUARD_MIGRATION_ID}');\nCOMMIT;"
                 )
 
+    @contextmanager
+    def _validated_run_batch(
+        self,
+        evidences: tuple[MoveGameEvidence, ...],
+    ) -> Iterator[MoveEvidenceStore]:
+        """Authenticate one v2 run once, then consume exact per-game writes.
+
+        The context is intentionally one-use and store-instance-bound.  It
+        replaces only the duplicate complete source replay in ``record``;
+        every ``record`` call still opens its own transaction and executes the
+        existing upstream and persisted-snapshot validators.
+        """
+
+        if _ACTIVE_MOVE_EVIDENCE_RUN_BATCH.get() is not None:
+            raise MoveVocabularyError("move evidence run batches cannot be nested")
+        run_id, evidence_by_id, generation_receipt = _validate_move_evidence_run_batch(
+            self.database_path,
+            evidences,
+        )
+        batch = _ValidatedMoveEvidenceRunBatch(
+            store=self,
+            run_id=run_id,
+            evidence_by_id=evidence_by_id,
+            generation_receipt=generation_receipt,
+            remaining_evidence_ids=set(evidence_by_id),
+        )
+        _TRUSTED_MOVE_EVIDENCE_RUN_BATCHES[id(batch)] = batch
+        token = _ACTIVE_MOVE_EVIDENCE_RUN_BATCH.set(batch)
+        try:
+            yield self
+        except BaseException:
+            raise
+        else:
+            if batch.remaining_evidence_ids:
+                raise MoveVocabularyError(
+                    "move evidence batch exited before every entry was consumed"
+                )
+            _verify_move_evidence_run_batch_exit(
+                self.database_path,
+                batch.generation_receipt,
+            )
+        finally:
+            _ACTIVE_MOVE_EVIDENCE_RUN_BATCH.reset(token)
+            _TRUSTED_MOVE_EVIDENCE_RUN_BATCHES.pop(id(batch), None)
+
     def record(self, evidence: MoveGameEvidence) -> dict[str, int]:
         if not isinstance(evidence, MoveGameEvidence):
             raise MoveVocabularyError("record requires MoveGameEvidence")
         _require_bounds(evidence)
         _require_input_cell_bounds(evidence)
-        _verify_v2_source_replay(self.database_path, evidence)
+        active_batch = _ACTIVE_MOVE_EVIDENCE_RUN_BATCH.get()
+        if active_batch is not None:
+            active_batch.consume(self, evidence)
+        else:
+            _verify_v2_source_replay(self.database_path, evidence)
         parameters = evidence.parameters
         evidence_id = evidence.evidence_id
         counts = {
@@ -1550,6 +1872,8 @@ class MoveEvidenceStore:
                         )
                     )
                 _verify_recorded_move_snapshot(connection, evidence)
+        if active_batch is not None:
+            active_batch.recheck_after_record(self)
         return counts
 
 

@@ -87,7 +87,7 @@ The operational derivation timestamp is not part of the semantic evidence ID.
 On an identical replay, the first timestamp is preserved and every inserted
 row count is zero.
 
-## One-game orchestration
+## Run-scoped orchestration
 
 `run_analysis_pipeline(...)` takes:
 
@@ -98,10 +98,26 @@ row count is zero.
 - a UTC clock callable.
 
 It first validates and reconstructs the selected runs without mutation, then
-installs the two additive evidence schemas and processes one game at a time.
-For each game it derives and records both
-move-vocabulary evidence and chess/opening-classification evidence. It never
+installs the two additive evidence schemas. Within each run it prepares every
+game's two deterministic evidence objects, including the single shared clock
+decision for that game, before recording the layers independently. It never
 receives an engine object, so this path cannot accidentally rerun Stockfish.
+
+For v2 performance runs, each layer uses a private, one-use run scope. The
+scope performs a bounded complete source replay for the run, freshly derives
+the expected evidence, and binds the exact store, book where applicable,
+source analysis, and evidence object identities. It then removes only the
+redundant per-game full-source replay. Every game still owns its original
+SQLite transaction, upstream-row verification, idempotent insert checks, and
+complete persisted-snapshot verification. Ordinary public `record(...)`
+calls outside this lexical scope continue to perform their own complete source
+replay. The scope is neither serializable nor a public persistence receipt.
+
+The source/database/raw-file generation is checked around scoped writes and
+again when the scope closes. Before `run_analysis_pipeline(...)` returns a
+result, it repeats the selected performance replay and requires it to equal the
+initial reconstruction. A source mutation may therefore leave already-valid
+append-only rows, but it cannot produce a successful pipeline result.
 
 Each layer reports `inserted`, `existing`, or `error`, its semantic evidence
 ID when available, exact inserted-row counts, and a bounded diagnostic on
@@ -109,11 +125,11 @@ failure. The game status is `error` if either independent layer fails,
 `inserted` if at least one layer inserted new evidence and neither failed, and
 `existing` only when both layers were already present.
 
-The two layers use independent SQLite transactions. A failure in the second
-layer does not pretend to roll back a successful first layer; that partial
-state is explicit in the per-layer audit and processing continues with the
-next game. Re-running the same inputs safely converges through semantic
-idempotency.
+The two layers use independent SQLite transactions and independent run-scoped
+source proofs. A failure in one layer does not authorize, suppress, or pretend
+to roll back the other. Partial progress is explicit in the per-layer audit
+and processing continues with the next game. Re-running the same inputs safely
+converges through semantic idempotency.
 
 The clock is called only when at least one semantic evidence layer is absent.
 If both exact evidence IDs already exist, the pipeline validates those records

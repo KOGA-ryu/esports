@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from contextlib import closing
 import itertools
 from pathlib import Path
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from analysis_integration_support import (
+    LegalPositionEngine,
     create_legal_performance_run,
     later_clock,
     opening_book_for_moves,
@@ -25,7 +27,25 @@ from probability_lab.move_vocabulary import (
     MoveVocabularyParameters,
     derive_move_game_evidence,
 )
+from probability_lab.performance_evidence import run_performance_source_batch
 from probability_lab.performance_replay import read_persisted_performance_runs
+from test_performance_evidence import RETRIEVED, USERNAME
+from test_performance_source_contracts import _create_legacy
+
+
+def _create_v2_legal_performance_run(path: Path, *, max_games: int = 2) -> str:
+    _, bundle_id = _create_legacy(path)
+    result = run_performance_source_batch(
+        path,
+        username=USERNAME,
+        bundle_id=bundle_id,
+        engine=LegalPositionEngine(),
+        clock=lambda: RETRIEVED,
+        max_games=max_games,
+    )
+    if result.run_id is None:
+        raise AssertionError("v2 analysis pipeline fixture did not persist a run")
+    return result.run_id
 
 
 class AnalysisPipelineTests(unittest.TestCase):
@@ -225,6 +245,116 @@ class AnalysisPipelineTests(unittest.TestCase):
         self.assertEqual(1, clock_calls)
         self.assertEqual(1, move_derivation.call_count)
         self.assertEqual(1, classification_derivation.call_count)
+
+    def test_v2_pipeline_replay_count_is_constant_per_multi_game_run(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lab.sqlite3"
+            run_id = _create_v2_legal_performance_run(path)
+            persisted = read_persisted_performance_runs(path, run_ids=(run_id,))[0]
+            book = opening_book_for_moves(
+                persisted.games[0].game.uci_game.moves
+            )
+            with (
+                patch(
+                    "probability_lab.move_evidence.read_persisted_performance_runs",
+                    wraps=read_persisted_performance_runs,
+                ) as move_replay,
+                patch(
+                    "probability_lab.classification_evidence.read_persisted_performance_runs",
+                    wraps=read_persisted_performance_runs,
+                ) as classification_replay,
+                patch(
+                    "probability_lab.analysis_pipeline.read_persisted_performance_runs",
+                    wraps=read_persisted_performance_runs,
+                ) as pipeline_replay,
+            ):
+                result = run_analysis_pipeline(
+                    path,
+                    run_ids=(run_id,),
+                    opening_book=book,
+                    move_vocabulary=MoveVocabularyParameters(),
+                    clock=later_clock,
+                )
+
+        self.assertEqual(2, result.inserted_games)
+        self.assertEqual(0, result.error_games)
+        self.assertEqual(2, move_replay.call_count)
+        self.assertEqual(2, classification_replay.call_count)
+        self.assertEqual(2, pipeline_replay.call_count)
+
+    def test_batch_verifier_failure_is_bounded_to_its_layer(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lab.sqlite3"
+            run_id = _create_v2_legal_performance_run(path)
+            persisted = read_persisted_performance_runs(path, run_ids=(run_id,))[0]
+            book = opening_book_for_moves(
+                persisted.games[0].game.uci_game.moves
+            )
+            with patch.object(
+                MoveEvidenceStore,
+                "_validated_run_batch",
+                side_effect=RuntimeError("move run replay failed"),
+            ):
+                result = run_analysis_pipeline(
+                    path,
+                    run_ids=(run_id,),
+                    opening_book=book,
+                    move_vocabulary=MoveVocabularyParameters(),
+                    clock=later_clock,
+                )
+
+        self.assertEqual(2, result.error_games)
+        for game in result.games:
+            self.assertEqual("error", game.move_vocabulary.status)
+            self.assertIn(
+                "move run replay failed", game.move_vocabulary.error_message or ""
+            )
+            self.assertEqual("inserted", game.chess_classification.status)
+
+    def test_final_source_replay_must_equal_the_initial_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lab.sqlite3"
+            run_id, _ = create_legal_performance_run(path)
+            persisted = read_persisted_performance_runs(path, run_ids=(run_id,))[0]
+            book = opening_book_for_moves(
+                persisted.games[0].game.uci_game.moves
+            )
+            replay_calls = 0
+
+            def crossed_replay(*args, **kwargs):
+                nonlocal replay_calls
+                replay_calls += 1
+                selected = read_persisted_performance_runs(*args, **kwargs)
+                if replay_calls == 2:
+                    return (
+                        replace(
+                            selected[0],
+                            recorded_at_utc=(
+                                selected[0].recorded_at_utc + timedelta(seconds=1)
+                            ),
+                        ),
+                    )
+                return selected
+
+            with (
+                patch(
+                    "probability_lab.analysis_pipeline.read_persisted_performance_runs",
+                    side_effect=crossed_replay,
+                ),
+                self.assertRaisesRegex(
+                    pipeline.AnalysisPipelineError,
+                    "sources changed during analysis persistence",
+                ),
+            ):
+                run_analysis_pipeline(
+                    path,
+                    run_ids=(run_id,),
+                    opening_book=book,
+                    move_vocabulary=MoveVocabularyParameters(),
+                    clock=later_clock,
+                )
+
+        self.assertEqual(2, replay_calls)
 
     def test_prefetch_rejects_an_oversized_persisted_root_selector(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

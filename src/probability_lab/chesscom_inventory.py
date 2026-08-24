@@ -44,10 +44,13 @@ from probability_lab.chesscom_variant_quarantine import (
     CHESSCOM_STANDARD_SUBSET_PGN_PARSER_VERSION,
     ChessComMonthlyJsonStandardSubset,
     ChessComMonthlyPgnStandardSubset,
+    _JsonQuarantineRoutingFact,
+    _PgnQuarantineRoutingFact,
     _json_game_row,
+    _parse_chesscom_month_json_standard_subset_with_routing,
+    _parse_chesscom_month_pgn_standard_subset_core,
+    _parse_chesscom_month_pgn_standard_subset_with_routing,
     _pgn_game_row,
-    parse_chesscom_month_json_standard_subset,
-    parse_chesscom_month_pgn_standard_subset,
 )
 from probability_lab.chesscom_bundle_contracts import (
     CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1,
@@ -79,6 +82,7 @@ MAX_CHESSCOM_INVENTORY_CANDIDATE_ROWS: Final = 2_000
 MAX_CHESSCOM_INVENTORY_SQLITE_LENGTH: Final = 4 * 1024 * 1024
 MAX_CHESSCOM_INVENTORY_TOTAL_RAW_BYTES: Final = 256 * 1024 * 1024
 MAX_CHESSCOM_INVENTORY_TOTAL_GAMES: Final = 250_000
+_MAX_CHESSCOM_INVENTORY_TOTAL_QUARANTINE_ROUTING_FACTS: Final = 250_000
 _MAX_SMALL_CELL_BYTES: Final = 64 * 1024
 _MAX_ROUTING_CELL_BYTES: Final = 1024
 
@@ -461,6 +465,33 @@ class _LoadedRawMember:
     body: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class _VerifiedBundleQuarantineRouting:
+    json_parsed_at_utc: datetime
+    pgn_parsed_at_utc: datetime
+    json_admitted_members: tuple[tuple[int, str], ...]
+    pgn_admitted_members: tuple[tuple[int, str], ...]
+    json_quarantines: tuple[_JsonQuarantineRoutingFact, ...]
+    pgn_quarantines: tuple[_PgnQuarantineRoutingFact, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _TrustedChessComBundleQuarantineRouting:
+    trusted_bundle: TrustedChessComMonthBundle
+    json_parsed_at_utc: datetime
+    pgn_parsed_at_utc: datetime
+    json_admitted_members: tuple[tuple[int, str], ...]
+    pgn_admitted_members: tuple[tuple[int, str], ...]
+    json_quarantines: tuple[_JsonQuarantineRoutingFact, ...]
+    pgn_quarantines: tuple[_PgnQuarantineRoutingFact, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _TrustedChessComBundleQuarantineRoutingReplay:
+    inventory: TrustedChessComBundleInventory
+    routing: _TrustedChessComBundleQuarantineRouting
+
+
 def _parse_canonical_utc(value: object, field_name: str) -> datetime:
     text = _bounded_text(value, field_name)
     try:
@@ -585,7 +616,11 @@ def _validate_candidate_row(
 
 
 def _candidate_scope(
-    *, username: str, year: int | None, month: int | None
+    *,
+    username: str,
+    year: int | None,
+    month: int | None,
+    exact_bundle_id: str | None = None,
 ) -> tuple[tuple[str, ...], tuple[object, ...]]:
     contract_clauses: list[str] = []
     contract_parameters: list[object] = []
@@ -611,6 +646,9 @@ def _candidate_scope(
     if month is not None:
         conditions.append("b.month = ?")
         parameters.append(month)
+    if exact_bundle_id is not None:
+        conditions.append("b.bundle_id = ?")
+        parameters.append(exact_bundle_id)
     return tuple(conditions), tuple(parameters)
 
 
@@ -620,9 +658,13 @@ def _select_candidate_headers(
     username: str,
     year: int | None,
     month: int | None,
+    exact_bundle_id: str | None = None,
 ) -> tuple[tuple[sqlite3.Row, datetime], ...]:
     conditions, parameters = _candidate_scope(
-        username=username, year=year, month=month
+        username=username,
+        year=year,
+        month=month,
+        exact_bundle_id=exact_bundle_id,
     )
     columns = (
         "bundle_id",
@@ -1094,7 +1136,13 @@ def _verify_loaded_bundle(
     loaded: dict[str, _LoadedRawMember],
     *,
     remaining_game_budget: int,
-) -> tuple[int, datetime, datetime]:
+    require_quarantine_routing: bool,
+) -> tuple[
+    int,
+    datetime,
+    datetime,
+    _VerifiedBundleQuarantineRouting | None,
+]:
     """Reparse retained bytes and exactly reconstruct every strict-v3 row."""
 
     try:
@@ -1111,6 +1159,7 @@ def _verify_loaded_bundle(
             row,
             loaded,
             remaining_game_budget=remaining_game_budget,
+            require_quarantine_routing=require_quarantine_routing,
         )
     if contract.source_replay_strategy != CHESSCOM_LEGACY_FULL_MONTH_REPLAY_V1:
         raise ChessComInventoryError("strict bundle parser contract is unsupported")
@@ -1180,6 +1229,35 @@ def _verify_loaded_bundle(
             raise ChessComInventoryError(
                 "strict source validation item count is inconsistent"
             )
+    legacy_parse_times: dict[tuple[str, str], datetime] = {}
+    for acquisition_id, parser_version in (
+        (str(row["json_acquisition_id"]), CHESSCOM_MONTH_JSON_PARSER_VERSION),
+        (str(row["pgn_acquisition_id"]), CHESSCOM_MONTH_PGN_PARSER_VERSION),
+    ):
+        parse_time_rows = connection.execute(
+            "SELECT parsed_at_utc FROM chesscom_parsed_observations_v2 "
+            "WHERE acquisition_id = ? AND parser_version = ? LIMIT 2",
+            (acquisition_id, parser_version),
+        ).fetchall()
+        if len(parse_time_rows) != 1:
+            raise ChessComInventoryError(
+                "legacy parse chronology receipt is incomplete"
+            )
+        legacy_parse_times[(acquisition_id, parser_version)] = (
+            _parse_canonical_utc(
+                parse_time_rows[0]["parsed_at_utc"], "legacy parsed_at_utc"
+            )
+        )
+    json_parsed_at = legacy_parse_times[
+        (str(row["json_acquisition_id"]), CHESSCOM_MONTH_JSON_PARSER_VERSION)
+    ]
+    pgn_parsed_at = legacy_parse_times[
+        (str(row["pgn_acquisition_id"]), CHESSCOM_MONTH_PGN_PARSER_VERSION)
+    ]
+    if json_parsed_at != json_retrieved or pgn_parsed_at != pgn_retrieved:
+        raise ChessComInventoryError(
+            "legacy parse chronology differs from its exact retrieval clock"
+        )
     _verify_parsed_summary(
         connection,
         acquisition_id=str(row["json_acquisition_id"]),
@@ -1189,7 +1267,7 @@ def _verify_loaded_bundle(
         year=json_parsed.year,
         month=json_parsed.month,
         item_count=item_count,
-        parsed_at_utc=json_retrieved,
+        parsed_at_utc=json_parsed_at,
     )
     _verify_parsed_summary(
         connection,
@@ -1200,7 +1278,7 @@ def _verify_loaded_bundle(
         year=pgn_parsed.year,
         month=pgn_parsed.month,
         item_count=item_count,
-        parsed_at_utc=pgn_retrieved,
+        parsed_at_utc=pgn_parsed_at,
     )
     json_rows = [
         {
@@ -1403,7 +1481,25 @@ def _verify_loaded_bundle(
         item_count=item_count,
         created_at_utc=created_at_text,
     )
-    return item_count, json_retrieved, pgn_retrieved
+    return (
+        item_count,
+        json_retrieved,
+        pgn_retrieved,
+        _VerifiedBundleQuarantineRouting(
+            json_parsed_at_utc=json_parsed_at,
+            pgn_parsed_at_utc=pgn_parsed_at,
+            json_admitted_members=tuple(
+                (record_number, game.source_game_id)
+                for record_number, game in enumerate(json_parsed.games, start=1)
+            ),
+            pgn_admitted_members=tuple(
+                (record_number, game.source_game_id)
+                for record_number, game in enumerate(pgn_parsed.games, start=1)
+            ),
+            json_quarantines=(),
+            pgn_quarantines=(),
+        ) if require_quarantine_routing else None,
+    )
 
 
 def _verify_subset_parse_receipt(
@@ -1527,7 +1623,13 @@ def _verify_loaded_standard_subset_bundle(
     loaded: dict[str, _LoadedRawMember],
     *,
     remaining_game_budget: int,
-) -> tuple[int, datetime, datetime]:
+    require_quarantine_routing: bool,
+) -> tuple[
+    int,
+    datetime,
+    datetime,
+    _VerifiedBundleQuarantineRouting | None,
+]:
     username = str(row["username"])
     year = row["year"]
     month = row["month"]
@@ -1543,12 +1645,22 @@ def _verify_loaded_standard_subset_bundle(
     if json_member.source_kind != "json" or pgn_member.source_kind != "pgn":
         raise ChessComInventoryError("subset raw bundle member kind is inconsistent")
     try:
-        json_parsed = parse_chesscom_month_json_standard_subset(
+        json_replay = _parse_chesscom_month_json_standard_subset_with_routing(
             json_member.body, request_contract=json_request
         )
-        pgn_parsed = parse_chesscom_month_pgn_standard_subset(
-            pgn_member.body, request_contract=pgn_request
-        )
+        if require_quarantine_routing:
+            pgn_replay = _parse_chesscom_month_pgn_standard_subset_with_routing(
+                pgn_member.body,
+                request_contract=pgn_request,
+            )
+        else:
+            pgn_replay = _parse_chesscom_month_pgn_standard_subset_core(
+                pgn_member.body,
+                request_contract=pgn_request,
+                project_quarantine_routing=False,
+            )
+        json_parsed = json_replay.parsed
+        pgn_parsed = pgn_replay.parsed
     except Exception as exc:
         raise ChessComInventoryError(
             "subset raw Chess.com members do not parse under pinned parsers"
@@ -1805,7 +1917,31 @@ def _verify_loaded_standard_subset_bundle(
         quarantined_count=len(quarantined_ids),
         created_at_utc=created_at_text,
     )
-    return item_count, json_retrieved, pgn_retrieved
+    return (
+        item_count,
+        json_retrieved,
+        pgn_retrieved,
+        _VerifiedBundleQuarantineRouting(
+            json_parsed_at_utc=json_parsed_at,
+            pgn_parsed_at_utc=pgn_parsed_at,
+            json_admitted_members=tuple(
+                zip(
+                    json_parsed.game_record_numbers,
+                    (game.source_game_id for game in json_parsed.games),
+                    strict=True,
+                )
+            ),
+            pgn_admitted_members=tuple(
+                zip(
+                    pgn_parsed.game_record_numbers,
+                    (game.source_game_id for game in pgn_parsed.games),
+                    strict=True,
+                )
+            ),
+            json_quarantines=json_replay.quarantine_routing_facts,
+            pgn_quarantines=pgn_replay.quarantine_routing_facts,
+        ) if require_quarantine_routing else None,
+    )
 
 
 def _verify_schema(connection: sqlite3.Connection) -> None:
@@ -1854,27 +1990,28 @@ def _verify_schema(connection: sqlite3.Connection) -> None:
             raise ChessComInventoryError("database has no subset quarantine migration")
 
 
-def read_trusted_chesscom_bundle_inventory(
+def _read_trusted_chesscom_bundle_inventory_replay(
     database_path: Path,
     *,
     username: str,
-    year: int | None = None,
-    month: int | None = None,
-    max_bundles: int = 24,
-) -> TrustedChessComBundleInventory:
-    """Read exact validated/non-divergent bundles without writes or collection.
-
-    The function opens a direct SQLite file in ``mode=ro``, enables
-    ``query_only``, and performs schema admission, selection, raw evidence
-    preflight, full raw reparse, and result construction in one transaction.
-    ``max_bundles + 1`` rows are verified so the truncation bit is authoritative.
-    """
-
+    year: int | None,
+    month: int | None,
+    max_bundles: int,
+    exact_bundle_id: str | None,
+) -> tuple[
+    TrustedChessComBundleInventory,
+    tuple[_TrustedChessComBundleQuarantineRouting, ...],
+]:
+    """Shared retained-byte replay for public inventory and private routing."""
     try:
         canonical_username = ChessComRequest.archives(username).canonical_username
     except (DomainValidationError, TypeError) as exc:
         raise ChessComInventoryError("username is invalid") from exc
     _validate_year_month(year, month)
+    if exact_bundle_id is not None:
+        exact_bundle_id = _require_identity(
+            exact_bundle_id, _BUNDLE_ID_RE, "bundle_id"
+        )
     if (
         isinstance(max_bundles, bool)
         or not isinstance(max_bundles, int)
@@ -1905,8 +2042,17 @@ def read_trusted_chesscom_bundle_inventory(
                 username=canonical_username,
                 year=year,
                 month=month,
+                exact_bundle_id=exact_bundle_id,
             )
-            selected_headers = candidate_headers[: max_bundles + 1]
+            if exact_bundle_id is not None and len(candidate_headers) != 1:
+                raise ChessComInventoryError(
+                    "exact bundle_id did not resolve one validated source bundle"
+                )
+            selected_headers = (
+                candidate_headers
+                if exact_bundle_id is not None
+                else candidate_headers[: max_bundles + 1]
+            )
             rows = _load_candidate_rows(
                 connection,
                 tuple(str(item[0]["bundle_id"]) for item in selected_headers),
@@ -1949,7 +2095,11 @@ def read_trusted_chesscom_bundle_inventory(
                 }
 
                 verified: list[TrustedChessComMonthBundle] = []
+                routing_by_bundle: dict[
+                    str, _TrustedChessComBundleQuarantineRouting
+                ] = {}
                 total_games = 0
+                total_quarantine_routing_facts = 0
                 for row, (created, expected_json_time, expected_pgn_time) in zip(
                     rows, timestamps, strict=True
                 ):
@@ -1957,6 +2107,7 @@ def read_trusted_chesscom_bundle_inventory(
                         actual_game_count,
                         json_retrieved,
                         pgn_retrieved,
+                        verified_routing,
                     ) = _verify_loaded_bundle(
                         connection,
                         row,
@@ -1964,6 +2115,7 @@ def read_trusted_chesscom_bundle_inventory(
                         remaining_game_budget=(
                             MAX_CHESSCOM_INVENTORY_TOTAL_GAMES - total_games
                         ),
+                        require_quarantine_routing=(exact_bundle_id is not None),
                     )
                     if (
                         json_retrieved != expected_json_time
@@ -1972,59 +2124,95 @@ def read_trusted_chesscom_bundle_inventory(
                         raise ChessComInventoryError(
                             "source retrieval chronology changed inside one snapshot"
                         )
+                    if verified_routing is not None:
+                        total_quarantine_routing_facts += len(
+                            verified_routing.json_quarantines
+                        ) + len(verified_routing.pgn_quarantines)
+                        if (
+                            total_quarantine_routing_facts
+                            > _MAX_CHESSCOM_INVENTORY_TOTAL_QUARANTINE_ROUTING_FACTS
+                        ):
+                            raise ChessComInventoryError(
+                                "inventory quarantine routing facts exceed their aggregate bound"
+                            )
                     total_games += actual_game_count
-                    verified.append(
-                        TrustedChessComMonthBundle(
-                            bundle_id=str(row["bundle_id"]),
-                            username=str(row["username"]),
-                            year=int(row["year"]),
-                            month=int(row["month"]),
-                            json_acquisition_id=str(row["json_acquisition_id"]),
-                            pgn_acquisition_id=str(row["pgn_acquisition_id"]),
-                            json_content_hash=str(row["json_content_hash"]),
-                            pgn_content_hash=str(row["pgn_content_hash"]),
+                    trusted = TrustedChessComMonthBundle(
+                        bundle_id=str(row["bundle_id"]),
+                        username=str(row["username"]),
+                        year=int(row["year"]),
+                        month=int(row["month"]),
+                        json_acquisition_id=str(row["json_acquisition_id"]),
+                        pgn_acquisition_id=str(row["pgn_acquisition_id"]),
+                        json_content_hash=str(row["json_content_hash"]),
+                        pgn_content_hash=str(row["pgn_content_hash"]),
+                        json_parser_version=str(row["json_parser_version"]),
+                        pgn_parser_version=str(row["pgn_parser_version"]),
+                        trust_contract_version=str(row["trust_contract_version"]),
+                        source_classifier_version=CHESSCOM_CLASSIFIER_VERSION,
+                        assessor_version=resolve_chesscom_bundle_contract(
                             json_parser_version=str(row["json_parser_version"]),
                             pgn_parser_version=str(row["pgn_parser_version"]),
-                            trust_contract_version=str(
-                                row["trust_contract_version"]
-                            ),
-                            source_classifier_version=CHESSCOM_CLASSIFIER_VERSION,
-                            assessor_version=resolve_chesscom_bundle_contract(
-                                json_parser_version=str(row["json_parser_version"]),
-                                pgn_parser_version=str(row["pgn_parser_version"]),
-                                trust_contract_version=str(
-                                    row["trust_contract_version"]
-                                ),
-                            ).assessor_version,
-                            created_at_utc=created,
-                            json_retrieved_at_utc=json_retrieved,
-                            pgn_retrieved_at_utc=pgn_retrieved,
-                            game_count=actual_game_count,
-                            bundle_dispositions=_EXACT_DISPOSITIONS,
-                            json_dispositions=_EXACT_DISPOSITIONS,
-                            pgn_dispositions=_EXACT_DISPOSITIONS,
-                            json_raw_game_count=row["json_raw_item_count"],
-                            pgn_raw_game_count=row["pgn_raw_item_count"],
-                            json_quarantined_game_count=row[
-                                "json_quarantined_item_count"
-                            ],
-                            pgn_quarantined_game_count=row[
-                                "pgn_quarantined_item_count"
-                            ],
-                            quarantined_source_game_count=row[
-                                "quarantined_source_game_count"
-                            ],
-                        )
+                            trust_contract_version=str(row["trust_contract_version"]),
+                        ).assessor_version,
+                        created_at_utc=created,
+                        json_retrieved_at_utc=json_retrieved,
+                        pgn_retrieved_at_utc=pgn_retrieved,
+                        game_count=actual_game_count,
+                        bundle_dispositions=_EXACT_DISPOSITIONS,
+                        json_dispositions=_EXACT_DISPOSITIONS,
+                        pgn_dispositions=_EXACT_DISPOSITIONS,
+                        json_raw_game_count=row["json_raw_item_count"],
+                        pgn_raw_game_count=row["pgn_raw_item_count"],
+                        json_quarantined_game_count=row[
+                            "json_quarantined_item_count"
+                        ],
+                        pgn_quarantined_game_count=row[
+                            "pgn_quarantined_item_count"
+                        ],
+                        quarantined_source_game_count=row[
+                            "quarantined_source_game_count"
+                        ],
                     )
+                    verified.append(trusted)
+                    if verified_routing is not None:
+                        routing_by_bundle[trusted.bundle_id] = (
+                            _TrustedChessComBundleQuarantineRouting(
+                                trusted_bundle=trusted,
+                                json_parsed_at_utc=(
+                                    verified_routing.json_parsed_at_utc
+                                ),
+                                pgn_parsed_at_utc=(
+                                    verified_routing.pgn_parsed_at_utc
+                                ),
+                                json_admitted_members=(
+                                    verified_routing.json_admitted_members
+                                ),
+                                pgn_admitted_members=(
+                                    verified_routing.pgn_admitted_members
+                                ),
+                                json_quarantines=(
+                                    verified_routing.json_quarantines
+                                ),
+                                pgn_quarantines=(
+                                    verified_routing.pgn_quarantines
+                                ),
+                            )
+                        )
 
-            truncated = len(verified) > max_bundles
-            return TrustedChessComBundleInventory(
+            truncated = exact_bundle_id is None and len(verified) > max_bundles
+            retained = tuple(verified[:max_bundles])
+            inventory = TrustedChessComBundleInventory(
                 username=canonical_username,
                 year=year,
                 month=month,
                 max_bundles=max_bundles,
                 truncated=truncated,
-                bundles=tuple(verified[:max_bundles]),
+                bundles=retained,
+            )
+            return inventory, tuple(
+                routing_by_bundle[item.bundle_id]
+                for item in retained
+                if item.bundle_id in routing_by_bundle
             )
     except ChessComInventoryError:
         raise
@@ -2032,6 +2220,65 @@ def read_trusted_chesscom_bundle_inventory(
         raise ChessComInventoryError(
             "trusted Chess.com bundle inventory verification failed"
         ) from None
+
+
+def read_trusted_chesscom_bundle_inventory(
+    database_path: Path,
+    *,
+    username: str,
+    year: int | None = None,
+    month: int | None = None,
+    max_bundles: int = 24,
+) -> TrustedChessComBundleInventory:
+    """Read exact validated/non-divergent bundles without writes or collection.
+
+    The function opens a direct SQLite file in ``mode=ro``, enables
+    ``query_only``, and performs schema admission, selection, raw evidence
+    preflight, full raw reparse, and result construction in one transaction.
+    ``max_bundles + 1`` rows are verified so the truncation bit is authoritative.
+    """
+
+    inventory, _ = _read_trusted_chesscom_bundle_inventory_replay(
+        database_path,
+        username=username,
+        year=year,
+        month=month,
+        max_bundles=max_bundles,
+        exact_bundle_id=None,
+    )
+    return inventory
+
+
+def _read_trusted_chesscom_bundle_quarantine_routing(
+    database_path: Path,
+    *,
+    username: str,
+    bundle_id: str,
+) -> _TrustedChessComBundleQuarantineRoutingReplay:
+    """Replay one exact retained bundle and its private quarantine routing facts."""
+
+    inventory, routings = _read_trusted_chesscom_bundle_inventory_replay(
+        database_path,
+        username=username,
+        year=None,
+        month=None,
+        max_bundles=1,
+        exact_bundle_id=bundle_id,
+    )
+    if (
+        inventory.truncated
+        or len(inventory.bundles) != 1
+        or inventory.bundles[0].bundle_id != bundle_id
+        or len(routings) != 1
+        or routings[0].trusted_bundle != inventory.bundles[0]
+    ):
+        raise ChessComInventoryError(
+            "exact bundle has no complete standard-subset quarantine routing replay"
+        )
+    return _TrustedChessComBundleQuarantineRoutingReplay(
+        inventory=inventory,
+        routing=routings[0],
+    )
 
 
 __all__ = [

@@ -17,12 +17,14 @@ from typing import Callable, Mapping, Sequence
 from probability_lab.classification_evidence import (
     CLASSIFICATION_EVIDENCE_CONTRACT_VERSION,
     ClassificationEvidenceStore,
+    GameClassificationEvidence,
     derive_game_classification_evidence,
 )
 from probability_lab.chess_classification import CHESS_POSITION_CLASSIFIER_VERSION
 from probability_lab.domain import require_nonempty
 from probability_lab.move_evidence import MoveEvidenceStore
 from probability_lab.move_vocabulary import (
+    MoveGameEvidence,
     MoveVocabularyParameters,
     derive_move_game_evidence,
 )
@@ -36,6 +38,7 @@ from probability_lab.performance_replay import (
     PersistedPerformanceRun,
     read_persisted_performance_runs,
 )
+from probability_lab.performance import PerformanceGameAnalysis
 
 
 PIPELINE_STATUS_VALUES = frozenset({"inserted", "existing", "error"})
@@ -184,6 +187,18 @@ class _ExistingEvidenceIndex:
 
     move_ids: Mapping[tuple[str, str], str]
     classification_ids: Mapping[tuple[str, str], str]
+
+
+@dataclass(slots=True)
+class _PreparedGameAnalysis:
+    """One game's independently prepared layer inputs and eventual audits."""
+
+    source_run_id: str
+    source_analysis: PerformanceGameAnalysis
+    move_evidence: MoveGameEvidence | None
+    classification_evidence: GameClassificationEvidence | None
+    move_audit: AnalysisLayerAudit | None
+    classification_audit: AnalysisLayerAudit | None
 
 
 def _regular_database_path(database_path: Path) -> tuple[Path, os.stat_result]:
@@ -417,12 +432,14 @@ def run_analysis_pipeline(
 
     audits: list[AnalysisGameAudit] = []
     for persisted in persisted_runs:
+        prepared: list[_PreparedGameAnalysis] = []
         for analysis in persisted.games:
             source_game_id = analysis.game.source_game_id
             identity = (persisted.run_id, source_game_id)
             existing_move_id = existing.move_ids.get(identity)
             existing_classification_id = existing.classification_ids.get(identity)
-            baseline_move = None
+
+            baseline_move: MoveGameEvidence | None = None
             move_present = False
             move_prepare_error: Exception | None = None
             try:
@@ -437,7 +454,7 @@ def run_analysis_pipeline(
             except Exception as exc:
                 move_prepare_error = exc
 
-            baseline_classification = None
+            baseline_classification: GameClassificationEvidence | None = None
             classification_present = False
             classification_prepare_error: Exception | None = None
             try:
@@ -469,48 +486,35 @@ def run_analysis_pipeline(
                 except Exception as exc:
                     clock_error = exc
 
+            move_evidence = baseline_move
+            move_audit: AnalysisLayerAudit | None = None
             if move_prepare_error is not None:
                 move_audit = _error_audit(
                     "move_vocabulary",
                     move_prepare_error,
                     baseline_move.evidence_id if baseline_move is not None else None,
                 )
-            else:
-                assert baseline_move is not None
-                move_evidence = baseline_move
-                move_audit = None
-                if not move_present:
-                    if clock_error is not None:
-                        move_audit = _error_audit(
-                            "move_vocabulary",
-                            clock_error,
-                            baseline_move.evidence_id,
-                        )
-                    else:
-                        try:
-                            move_evidence = replace(
-                                baseline_move, derived_at_utc=derived_at
-                            )
-                        except Exception as exc:
-                            move_audit = _error_audit(
-                                "move_vocabulary",
-                                exc,
-                                baseline_move.evidence_id,
-                            )
-                if move_audit is None:
+            elif baseline_move is not None and not move_present:
+                if clock_error is not None:
+                    move_audit = _error_audit(
+                        "move_vocabulary",
+                        clock_error,
+                        baseline_move.evidence_id,
+                    )
+                else:
                     try:
-                        move_counts = move_store.record(move_evidence)
-                        move_audit = _success_audit(
-                            "move_vocabulary",
-                            move_evidence.evidence_id,
-                            move_counts,
-                            "evidence_set",
+                        move_evidence = replace(
+                            baseline_move, derived_at_utc=derived_at
                         )
                     except Exception as exc:
                         move_audit = _error_audit(
-                            "move_vocabulary", exc, move_evidence.evidence_id
+                            "move_vocabulary",
+                            exc,
+                            baseline_move.evidence_id,
                         )
 
+            classification_evidence = baseline_classification
+            classification_audit: AnalysisLayerAudit | None = None
             if classification_prepare_error is not None:
                 classification_audit = _error_audit(
                     "chess_classification",
@@ -521,49 +525,150 @@ def run_analysis_pipeline(
                         else None
                     ),
                 )
-            else:
-                assert baseline_classification is not None
-                classification_evidence = baseline_classification
-                classification_audit = None
-                if not classification_present:
-                    if clock_error is not None:
-                        classification_audit = _error_audit(
-                            "chess_classification",
-                            clock_error,
-                            baseline_classification.evidence_id,
-                        )
-                    else:
-                        try:
-                            classification_evidence = replace(
-                                baseline_classification,
-                                derived_at_utc=derived_at,
-                            )
-                        except Exception as exc:
-                            classification_audit = _error_audit(
-                                "chess_classification",
-                                exc,
-                                baseline_classification.evidence_id,
-                            )
-                if classification_audit is None:
+            elif baseline_classification is not None and not classification_present:
+                if clock_error is not None:
+                    classification_audit = _error_audit(
+                        "chess_classification",
+                        clock_error,
+                        baseline_classification.evidence_id,
+                    )
+                else:
                     try:
-                        classification_counts = classification_store.record(
-                            classification_evidence,
-                            source_analysis=analysis,
-                            book=opening_book,
-                        )
-                        classification_audit = _success_audit(
-                            "chess_classification",
-                            classification_evidence.evidence_id,
-                            classification_counts,
-                            "evidence_set",
+                        classification_evidence = replace(
+                            baseline_classification,
+                            derived_at_utc=derived_at,
                         )
                     except Exception as exc:
                         classification_audit = _error_audit(
                             "chess_classification",
                             exc,
-                            classification_evidence.evidence_id,
+                            baseline_classification.evidence_id,
                         )
 
+            prepared.append(
+                _PreparedGameAnalysis(
+                    source_run_id=persisted.run_id,
+                    source_analysis=analysis,
+                    move_evidence=move_evidence,
+                    classification_evidence=classification_evidence,
+                    move_audit=move_audit,
+                    classification_audit=classification_audit,
+                )
+            )
+
+        move_candidates = tuple(
+            item for item in prepared
+            if item.move_audit is None and item.move_evidence is not None
+        )
+
+        def record_move_candidates(recorder: MoveEvidenceStore) -> None:
+            for item in move_candidates:
+                evidence = item.move_evidence
+                if evidence is None:
+                    raise AnalysisPipelineError(
+                        "prepared move evidence unexpectedly disappeared"
+                    )
+                try:
+                    counts = recorder.record(evidence)
+                    item.move_audit = _success_audit(
+                        "move_vocabulary",
+                        evidence.evidence_id,
+                        counts,
+                        "evidence_set",
+                    )
+                except Exception as exc:
+                    item.move_audit = _error_audit(
+                        "move_vocabulary", exc, evidence.evidence_id
+                    )
+
+        if move_candidates:
+            if persisted.source_receipt is None:
+                record_move_candidates(move_store)
+            else:
+                try:
+                    with move_store._validated_run_batch(
+                        tuple(
+                            item.move_evidence
+                            for item in move_candidates
+                            if item.move_evidence is not None
+                        )
+                    ) as batch:
+                        record_move_candidates(batch)
+                except Exception as exc:
+                    for item in move_candidates:
+                        evidence = item.move_evidence
+                        item.move_audit = _error_audit(
+                            "move_vocabulary",
+                            exc,
+                            evidence.evidence_id if evidence is not None else None,
+                        )
+
+        classification_candidates = tuple(
+            item
+            for item in prepared
+            if item.classification_audit is None
+            and item.classification_evidence is not None
+        )
+
+        def record_classification_candidates(
+            recorder: ClassificationEvidenceStore,
+        ) -> None:
+            for item in classification_candidates:
+                evidence = item.classification_evidence
+                if evidence is None:
+                    raise AnalysisPipelineError(
+                        "prepared classification evidence unexpectedly disappeared"
+                    )
+                try:
+                    counts = recorder.record(
+                        evidence,
+                        source_analysis=item.source_analysis,
+                        book=opening_book,
+                    )
+                    item.classification_audit = _success_audit(
+                        "chess_classification",
+                        evidence.evidence_id,
+                        counts,
+                        "evidence_set",
+                    )
+                except Exception as exc:
+                    item.classification_audit = _error_audit(
+                        "chess_classification", exc, evidence.evidence_id
+                    )
+
+        if classification_candidates:
+            if persisted.source_receipt is None:
+                record_classification_candidates(classification_store)
+            else:
+                try:
+                    with classification_store._validated_run_batch(
+                        tuple(
+                            (
+                                item.classification_evidence,
+                                item.source_analysis,
+                            )
+                            for item in classification_candidates
+                            if item.classification_evidence is not None
+                        ),
+                        book=opening_book,
+                    ) as batch:
+                        record_classification_candidates(batch)
+                except Exception as exc:
+                    for item in classification_candidates:
+                        evidence = item.classification_evidence
+                        item.classification_audit = _error_audit(
+                            "chess_classification",
+                            exc,
+                            evidence.evidence_id if evidence is not None else None,
+                        )
+
+        for item in prepared:
+            move_audit = item.move_audit
+            classification_audit = item.classification_audit
+            if move_audit is None or classification_audit is None:
+                raise AnalysisPipelineError(
+                    "prepared analysis did not produce both layer audits"
+                )
             status = (
                 "error"
                 if "error" in {move_audit.status, classification_audit.status}
@@ -574,13 +679,26 @@ def run_analysis_pipeline(
             )
             audits.append(
                 AnalysisGameAudit(
-                    source_run_id=persisted.run_id,
-                    source_game_id=source_game_id,
+                    source_run_id=item.source_run_id,
+                    source_game_id=item.source_analysis.game.source_game_id,
                     status=status,
                     move_vocabulary=move_audit,
                     chess_classification=classification_audit,
                 )
             )
+
+    try:
+        final_persisted_runs = read_persisted_performance_runs(
+            database_path, run_ids=requested, bounds=replay_bounds
+        )
+    except Exception as exc:
+        raise AnalysisPipelineError(
+            "performance sources changed during analysis persistence"
+        ) from exc
+    if final_persisted_runs != persisted_runs:
+        raise AnalysisPipelineError(
+            "performance sources changed during analysis persistence"
+        )
     return AnalysisPipelineResult(
         requested_run_ids=requested,
         opening_corpus_id=opening_book.corpus_id,

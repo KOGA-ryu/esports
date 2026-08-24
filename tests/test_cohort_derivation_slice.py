@@ -395,6 +395,8 @@ class CohortDerivationSliceTests(unittest.TestCase):
         self.assertIn(first.source_run_id, message)
         self.assertIn(first.source_game_id, message)
         self.assertIn("chess_classification", message)
+        self.assertIn("SyntheticError", message)
+        self.assertIn("synthetic classification failure", message)
         self.assertNotIn("move_vocabulary", message)
         final_replay.assert_not_called()
 

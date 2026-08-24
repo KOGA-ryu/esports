@@ -3,16 +3,21 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
+import os
 from pathlib import Path
+import shutil
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from probability_lab import move_evidence as move_evidence_module
 from probability_lab.canonical import canonical_json, semantic_id
 from probability_lab.chesscom import CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION
 from probability_lab.domain import utc_text
 from probability_lab.ledger import LedgerConflictError, LedgerNotFoundError
 from probability_lab.move_evidence import (
+    MAX_MOVE_EVIDENCE_RUN_BATCH_GAMES,
     MOVE_EVIDENCE_INSERT_GUARD_MIGRATION_ID,
     MOVE_EVIDENCE_MIGRATION_ID,
     MoveEvidenceStore,
@@ -21,9 +26,12 @@ from probability_lab.move_evidence import (
     read_move_game_evidence,
 )
 from probability_lab.move_vocabulary import (
+    MoveVocabularyError,
     MoveVocabularyParameters,
     derive_move_game_evidence,
 )
+from probability_lab.performance_evidence import run_performance_source_batch
+from probability_lab.performance_replay import read_persisted_performance_runs
 from probability_lab.performance import (
     PERFORMANCE_ADAPTER_VERSION,
     PERFORMANCE_CONTRACT_VERSION,
@@ -31,6 +39,8 @@ from probability_lab.performance import (
 )
 from probability_lab.performance_replay import performance_row_content_hash
 from test_move_vocabulary import DERIVED, engine_contract, performance_analysis
+from test_performance_evidence import RETRIEVED, USERNAME, _FakeEngine
+from test_performance_source_contracts import _create_legacy
 
 
 UPSTREAM_SCHEMA = r"""
@@ -315,6 +325,50 @@ def create_upstream(path: Path, evidence, *, recorded_at=None) -> None:
         connection.commit()
 
 
+def create_v2_batch_evidence(path: Path):
+    _, bundle_id = _create_legacy(path)
+    result = run_performance_source_batch(
+        path,
+        username=USERNAME,
+        bundle_id=bundle_id,
+        engine=_FakeEngine(),
+        clock=lambda: RETRIEVED,
+        max_games=2,
+    )
+    assert result.run_id is not None
+    persisted = read_persisted_performance_runs(path, run_ids=(result.run_id,))[0]
+    assert persisted.source_receipt is not None
+    evidence = tuple(
+        derive_move_game_evidence(
+            analysis,
+            source_run_id=persisted.run_id,
+            engine_contract=persisted.engine,
+            derived_at_utc=RETRIEVED,
+        )
+        for analysis in persisted.games
+    )
+    assert len(evidence) == 2
+    return evidence
+
+
+def raw_source_path(path: Path, acquisition_id: str) -> Path:
+    with closing(sqlite3.connect(path)) as connection:
+        row = connection.execute(
+            "SELECT content_hash FROM source_observations_v2 WHERE acquisition_id = ?",
+            (acquisition_id,),
+        ).fetchone()
+    assert row is not None
+    content_hash = str(row[0])
+    return (
+        path.parent
+        / f"{path.name}.evidence"
+        / "raw"
+        / "sha256"
+        / content_hash[:2]
+        / f"{content_hash}.bin"
+    )
+
+
 def move_counts(path: Path) -> tuple[int, ...]:
     tables = (
         "move_vocabulary_configs_v1",
@@ -329,6 +383,176 @@ def move_counts(path: Path) -> tuple[int, ...]:
 
 
 class MoveEvidenceTests(unittest.TestCase):
+    def test_validated_run_batch_replays_v2_source_only_at_entry_and_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "v2.sqlite3"
+            evidence = create_v2_batch_evidence(path)
+            store = MoveEvidenceStore(path)
+            reader = move_evidence_module.read_persisted_performance_runs
+            with patch.object(
+                move_evidence_module,
+                "read_persisted_performance_runs",
+                wraps=reader,
+            ) as source_replay:
+                with store._validated_run_batch(evidence) as batch:
+                    counts = tuple(batch.record(item) for item in evidence)
+
+        self.assertEqual(2, source_replay.call_count)
+        self.assertEqual(2, sum(item["evidence_set"] for item in counts))
+
+    def test_public_singleton_record_keeps_full_v2_source_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "v2.sqlite3"
+            evidence = create_v2_batch_evidence(path)[0]
+            store = MoveEvidenceStore(path)
+            reader = move_evidence_module.read_persisted_performance_runs
+            with patch.object(
+                move_evidence_module,
+                "read_persisted_performance_runs",
+                wraps=reader,
+            ) as source_replay:
+                store.record(evidence)
+
+        self.assertEqual(1, source_replay.call_count)
+
+    def test_validated_run_batch_rejects_database_rebind_before_fast_write(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "v2.sqlite3"
+            evidence = create_v2_batch_evidence(path)
+            store = MoveEvidenceStore(path)
+            replacement = Path(directory) / "rebound.sqlite3"
+            with self.assertRaisesRegex(
+                LedgerConflictError,
+                "database binding changed",
+            ):
+                with store._validated_run_batch(evidence) as batch:
+                    shutil.copyfile(path, replacement)
+                    os.replace(replacement, path)
+                    batch.record(evidence[0])
+            self.assertEqual((0, 0, 0, 0, 0, 0), move_counts(path))
+
+    def test_validated_run_batch_rechecks_raw_generation_at_scope_exit(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "v2.sqlite3"
+            evidence = create_v2_batch_evidence(path)
+            store = MoveEvidenceStore(path)
+            raw_path = raw_source_path(path, evidence[0].json_acquisition_id)
+            with self.assertRaisesRegex(
+                LedgerConflictError,
+                "raw source generation changed",
+            ):
+                with store._validated_run_batch(evidence) as batch:
+                    for item in evidence:
+                        batch.record(item)
+                    raw_path.write_bytes(raw_path.read_bytes())
+            self.assertEqual(2, move_counts(path)[1])
+
+    def test_validated_run_batch_rejects_forgery_reuse_and_out_of_batch_calls(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "v2.sqlite3"
+            first, second = create_v2_batch_evidence(path)
+            store = MoveEvidenceStore(path)
+            with self.assertRaisesRegex(LedgerConflictError, "source replay"):
+                with store._validated_run_batch(
+                    (replace(first, source_game_fingerprint="0" * 64), second)
+                ):
+                    self.fail("forged batch must not yield")
+
+            with store._validated_run_batch((first, second)) as batch:
+                with self.assertRaisesRegex(MoveVocabularyError, "outside"):
+                    batch.record(replace(first))
+                with self.assertRaisesRegex(MoveVocabularyError, "another store"):
+                    MoveEvidenceStore(path).record(first)
+                batch.record(first)
+                with self.assertRaisesRegex(MoveVocabularyError, "already consumed"):
+                    batch.record(first)
+                batch.record(second)
+
+    def test_validated_run_batch_rejects_unissued_or_expired_context_objects(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "v2.sqlite3"
+            first, second = create_v2_batch_evidence(path)
+            store = MoveEvidenceStore(path)
+
+            def assert_untrusted(batch: object) -> None:
+                token = move_evidence_module._ACTIVE_MOVE_EVIDENCE_RUN_BATCH.set(
+                    batch
+                )
+                try:
+                    with self.assertRaisesRegex(
+                        MoveVocabularyError,
+                        "untrusted or expired",
+                    ):
+                        store.record(first)
+                finally:
+                    move_evidence_module._ACTIVE_MOVE_EVIDENCE_RUN_BATCH.reset(token)
+
+            with store._validated_run_batch((first, second)) as batch:
+                issued = move_evidence_module._ACTIVE_MOVE_EVIDENCE_RUN_BATCH.get()
+                self.assertIsNotNone(issued)
+                assert issued is not None
+                constructed = move_evidence_module._ValidatedMoveEvidenceRunBatch(
+                    store=issued.store,
+                    run_id=issued.run_id,
+                    evidence_by_id=issued.evidence_by_id,
+                    generation_receipt=issued.generation_receipt,
+                    remaining_evidence_ids=set(issued.remaining_evidence_ids),
+                )
+                forged = object.__new__(
+                    move_evidence_module._ValidatedMoveEvidenceRunBatch
+                )
+                for name in (
+                    "store",
+                    "run_id",
+                    "evidence_by_id",
+                    "generation_receipt",
+                    "remaining_evidence_ids",
+                ):
+                    object.__setattr__(forged, name, getattr(issued, name))
+                for impostor in (constructed, replace(issued), forged):
+                    assert_untrusted(impostor)
+                batch.record(first)
+                batch.record(second)
+            self.assertNotIn(
+                id(issued),
+                move_evidence_module._TRUSTED_MOVE_EVIDENCE_RUN_BATCHES,
+            )
+            assert_untrusted(issued)
+
+    def test_validated_run_batch_rejects_mixed_duplicate_and_oversize_inputs(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "v2.sqlite3"
+            first, second = create_v2_batch_evidence(path)
+            store = MoveEvidenceStore(path)
+            with self.assertRaisesRegex(MoveVocabularyError, "duplicate"):
+                with store._validated_run_batch((first, first)):
+                    self.fail("duplicate batch must not yield")
+            with self.assertRaisesRegex(MoveVocabularyError, "mix source runs"):
+                with store._validated_run_batch(
+                    (
+                        first,
+                        replace(
+                            second,
+                            source_run_id="performance-analysis-run-v2:" + "f" * 64,
+                        ),
+                    )
+                ):
+                    self.fail("mixed batch must not yield")
+            oversized = tuple(first for _ in range(MAX_MOVE_EVIDENCE_RUN_BATCH_GAMES + 1))
+            with self.assertRaisesRegex(MoveVocabularyError, "size"):
+                with store._validated_run_batch(oversized):
+                    self.fail("oversized batch must not yield")
+
     def test_v2_guards_block_replace_for_every_declared_key_and_upgrade_v1(self) -> None:
         evidence = make_evidence()
         with tempfile.TemporaryDirectory() as directory:

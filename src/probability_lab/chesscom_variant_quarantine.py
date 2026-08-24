@@ -86,6 +86,9 @@ _QUARANTINE_REASONS = frozenset(
         "nonstandard_pgn_variant",
     }
 )
+_JSON_RECORD_COMMITMENT_RULE = "canonical-json-record-sha256-v1"
+_PGN_RECORD_COMMITMENT_RULE = "trimmed-utf8-pgn-block-sha256-v1"
+_EMBEDDED_PGN_STATES = frozenset({"absent", "explicit_null", "present"})
 
 
 _MIGRATION = """
@@ -378,6 +381,48 @@ class _JsonCommon:
     black: ChessComPlayer
 
 
+@dataclass(frozen=True, slots=True)
+class _JsonQuarantineRoutingFact:
+    """Private source-routing facts emitted by the one authoritative parse."""
+
+    record_number: int
+    source_game_id: str
+    canonical_game_url: str
+    reason_code: str
+    normalized_variant: str
+    player_ids_by_color: tuple[tuple[str, str], ...]
+    raw_record_hash: str
+    record_commitment_rule: str
+    embedded_pgn_state: str
+    embedded_pgn_sha256: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _PgnQuarantineRoutingFact:
+    """Private PGN-side routing facts; never a playable-game receipt."""
+
+    record_number: int
+    source_game_id: str
+    canonical_game_url: str
+    reason_code: str
+    normalized_variant: str
+    player_ids_by_color: tuple[tuple[str, str], ...]
+    raw_record_hash: str
+    record_commitment_rule: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ChessComMonthlyJsonSubsetRoutingReplay:
+    parsed: ChessComMonthlyJsonStandardSubset
+    quarantine_routing_facts: tuple[_JsonQuarantineRoutingFact, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ChessComMonthlyPgnSubsetRoutingReplay:
+    parsed: ChessComMonthlyPgnStandardSubset
+    quarantine_routing_facts: tuple[_PgnQuarantineRoutingFact, ...]
+
+
 def _raw_json_record_hash(raw: Mapping[str, object]) -> str:
     return hashlib.sha256(canonical_json(raw).encode("utf-8")).hexdigest()
 
@@ -457,9 +502,9 @@ def _parse_json_common(
     )
 
 
-def parse_chesscom_month_json_standard_subset(
+def _parse_chesscom_month_json_standard_subset_with_routing(
     body: bytes, *, request_contract: ChessComRequest
-) -> ChessComMonthlyJsonStandardSubset:
+) -> _ChessComMonthlyJsonSubsetRoutingReplay:
     if request_contract.kind is not ChessComRequestKind.MONTH_JSON:
         raise ChessComParseError("standard-subset JSON parser received the wrong request kind")
     assert request_contract.year is not None and request_contract.month is not None
@@ -474,6 +519,7 @@ def parse_chesscom_month_json_standard_subset(
     games: list[ChessComGame] = []
     game_numbers: list[int] = []
     quarantined: list[QuarantinedChessComGame] = []
+    quarantine_routing_facts: list[_JsonQuarantineRoutingFact] = []
     seen_ids: set[str] = set()
     last_end_time: datetime | None = None
     for game_number, raw in enumerate(raw_games, start=1):
@@ -488,14 +534,44 @@ def parse_chesscom_month_json_standard_subset(
         last_end_time = common.end_time_utc
         assert isinstance(raw, dict)
         if common.rules != "chess":
-            quarantined.append(
-                QuarantinedChessComGame(
-                    record_number=game_number,
-                    source_game_id=common.source_game_id,
-                    canonical_game_url=common.canonical_game_url,
-                    reason_code="nonstandard_json_rules",
-                    variant_detail=common.rules,
-                    raw_record_hash=_raw_json_record_hash(raw),
+            quarantine = QuarantinedChessComGame(
+                record_number=game_number,
+                source_game_id=common.source_game_id,
+                canonical_game_url=common.canonical_game_url,
+                reason_code="nonstandard_json_rules",
+                variant_detail=common.rules,
+                raw_record_hash=_raw_json_record_hash(raw),
+            )
+            quarantined.append(quarantine)
+            if "pgn" not in raw:
+                embedded_pgn_state = "absent"
+                embedded_pgn_sha256 = None
+            elif raw["pgn"] is None:
+                embedded_pgn_state = "explicit_null"
+                embedded_pgn_sha256 = None
+            else:
+                embedded_pgn_state = "present"
+                embedded_pgn = raw["pgn"]
+                assert isinstance(embedded_pgn, str)
+                embedded_pgn_sha256 = hashlib.sha256(
+                    embedded_pgn.encode("utf-8")
+                ).hexdigest()
+            assert embedded_pgn_state in _EMBEDDED_PGN_STATES
+            quarantine_routing_facts.append(
+                _JsonQuarantineRoutingFact(
+                    record_number=quarantine.record_number,
+                    source_game_id=quarantine.source_game_id,
+                    canonical_game_url=quarantine.canonical_game_url,
+                    reason_code=quarantine.reason_code,
+                    normalized_variant=common.rules,
+                    player_ids_by_color=(
+                        ("white", common.white.username.casefold()),
+                        ("black", common.black.username.casefold()),
+                    ),
+                    raw_record_hash=quarantine.raw_record_hash,
+                    record_commitment_rule=_JSON_RECORD_COMMITMENT_RULE,
+                    embedded_pgn_state=embedded_pgn_state,
+                    embedded_pgn_sha256=embedded_pgn_sha256,
                 )
             )
             continue
@@ -534,15 +610,26 @@ def parse_chesscom_month_json_standard_subset(
         game_numbers.append(game_number)
     if not games:
         raise ChessComParseError("monthly archive contains no admitted standard games")
-    return ChessComMonthlyJsonStandardSubset(
-        username=request_contract.username,
-        year=request_contract.year,
-        month=request_contract.month,
-        raw_item_count=len(raw_games),
-        games=tuple(games),
-        game_record_numbers=tuple(game_numbers),
-        quarantined_games=tuple(quarantined),
+    return _ChessComMonthlyJsonSubsetRoutingReplay(
+        parsed=ChessComMonthlyJsonStandardSubset(
+            username=request_contract.username,
+            year=request_contract.year,
+            month=request_contract.month,
+            raw_item_count=len(raw_games),
+            games=tuple(games),
+            game_record_numbers=tuple(game_numbers),
+            quarantined_games=tuple(quarantined),
+        ),
+        quarantine_routing_facts=tuple(quarantine_routing_facts),
     )
+
+
+def parse_chesscom_month_json_standard_subset(
+    body: bytes, *, request_contract: ChessComRequest
+) -> ChessComMonthlyJsonStandardSubset:
+    return _parse_chesscom_month_json_standard_subset_with_routing(
+        body, request_contract=request_contract
+    ).parsed
 
 
 def _minimal_pgn_headers(pgn_text: str) -> Mapping[str, str]:
@@ -573,9 +660,23 @@ def _minimal_pgn_headers(pgn_text: str) -> Mapping[str, str]:
     return MappingProxyType(dict(sorted(headers.items())))
 
 
-def parse_chesscom_month_pgn_standard_subset(
-    body: bytes, *, request_contract: ChessComRequest
-) -> ChessComMonthlyPgnStandardSubset:
+def _canonical_routing_player_id(value: str, color: str) -> str:
+    try:
+        return ChessComRequest.archives(value).canonical_username
+    except DomainValidationError as exc:
+        raise ChessComParseError(
+            f"PGN {color} is not a canonical Chess.com player handle"
+        ) from exc
+
+
+def _parse_chesscom_month_pgn_standard_subset_core(
+    body: bytes,
+    *,
+    request_contract: ChessComRequest,
+    project_quarantine_routing: bool,
+) -> _ChessComMonthlyPgnSubsetRoutingReplay:
+    if type(project_quarantine_routing) is not bool:
+        raise ChessComParseError("PGN quarantine-routing projection flag is invalid")
     if request_contract.kind is not ChessComRequestKind.MONTH_PGN:
         raise ChessComParseError("standard-subset PGN parser received the wrong request kind")
     assert request_contract.year is not None and request_contract.month is not None
@@ -591,6 +692,7 @@ def parse_chesscom_month_pgn_standard_subset(
     games: list[ChessComPgnGame] = []
     game_numbers: list[int] = []
     quarantined: list[QuarantinedChessComGame] = []
+    quarantine_routing_facts: list[_PgnQuarantineRoutingFact] = []
     seen_ids: set[str] = set()
     for index, start in enumerate(starts):
         stop = starts[index + 1] if index + 1 < len(starts) else len(text)
@@ -612,16 +714,39 @@ def parse_chesscom_month_pgn_standard_subset(
         variant = _pgn_variant_semantics(minimal_headers)
         if variant == "nonstandard":
             detail = minimal_headers.get("Variant", "nonstandard").strip() or "nonstandard"
-            quarantined.append(
-                QuarantinedChessComGame(
-                    record_number=record_number,
-                    source_game_id=source_game_id,
-                    canonical_game_url=canonical_url,
-                    reason_code="nonstandard_pgn_variant",
-                    variant_detail=detail,
-                    raw_record_hash=hashlib.sha256(pgn_text.encode("utf-8")).hexdigest(),
-                )
+            quarantine = QuarantinedChessComGame(
+                record_number=record_number,
+                source_game_id=source_game_id,
+                canonical_game_url=canonical_url,
+                reason_code="nonstandard_pgn_variant",
+                variant_detail=detail,
+                raw_record_hash=hashlib.sha256(
+                    pgn_text.encode("utf-8")
+                ).hexdigest(),
             )
+            quarantined.append(quarantine)
+            if project_quarantine_routing:
+                white_player_id = _canonical_routing_player_id(
+                    minimal_headers["White"], "White"
+                )
+                black_player_id = _canonical_routing_player_id(
+                    minimal_headers["Black"], "Black"
+                )
+                quarantine_routing_facts.append(
+                    _PgnQuarantineRoutingFact(
+                        record_number=quarantine.record_number,
+                        source_game_id=quarantine.source_game_id,
+                        canonical_game_url=quarantine.canonical_game_url,
+                        reason_code=quarantine.reason_code,
+                        normalized_variant=detail.casefold(),
+                        player_ids_by_color=(
+                            ("white", white_player_id),
+                            ("black", black_player_id),
+                        ),
+                        raw_record_hash=quarantine.raw_record_hash,
+                        record_commitment_rule=_PGN_RECORD_COMMITMENT_RULE,
+                    )
+                )
             continue
         headers, moves_text = _parse_single_pgn(pgn_text)
         if _canonical_game_url(headers["Link"]) != canonical_url:
@@ -638,15 +763,38 @@ def parse_chesscom_month_pgn_standard_subset(
         game_numbers.append(record_number)
     if not games:
         raise ChessComParseError("monthly PGN contains no admitted standard games")
-    return ChessComMonthlyPgnStandardSubset(
-        username=request_contract.username,
-        year=request_contract.year,
-        month=request_contract.month,
-        raw_item_count=len(starts),
-        games=tuple(games),
-        game_record_numbers=tuple(game_numbers),
-        quarantined_games=tuple(quarantined),
+    return _ChessComMonthlyPgnSubsetRoutingReplay(
+        parsed=ChessComMonthlyPgnStandardSubset(
+            username=request_contract.username,
+            year=request_contract.year,
+            month=request_contract.month,
+            raw_item_count=len(starts),
+            games=tuple(games),
+            game_record_numbers=tuple(game_numbers),
+            quarantined_games=tuple(quarantined),
+        ),
+        quarantine_routing_facts=tuple(quarantine_routing_facts),
     )
+
+
+def _parse_chesscom_month_pgn_standard_subset_with_routing(
+    body: bytes, *, request_contract: ChessComRequest
+) -> _ChessComMonthlyPgnSubsetRoutingReplay:
+    return _parse_chesscom_month_pgn_standard_subset_core(
+        body,
+        request_contract=request_contract,
+        project_quarantine_routing=True,
+    )
+
+
+def parse_chesscom_month_pgn_standard_subset(
+    body: bytes, *, request_contract: ChessComRequest
+) -> ChessComMonthlyPgnStandardSubset:
+    return _parse_chesscom_month_pgn_standard_subset_core(
+        body,
+        request_contract=request_contract,
+        project_quarantine_routing=False,
+    ).parsed
 
 
 def _json_game_row(

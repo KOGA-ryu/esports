@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import closing, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import io
 from pathlib import Path
@@ -10,6 +11,7 @@ import sqlite3
 import tempfile
 import unittest
 
+import probability_lab.chesscom_variant_quarantine as quarantine_module
 from probability_lab.chesscom import (
     ChessComCollector,
     ChessComHttpResponse,
@@ -143,6 +145,67 @@ class ChessComVariantQuarantineTests(unittest.TestCase):
         self.assertEqual("bughouse", item.variant_detail)
         self.assertEqual(64, len(item.raw_record_hash))
 
+    def test_private_json_routing_distinguishes_absent_null_and_present_pgn(self) -> None:
+        request = ChessComRequest.month_json(USERNAME, 2025, 1)
+        base = json.loads(MONTH_JSON.read_text(encoding="utf-8"))
+        base["games"][1]["rules"] = "bughouse"
+        bodies: dict[str, tuple[bytes, str | None]] = {}
+        for state in ("absent", "explicit_null"):
+            payload = json.loads(json.dumps(base))
+            if state == "absent":
+                payload["games"][1].pop("pgn")
+            else:
+                payload["games"][1]["pgn"] = None
+            bodies[state] = (
+                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+                    "utf-8"
+                ),
+                None,
+            )
+        present_payload = json.loads(_mixed_json_with_declared_variant())
+        present_pgn = present_payload["games"][1]["pgn"]
+        assert isinstance(present_pgn, str)
+        bodies["present"] = (
+            json.dumps(
+                present_payload, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8"),
+            hashlib.sha256(present_pgn.encode("utf-8")).hexdigest(),
+        )
+
+        for expected_state, (body, expected_hash) in bodies.items():
+            with self.subTest(expected_state=expected_state):
+                replay = quarantine_module._parse_chesscom_month_json_standard_subset_with_routing(
+                    body, request_contract=request
+                )
+                public = parse_chesscom_month_json_standard_subset(
+                    body, request_contract=request
+                )
+                self.assertEqual(public, replay.parsed)
+                self.assertEqual(1, len(replay.quarantine_routing_facts))
+                fact = replay.quarantine_routing_facts[0]
+                self.assertEqual(expected_state, fact.embedded_pgn_state)
+                self.assertEqual(expected_hash, fact.embedded_pgn_sha256)
+                self.assertEqual("bughouse", fact.normalized_variant)
+                self.assertEqual(
+                    (("white", "opponent-two"), ("black", USERNAME)),
+                    fact.player_ids_by_color,
+                )
+                self.assertEqual(
+                    "canonical-json-record-sha256-v1",
+                    fact.record_commitment_rule,
+                )
+                self.assertEqual(
+                    {
+                        "canonical_game_url",
+                        "raw_record_hash",
+                        "reason_code",
+                        "record_number",
+                        "source_game_id",
+                        "variant_detail",
+                    },
+                    set(public.quarantined_games[0].to_mapping()),
+                )
+
     def test_missing_pgn_is_never_quarantined_for_standard_rules(self) -> None:
         payload = json.loads(MONTH_JSON.read_text(encoding="utf-8"))
         payload["games"][0]["pgn"] = None
@@ -162,6 +225,68 @@ class ChessComVariantQuarantineTests(unittest.TestCase):
         self.assertEqual(1, len(parsed.games))
         self.assertEqual("nonstandard_pgn_variant", parsed.quarantined_games[0].reason_code)
         self.assertEqual("Bughouse", parsed.quarantined_games[0].variant_detail)
+
+    def test_private_pgn_routing_retains_canonical_handles_and_commitment(self) -> None:
+        body = _declared_bughouse_pgn(malformed=True)
+        request = ChessComRequest.month_pgn(USERNAME, 2025, 1)
+        replay = (
+            quarantine_module._parse_chesscom_month_pgn_standard_subset_with_routing(
+                body, request_contract=request
+            )
+        )
+        public = parse_chesscom_month_pgn_standard_subset(
+            body, request_contract=request
+        )
+        self.assertEqual(public, replay.parsed)
+        self.assertEqual(1, len(replay.quarantine_routing_facts))
+        fact = replay.quarantine_routing_facts[0]
+        self.assertEqual("bughouse", fact.normalized_variant)
+        self.assertEqual(
+            (("white", "opponent-two"), ("black", USERNAME)),
+            fact.player_ids_by_color,
+        )
+        self.assertEqual(
+            "trimmed-utf8-pgn-block-sha256-v1",
+            fact.record_commitment_rule,
+        )
+        self.assertEqual(
+            public.quarantined_games[0].raw_record_hash,
+            fact.raw_record_hash,
+        )
+
+    def test_private_pgn_routing_rejects_non_handle_player_identity(self) -> None:
+        body = _declared_bughouse_pgn(malformed=True).replace(
+            b'[White "opponent-two"]', b'[White "Not A ChessCom Handle"]', 1
+        )
+        public = parse_chesscom_month_pgn_standard_subset(
+            body,
+            request_contract=ChessComRequest.month_pgn(USERNAME, 2025, 1),
+        )
+        self.assertEqual(1, len(public.games))
+        self.assertEqual(1, len(public.quarantined_games))
+        self.assertEqual(
+            "nonstandard_pgn_variant",
+            public.quarantined_games[0].reason_code,
+        )
+        with self.assertRaisesRegex(
+            ChessComParseError, "not a canonical Chess.com player handle"
+        ):
+            quarantine_module._parse_chesscom_month_pgn_standard_subset_with_routing(
+                body,
+                request_contract=ChessComRequest.month_pgn(USERNAME, 2025, 1),
+            )
+
+    def test_standard_pgn_retains_v1_broader_opponent_tag_acceptance(self) -> None:
+        body = _first_pgn_only().replace(
+            b'[Black "opponent-one"]', b'[Black "Opponent One"]', 1
+        )
+        parsed = parse_chesscom_month_pgn_standard_subset(
+            body,
+            request_contract=ChessComRequest.month_pgn(USERNAME, 2025, 1),
+        )
+        self.assertEqual(1, len(parsed.games))
+        self.assertEqual("Opponent One", parsed.games[0].pgn_headers["Black"])
+        self.assertEqual((), parsed.quarantined_games)
 
     def test_exact_standard_sets_are_bundled_with_append_only_receipt(self) -> None:
         index_request = ChessComRequest.archives(USERNAME)

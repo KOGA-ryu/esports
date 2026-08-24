@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -13,7 +14,7 @@ import re
 import sqlite3
 import stat
 from types import MappingProxyType
-from typing import Iterable, Mapping, Sequence
+from typing import Iterable, Iterator, Mapping, Sequence
 
 from probability_lab.canonical import canonical_json, semantic_id
 from probability_lab.chesscom import CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION
@@ -40,6 +41,7 @@ from probability_lab.performance import (
     PerformanceEngineContract,
     PerformanceGameAnalysis,
     derive_performance_game,
+    _performance_source_generation,
     performance_game_fingerprint,
 )
 from probability_lab.performance_replay import (
@@ -70,6 +72,7 @@ MAX_CLASSIFICATION_RECORD_SNAPSHOTS = 512
 MAX_CLASSIFICATION_JSON_CELL_BYTES = 64 * 1024
 MAX_CLASSIFICATION_TEXT_CELL_BYTES = 256 * 1024
 MAX_CLASSIFICATION_RESOLUTION_GAMES = 100
+MAX_CLASSIFICATION_RUN_REPLAY_BATCH = 100
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _RUN_ID_RE = PERFORMANCE_RUN_ID_RE
@@ -79,6 +82,109 @@ _EVIDENCE_ID_RE = re.compile(r"^game-classification-evidence-v1:[0-9a-f]{64}$")
 
 class ClassificationEvidenceError(LedgerConflictError):
     """Classification evidence violates its pinned deterministic contract."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ClassificationEvidenceBatchGenerationReceipt:
+    """Immediate source generation binding for one private batch scope."""
+
+    database_path: Path
+    database_device: int
+    database_inode: int
+    database_uid: int
+    database_mode: int
+    json_content_hash: str
+    pgn_content_hash: str
+    json_generation: tuple[int, int, int, int, int, int, int]
+    pgn_generation: tuple[int, int, int, int, int, int, int]
+
+
+@dataclass(slots=True)
+class _ValidatedClassificationEvidenceRunBatch:
+    """Private immediate v2 replay proof scoped to one store and one book."""
+
+    store: object
+    run_id: str
+    book: OpeningBook
+    expected_pairs: Mapping[str, tuple["GameClassificationEvidence", PerformanceGameAnalysis]]
+    remaining_source_game_ids: set[str]
+    generation_receipt: _ClassificationEvidenceBatchGenerationReceipt
+    entry_persisted_run: PersistedPerformanceRun
+
+    def require_current_generation(self, database_path: Path) -> None:
+        _require_classification_batch_generation_current(
+            database_path,
+            self.generation_receipt,
+        )
+
+    def require_clean_exit(self, database_path: Path) -> None:
+        """Close the scope with one fresh complete replay and generation check."""
+
+        self.require_current_generation(database_path)
+        try:
+            replayed = read_persisted_performance_runs(
+                self.generation_receipt.database_path,
+                run_ids=(self.run_id,),
+            )
+        except (PerformanceReplayError, LedgerNotFoundError) as exc:
+            raise ClassificationEvidenceError(
+                "classification evidence batch exit source replay failed"
+            ) from exc
+        if len(replayed) != 1 or replayed[0] != self.entry_persisted_run:
+            raise ClassificationEvidenceError(
+                "classification evidence batch source replay changed before exit"
+            )
+        self.require_current_generation(database_path)
+
+    def consume(
+        self,
+        store: object,
+        evidence: "GameClassificationEvidence",
+        source_analysis: PerformanceGameAnalysis,
+        book: OpeningBook,
+    ) -> None:
+        if (
+            _ACTIVE_CLASSIFICATION_EVIDENCE_RUN_BATCH.get() is not self
+            or _TRUSTED_CLASSIFICATION_EVIDENCE_RUN_BATCHES.get(id(self)) is not self
+        ):
+            raise ClassificationEvidenceError(
+                "classification evidence batch is untrusted or expired"
+            )
+        if self.store is not store:
+            raise ClassificationEvidenceError(
+                "classification evidence batch belongs to another store"
+            )
+        self.require_current_generation(store.database_path)
+        if self.book is not book:
+            raise ClassificationEvidenceError(
+                "classification evidence batch belongs to another book"
+            )
+        expected = self.expected_pairs.get(evidence.source_game_id)
+        if (
+            expected is None
+            or expected[0] is not evidence
+            or expected[1] is not source_analysis
+        ):
+            raise ClassificationEvidenceError(
+                "classification evidence is outside the validated batch"
+            )
+        if evidence.source_game_id not in self.remaining_source_game_ids:
+            raise ClassificationEvidenceError(
+                "classification evidence batch entry was already consumed"
+            )
+        self.remaining_source_game_ids.remove(evidence.source_game_id)
+
+
+_ACTIVE_CLASSIFICATION_EVIDENCE_RUN_BATCH: ContextVar[
+    _ValidatedClassificationEvidenceRunBatch | None
+] = ContextVar("active_classification_evidence_run_batch", default=None)
+# A lexical context alone is not enough to distinguish the object created by
+# ``_validated_run_batch`` from a structurally copied private dataclass.  This
+# registry is deliberately short-lived: it contains only the batch currently
+# owned by a live context manager and is removed on every exit path.
+_TRUSTED_CLASSIFICATION_EVIDENCE_RUN_BATCHES: dict[
+    int, _ValidatedClassificationEvidenceRunBatch
+] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1473,32 +1579,18 @@ def _verify_complete_recorded_snapshot(
     _verify_book(evidence, book)
 
 
-def _verify_v2_source_replay(
-    database_path: Path,
+def _verify_v2_persisted_pair(
+    persisted: PersistedPerformanceRun,
     evidence: GameClassificationEvidence,
     *,
     source_analysis: PerformanceGameAnalysis,
     book: OpeningBook,
 ) -> None:
-    """Require the complete v2 receipt before persisting derived evidence."""
+    """Verify one exact pair against a previously complete v2 run replay."""
 
-    try:
-        version = performance_run_version(evidence.source_run_id)
-    except PerformanceRunContractError as exc:
-        raise ClassificationEvidenceError("source_run_id is malformed") from exc
-    if version == 1:
-        return
-    try:
-        persisted = read_persisted_performance_runs(
-            database_path,
-            run_ids=(evidence.source_run_id,),
-        )[0]
-    except (PerformanceReplayError, LedgerNotFoundError) as exc:
-        raise ClassificationEvidenceError(
-            "v2 classification source replay failed"
-        ) from exc
     if (
-        persisted.source_receipt is None
+        persisted.run_id != evidence.source_run_id
+        or persisted.source_receipt is None
         or persisted.engine.config_id != evidence.source_engine_config_id
     ):
         raise ClassificationEvidenceError(
@@ -1527,6 +1619,243 @@ def _verify_v2_source_replay(
         raise ClassificationEvidenceError(
             "v2 classification differs from its complete source replay"
         )
+
+
+def _verify_v2_source_replay(
+    database_path: Path,
+    evidence: GameClassificationEvidence,
+    *,
+    source_analysis: PerformanceGameAnalysis,
+    book: OpeningBook,
+) -> None:
+    """Require the complete v2 receipt before persisting derived evidence."""
+
+    try:
+        version = performance_run_version(evidence.source_run_id)
+    except PerformanceRunContractError as exc:
+        raise ClassificationEvidenceError("source_run_id is malformed") from exc
+    if version == 1:
+        return
+    try:
+        persisted = read_persisted_performance_runs(
+            database_path,
+            run_ids=(evidence.source_run_id,),
+        )[0]
+    except (PerformanceReplayError, LedgerNotFoundError) as exc:
+        raise ClassificationEvidenceError(
+            "v2 classification source replay failed"
+        ) from exc
+    _verify_v2_persisted_pair(
+        persisted,
+        evidence,
+        source_analysis=source_analysis,
+        book=book,
+    )
+
+
+def _classification_batch_generation_receipt(
+    database_path: Path,
+    persisted: PersistedPerformanceRun,
+) -> _ClassificationEvidenceBatchGenerationReceipt:
+    """Bind one just-replayed v2 lineage to direct source generations."""
+
+    if persisted.source_receipt is None:
+        raise ClassificationEvidenceError(
+            "classification evidence batch requires a v2 source receipt"
+        )
+    resolved_database_path = _regular_database_path(database_path)
+    acquisition_ids = (
+        persisted.json_acquisition_id,
+        persisted.pgn_acquisition_id,
+    )
+    try:
+        with closing(_connect(resolved_database_path, read_only=True)) as connection:
+            rows = connection.execute(
+                "SELECT acquisition_id, content_hash FROM source_observations_v2 "
+                "WHERE acquisition_id IN (?, ?) ORDER BY acquisition_id LIMIT 3",
+                acquisition_ids,
+            ).fetchall()
+        hashes = {
+            str(row["acquisition_id"]): str(row["content_hash"])
+            for row in rows
+        }
+        if set(hashes) != set(acquisition_ids):
+            raise ClassificationEvidenceError(
+                "classification evidence batch source content lineage is incomplete"
+            )
+        generation = _performance_source_generation(
+            resolved_database_path,
+            json_content_hash=hashes[persisted.json_acquisition_id],
+            pgn_content_hash=hashes[persisted.pgn_acquisition_id],
+        )
+    except ClassificationEvidenceError:
+        raise
+    except Exception as exc:
+        raise ClassificationEvidenceError(
+            "classification evidence batch source generation is unavailable"
+        ) from exc
+    database_generation, json_generation, pgn_generation = generation
+    return _ClassificationEvidenceBatchGenerationReceipt(
+        database_path=resolved_database_path,
+        database_device=database_generation[0],
+        database_inode=database_generation[1],
+        database_uid=database_generation[2],
+        database_mode=database_generation[3],
+        json_content_hash=hashes[persisted.json_acquisition_id],
+        pgn_content_hash=hashes[persisted.pgn_acquisition_id],
+        json_generation=json_generation,
+        pgn_generation=pgn_generation,
+    )
+
+
+def _require_classification_batch_generation_current(
+    database_path: Path,
+    receipt: _ClassificationEvidenceBatchGenerationReceipt,
+) -> None:
+    """Reject path rebinds and source changes without rejecting our DB writes."""
+
+    try:
+        current_path = _regular_database_path(database_path)
+        if current_path != receipt.database_path:
+            raise ClassificationEvidenceError(
+                "classification evidence batch database path changed"
+            )
+        database_generation, json_generation, pgn_generation = (
+            _performance_source_generation(
+                current_path,
+                json_content_hash=receipt.json_content_hash,
+                pgn_content_hash=receipt.pgn_content_hash,
+            )
+        )
+        if (
+            database_generation[:4]
+            != (
+                receipt.database_device,
+                receipt.database_inode,
+                receipt.database_uid,
+                receipt.database_mode,
+            )
+            or json_generation != receipt.json_generation
+            or pgn_generation != receipt.pgn_generation
+        ):
+            raise ClassificationEvidenceError(
+                "classification evidence batch source generation changed"
+            )
+    except ClassificationEvidenceError:
+        raise
+    except Exception as exc:
+        raise ClassificationEvidenceError(
+            "classification evidence batch source generation is unavailable"
+        ) from exc
+
+
+def _validate_classification_evidence_run_batch(
+    database_path: Path,
+    *,
+    evidence_pairs: tuple[tuple[GameClassificationEvidence, PerformanceGameAnalysis], ...],
+    book: OpeningBook,
+) -> tuple[
+    str,
+    dict[str, tuple[GameClassificationEvidence, PerformanceGameAnalysis]],
+    PersistedPerformanceRun,
+    _ClassificationEvidenceBatchGenerationReceipt,
+]:
+    """Authenticate one bounded v2 run and each exact evidence/analysis pair."""
+
+    resolved_database_path = _regular_database_path(database_path)
+    if not isinstance(book, OpeningBook):
+        raise ClassificationEvidenceError("classification evidence batch book is invalid")
+    if (
+        type(evidence_pairs) is not tuple
+        or not evidence_pairs
+        or len(evidence_pairs) > MAX_CLASSIFICATION_RUN_REPLAY_BATCH
+    ):
+        raise ClassificationEvidenceError(
+            "classification evidence batch exceeds its bound"
+        )
+
+    pairs: dict[str, tuple[GameClassificationEvidence, PerformanceGameAnalysis]] = {}
+    source_run_id: str | None = None
+    for item in evidence_pairs:
+        if (
+            type(item) is not tuple
+            or len(item) != 2
+            or not isinstance(item[0], GameClassificationEvidence)
+            or not isinstance(item[1], PerformanceGameAnalysis)
+        ):
+            raise ClassificationEvidenceError(
+                "classification evidence batch pair is invalid"
+            )
+        evidence, source_analysis = item
+        try:
+            evidence.__post_init__()
+        except ClassificationEvidenceError:
+            raise
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ClassificationEvidenceError(
+                "classification evidence batch evidence is structurally invalid"
+            ) from exc
+        if source_run_id is None:
+            source_run_id = evidence.source_run_id
+        elif evidence.source_run_id != source_run_id:
+            raise ClassificationEvidenceError(
+                "classification evidence batch mixes source runs"
+            )
+        if evidence.source_game_id in pairs:
+            raise ClassificationEvidenceError(
+                "classification evidence batch repeats a source game"
+            )
+        if any(
+            evidence.evidence_id == other.evidence_id
+            for other, _ in pairs.values()
+        ):
+            raise ClassificationEvidenceError(
+                "classification evidence batch repeats an evidence ID"
+            )
+        pairs[evidence.source_game_id] = (evidence, source_analysis)
+
+    assert source_run_id is not None
+    try:
+        version = performance_run_version(source_run_id)
+    except PerformanceRunContractError as exc:
+        raise ClassificationEvidenceError(
+            "classification evidence batch source run is malformed"
+        ) from exc
+    if version != 2:
+        raise ClassificationEvidenceError(
+            "classification evidence batch requires one v2 source run"
+        )
+    try:
+        persisted_runs = read_persisted_performance_runs(
+            resolved_database_path,
+            run_ids=(source_run_id,),
+        )
+        if len(persisted_runs) != 1 or persisted_runs[0].run_id != source_run_id:
+            raise ClassificationEvidenceError(
+                "classification evidence batch source replay is inconsistent"
+            )
+        persisted = persisted_runs[0]
+        for evidence, source_analysis in pairs.values():
+            _verify_book(evidence, book)
+            _verify_v2_persisted_pair(
+                persisted,
+                evidence,
+                source_analysis=source_analysis,
+                book=book,
+            )
+        receipt = _classification_batch_generation_receipt(
+            resolved_database_path,
+            persisted,
+        )
+        return source_run_id, pairs, persisted, receipt
+    except (
+        ClassificationEvidenceError,
+        PerformanceReplayError,
+        LedgerNotFoundError,
+    ) as exc:
+        raise ClassificationEvidenceError(
+            "classification evidence batch source replay failed"
+        ) from exc
 
 
 class ClassificationEvidenceStore:
@@ -1592,6 +1921,61 @@ class ClassificationEvidenceStore:
                     + f"('{CLASSIFICATION_EVIDENCE_INSERT_GUARD_MIGRATION_ID}');\nCOMMIT;"
                 )
 
+    @contextmanager
+    def _validated_run_batch(
+        self,
+        evidence_pairs: tuple[
+            tuple[GameClassificationEvidence, PerformanceGameAnalysis], ...
+        ],
+        *,
+        book: OpeningBook,
+    ) -> Iterator["ClassificationEvidenceStore"]:
+        """Replay one exact v2 source run once, then consume exact writes.
+
+        This private one-use scope replaces only the repeated complete source
+        replay.  Each ordinary ``record`` call retains its transaction and
+        existing upstream/persisted-snapshot validation.
+        """
+
+        if _ACTIVE_CLASSIFICATION_EVIDENCE_RUN_BATCH.get() is not None:
+            raise ClassificationEvidenceError(
+                "classification evidence run batches cannot be nested"
+            )
+        (
+            run_id,
+            expected_pairs,
+            entry_persisted_run,
+            generation_receipt,
+        ) = _validate_classification_evidence_run_batch(
+            self.database_path,
+            evidence_pairs=evidence_pairs,
+            book=book,
+        )
+        batch = _ValidatedClassificationEvidenceRunBatch(
+            store=self,
+            run_id=run_id,
+            book=book,
+            expected_pairs=MappingProxyType(dict(expected_pairs)),
+            remaining_source_game_ids=set(expected_pairs),
+            generation_receipt=generation_receipt,
+            entry_persisted_run=entry_persisted_run,
+        )
+        _TRUSTED_CLASSIFICATION_EVIDENCE_RUN_BATCHES[id(batch)] = batch
+        token = _ACTIVE_CLASSIFICATION_EVIDENCE_RUN_BATCH.set(batch)
+        try:
+            yield self
+        except BaseException:
+            raise
+        else:
+            if batch.remaining_source_game_ids:
+                raise ClassificationEvidenceError(
+                    "classification evidence batch exited before every entry was consumed"
+                )
+            batch.require_clean_exit(self.database_path)
+        finally:
+            _ACTIVE_CLASSIFICATION_EVIDENCE_RUN_BATCH.reset(token)
+            _TRUSTED_CLASSIFICATION_EVIDENCE_RUN_BATCHES.pop(id(batch), None)
+
     def record(
         self,
         evidence: GameClassificationEvidence,
@@ -1605,13 +1989,17 @@ class ClassificationEvidenceStore:
             )
         if not isinstance(source_analysis, PerformanceGameAnalysis):
             raise ClassificationEvidenceError("source_analysis has the wrong type")
-        _verify_book(evidence, book)
-        _verify_v2_source_replay(
-            self.database_path,
-            evidence,
-            source_analysis=source_analysis,
-            book=book,
-        )
+        active_batch = _ACTIVE_CLASSIFICATION_EVIDENCE_RUN_BATCH.get()
+        if active_batch is None:
+            _verify_book(evidence, book)
+            _verify_v2_source_replay(
+                self.database_path,
+                evidence,
+                source_analysis=source_analysis,
+                book=book,
+            )
+        else:
+            active_batch.consume(self, evidence, source_analysis, book)
         counts = {
             "corpus": 0,
             "evidence_set": 0,
@@ -1679,6 +2067,8 @@ class ClassificationEvidenceStore:
                         )
                     )
                 _verify_complete_recorded_snapshot(connection, evidence, book)
+        if active_batch is not None:
+            active_batch.require_current_generation(self.database_path)
         return counts
 
 
