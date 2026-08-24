@@ -111,6 +111,10 @@ from probability_lab.cohort_performance_production import (
     CohortPerformanceProductionSlicePermissions,
     _run_cohort_performance_production_slice_mapping_from_frozen_inputs,
 )
+from probability_lab.cohort_cross_host_performance import (
+    CrossHostCohortPerformancePermissions,
+    run_cross_host_cohort_performance_from_frozen_inputs,
+)
 from probability_lab.cohort_analysis_work_plan import (
     _build_cohort_analysis_work_plan_mapping_from_frozen_inputs,
 )
@@ -1051,6 +1055,31 @@ def _run_chess_cohort_performance_slice(args: argparse.Namespace) -> int:
         ),
     )
     _print_json(mapping)
+    return 0
+
+
+def _run_chess_cohort_cross_host_performance(args: argparse.Namespace) -> int:
+    """Use accepted selection evidence with one separately pinned local engine."""
+
+    manifest_path = _absolute_path(args.manifest, "--manifest")
+    binding_policy_path = _absolute_path(args.binding_policy, "--binding-policy")
+    store_bindings_path = _absolute_path(args.store_bindings, "--store-bindings")
+    clone_root = _absolute_path(args.clone_root, "--clone-root")
+    analysis_engine = _absolute_path(args.analysis_engine, "--analysis-engine")
+    result = run_cross_host_cohort_performance_from_frozen_inputs(
+        load_cohort_manifest(manifest_path),
+        load_candidate_expansion_source_binding_policy(binding_policy_path),
+        load_candidate_expansion_operator_store_bindings(store_bindings_path),
+        clone_root,
+        analysis_engine,
+        exact_window_ids=tuple(args.window_id),
+        max_windows=args.max_windows,
+        permissions=CrossHostCohortPerformancePermissions(
+            prepare_analysis_clones=args.prepare_analysis_clones,
+            allow_engine_writes=args.allow_engine_writes,
+        ),
+    )
+    _print_json(result.to_mapping())
     return 0
 
 
@@ -3653,6 +3682,69 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicitly permit Stockfish to append only selected analysis clones",
     )
     performance_slice_parser.set_defaults(handler=_run_chess_cohort_performance_slice)
+
+    cross_host_performance_parser = subparsers.add_parser(
+        "run-chess-cohort-cross-host-performance",
+        help=(
+            "keep accepted selection provenance while preparing, dry-running, "
+            "or executing a separately pinned local engine workspace"
+        ),
+    )
+    cross_host_performance_parser.add_argument(
+        "--manifest",
+        type=Path,
+        required=True,
+        help="absolute frozen base cohort manifest for selection replay",
+    )
+    cross_host_performance_parser.add_argument(
+        "--binding-policy",
+        type=Path,
+        required=True,
+        help="absolute exact source-binding policy JSON",
+    )
+    cross_host_performance_parser.add_argument(
+        "--store-bindings",
+        type=Path,
+        required=True,
+        help="absolute private player-to-origin-store binding JSON",
+    )
+    cross_host_performance_parser.add_argument(
+        "--clone-root",
+        type=Path,
+        required=True,
+        help="absolute existing mode-0700 analysis-clone directory",
+    )
+    cross_host_performance_parser.add_argument(
+        "--analysis-engine",
+        type=Path,
+        required=True,
+        help="absolute canonical executable Stockfish path on this host",
+    )
+    cross_host_performance_parser.add_argument(
+        "--window-id",
+        action="append",
+        default=[],
+        help="exact pending window ID; repeat in canonical sorted order",
+    )
+    cross_host_performance_parser.add_argument(
+        "--max-windows",
+        type=int,
+        default=16,
+        help="deterministic pending-window cap (1 through 16; default 16)",
+    )
+    cross_host_performance_parser.add_argument(
+        "--prepare-analysis-clones",
+        action="store_true",
+        help="explicitly create or exactly reuse analysis clones before planning",
+    )
+    cross_host_performance_parser.add_argument(
+        "--allow-engine-writes",
+        action="store_true",
+        help="explicitly let Stockfish append only the selected clone windows",
+    )
+    cross_host_performance_parser.set_defaults(
+        handler=_run_chess_cohort_cross_host_performance
+    )
 
     analysis_work_parser = subparsers.add_parser(
         "plan-chess-cohort-analysis-work",
