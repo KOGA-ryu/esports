@@ -22,6 +22,7 @@ from probability_lab.player_game_engine_explorer import (
     PlayerGameEngineGame,
     PlayerGameEngineLineage,
     PlayerGameEngineMove,
+    _resolve_engine_store_path,
     write_player_game_engine_explorer_database,
 )
 from probability_lab.player_game_explorer import (
@@ -190,6 +191,24 @@ def _engine_dataset() -> PlayerGameEngineDataset:
 
 
 class PlayerGameEngineExplorerTests(unittest.TestCase):
+    def test_resolves_cross_host_stores_by_exact_manifest_basename(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            relocated = root / "alpha.sqlite3"
+            relocated.write_bytes(b"private replay store")
+            self.assertEqual(
+                _resolve_engine_store_path(
+                    "/foreign/private/cohort/alpha.sqlite3",
+                    root,
+                ),
+                relocated,
+            )
+            with self.assertRaises(PlayerGameEngineExplorerError):
+                _resolve_engine_store_path(
+                    "relative/alpha.sqlite3",
+                    root,
+                )
+
     def test_writes_partial_engine_join_without_mutating_source(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

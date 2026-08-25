@@ -289,6 +289,35 @@ def _direct_regular_path(value: Path, label: str) -> Path:
     return resolved
 
 
+def _direct_directory(value: Path, label: str) -> Path:
+    if not isinstance(value, Path) or not value.is_absolute() or value.is_symlink():
+        raise PlayerGameEngineExplorerError(f"{label} must be a direct absolute directory")
+    resolved = value.resolve(strict=True)
+    if resolved != value or not value.is_dir():
+        raise PlayerGameEngineExplorerError(f"{label} must be a direct absolute directory")
+    return resolved
+
+
+def _resolve_engine_store_path(
+    manifest_store_path: str,
+    engine_store_directory: Path | None,
+) -> Path:
+    """Resolve one private store locator without changing manifest semantics."""
+
+    if type(manifest_store_path) is not str:
+        raise PlayerGameEngineExplorerError("engine manifest store path is malformed")
+    declared = Path(manifest_store_path)
+    if not declared.is_absolute() or not declared.name:
+        raise PlayerGameEngineExplorerError("engine manifest store path is malformed")
+    if engine_store_directory is None:
+        return _direct_regular_path(declared, "engine store")
+    directory = _direct_directory(
+        engine_store_directory,
+        "engine store directory",
+    )
+    return _direct_regular_path(directory / declared.name, "relocated engine store")
+
+
 def _scalar(connection: sqlite3.Connection, sql: str) -> object:
     row = connection.execute(sql).fetchone()
     if row is None or len(row) != 1:
@@ -528,8 +557,14 @@ def build_player_game_engine_dataset(
     engine_manifest_path: Path,
     *,
     evidence_fallback_directory: Path | None = None,
+    engine_store_directory: Path | None = None,
 ) -> PlayerGameEngineDataset:
-    """Freshly reconstruct persisted runs and join only exact explorer targets."""
+    """Freshly reconstruct persisted runs and join only exact explorer targets.
+
+    ``engine_store_directory`` is a private cross-host locator override.  It
+    resolves each declared store by its exact basename while the manifest ID,
+    engine contract, run lineage, and replayed evidence remain unchanged.
+    """
 
     targets, metadata = _load_explorer_targets(explorer_path)
     manifest = _load_manifest(engine_manifest_path)
@@ -541,11 +576,20 @@ def build_player_game_engine_dataset(
     fallback_store_count = 0
     players = manifest["players"]
     assert type(players) is list
+    resolved_store_paths: set[Path] = set()
     for player in players:
         if type(player) is not dict or type(player.get("username")) is not str or type(player.get("store_path")) is not str:
             raise PlayerGameEngineExplorerError("engine manifest player entry is malformed")
         username = _plain_text(str(player["username"]), "cohort player").casefold()
-        store_path = Path(str(player["store_path"]))
+        store_path = _resolve_engine_store_path(
+            player["store_path"],
+            engine_store_directory,
+        )
+        if store_path in resolved_store_paths:
+            raise PlayerGameEngineExplorerError(
+                "engine manifest players resolve to the same store"
+            )
+        resolved_store_paths.add(store_path)
         run_ids = _run_ids(store_path)
         total_runs += len(run_ids)
         if total_runs > MAX_ENGINE_RUNS:

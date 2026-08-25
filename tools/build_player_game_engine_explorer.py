@@ -29,6 +29,15 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--explorer", required=True, type=Path)
     parser.add_argument("--engine-manifest", required=True, type=Path)
     parser.add_argument(
+        "--engine-store-directory",
+        type=Path,
+        help=(
+            "optional cross-host directory containing every manifest store "
+            "under its exact original basename; manifest identity and store "
+            "evidence are still replayed"
+        ),
+    )
+    parser.add_argument(
         "--evidence-fallback-directory",
         type=Path,
         help=(
@@ -48,6 +57,10 @@ def main(argv: list[str] | None = None) -> int:
         args.evidence_fallback_directory.resolve(strict=True)
         if args.evidence_fallback_directory is not None else None
     )
+    engine_store_directory = (
+        args.engine_store_directory.resolve(strict=True)
+        if args.engine_store_directory is not None else None
+    )
     output_path = args.output
     if not output_path.is_absolute():
         output_path = (Path.cwd() / output_path).absolute()
@@ -55,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         explorer_path,
         engine_manifest_path,
         evidence_fallback_directory=fallback_directory,
+        engine_store_directory=engine_store_directory,
     )
     result = write_player_game_engine_explorer_database(
         explorer_path,
