@@ -89,6 +89,9 @@ _QUARANTINE_REASONS = frozenset(
 _JSON_RECORD_COMMITMENT_RULE = "canonical-json-record-sha256-v1"
 _PGN_RECORD_COMMITMENT_RULE = "trimmed-utf8-pgn-block-sha256-v1"
 _EMBEDDED_PGN_STATES = frozenset({"absent", "explicit_null", "present"})
+_ODDS_CHESS_RULE = "oddschess"
+_ODDS_CHESS_EVENT = "live chess - odds chess"
+_ADDITIVE_JSON_QUARANTINABLE_RULES = frozenset({_ODDS_CHESS_RULE})
 
 
 _MIGRATION = """
@@ -467,7 +470,7 @@ def _parse_json_common(
     if not isinstance(rated, bool):
         raise ChessComParseError(f"game {game_number}: rated must be boolean")
     rules = _required_text(raw.get("rules"), "rules", game_number)
-    if rules not in _RULES:
+    if rules not in _RULES and rules not in _ADDITIVE_JSON_QUARANTINABLE_RULES:
         raise ChessComParseError(f"game {game_number}: unsupported rules value")
     time_class = _required_text(raw.get("time_class"), "time_class", game_number)
     if time_class not in _TIME_CLASSES:
@@ -669,6 +672,21 @@ def _canonical_routing_player_id(value: str, color: str) -> str:
         ) from exc
 
 
+def _odds_chess_variant_detail(
+    headers: Mapping[str, str], *, record_number: int
+) -> str | None:
+    event_is_odds_chess = headers["Event"].strip().casefold() == _ODDS_CHESS_EVENT
+    setup = headers.get("SetUp")
+    fen = headers.get("FEN")
+    if not event_is_odds_chess:
+        return None
+    if setup == "1" and fen is not None and bool(fen.strip()):
+        return _ODDS_CHESS_RULE
+    raise ChessComParseError(
+        f"PGN game {record_number}: incomplete or ambiguous Odds Chess marker"
+    )
+
+
 def _parse_chesscom_month_pgn_standard_subset_core(
     body: bytes,
     *,
@@ -711,6 +729,44 @@ def _parse_chesscom_month_pgn_standard_subset_core(
             minimal_headers["Black"].casefold(),
         }:
             raise ChessComParseError(f"PGN game {record_number}: requested player is absent")
+        odds_chess_detail = _odds_chess_variant_detail(
+            minimal_headers, record_number=record_number
+        )
+        if odds_chess_detail is not None:
+            quarantine = QuarantinedChessComGame(
+                record_number=record_number,
+                source_game_id=source_game_id,
+                canonical_game_url=canonical_url,
+                reason_code="nonstandard_pgn_variant",
+                variant_detail=odds_chess_detail,
+                raw_record_hash=hashlib.sha256(
+                    pgn_text.encode("utf-8")
+                ).hexdigest(),
+            )
+            quarantined.append(quarantine)
+            if project_quarantine_routing:
+                white_player_id = _canonical_routing_player_id(
+                    minimal_headers["White"], "White"
+                )
+                black_player_id = _canonical_routing_player_id(
+                    minimal_headers["Black"], "Black"
+                )
+                quarantine_routing_facts.append(
+                    _PgnQuarantineRoutingFact(
+                        record_number=quarantine.record_number,
+                        source_game_id=quarantine.source_game_id,
+                        canonical_game_url=quarantine.canonical_game_url,
+                        reason_code=quarantine.reason_code,
+                        normalized_variant=odds_chess_detail,
+                        player_ids_by_color=(
+                            ("white", white_player_id),
+                            ("black", black_player_id),
+                        ),
+                        raw_record_hash=quarantine.raw_record_hash,
+                        record_commitment_rule=_PGN_RECORD_COMMITMENT_RULE,
+                    )
+                )
+            continue
         variant = _pgn_variant_semantics(minimal_headers)
         if variant == "nonstandard":
             detail = minimal_headers.get("Variant", "nonstandard").strip() or "nonstandard"

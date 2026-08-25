@@ -39,6 +39,7 @@ MONTH_PGN = FIXTURES / "chesscom_month_2025_01.pgn"
 INDEX = FIXTURES / "chesscom_archive_index.json"
 USERNAME = "hikaru-fixture"
 RETRIEVED = datetime(2025, 2, 1, tzinfo=timezone.utc)
+STANDARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
 
 def _mixed_json() -> bytes:
@@ -77,6 +78,59 @@ def _mixed_json_with_declared_variant() -> bytes:
     )
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
+
+
+def _second_pgn_as_odds_chess(
+    *,
+    event: str = "Live Chess - Odds Chess",
+    include_setup: bool = True,
+    include_fen: bool = True,
+) -> str:
+    text = MONTH_PGN.read_text(encoding="utf-8")
+    marker = text.index('\n[Event "Synthetic Arena"]', 1)
+    second = text[marker:].strip().replace(
+        '[Event "Synthetic Arena"]', f'[Event "{event}"]', 1
+    )
+    tags: list[str] = []
+    if include_setup:
+        tags.append('[SetUp "1"]')
+    if include_fen:
+        tags.append(f'[FEN "{STANDARD_FEN}"]')
+    if tags:
+        second = second.replace('[Round "2"]', '[Round "2"]\n' + "\n".join(tags), 1)
+    return second
+
+
+def _mixed_json_with_oddschess() -> bytes:
+    payload = json.loads(MONTH_JSON.read_text(encoding="utf-8"))
+    payload["games"][1]["rules"] = "oddschess"
+    payload["games"][1]["pgn"] = _second_pgn_as_odds_chess()
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _mixed_pgn_with_oddschess(
+    *,
+    event: str = "Live Chess - Odds Chess",
+    include_setup: bool = True,
+    include_fen: bool = True,
+) -> bytes:
+    text = MONTH_PGN.read_text(encoding="utf-8")
+    marker = text.index('\n[Event "Synthetic Arena"]', 1)
+    first = text[:marker].strip()
+    second = _second_pgn_as_odds_chess(
+        event=event, include_setup=include_setup, include_fen=include_fen
+    )
+    return f"{first}\n\n{second}\n".encode("utf-8")
+
+
+def _first_pgn_with_standard_setup_fen() -> bytes:
+    text = _first_pgn_only().decode("utf-8")
+    text = text.replace(
+        '[Round "1"]',
+        f'[Round "1"]\n[SetUp "1"]\n[FEN "{STANDARD_FEN}"]',
+        1,
+    )
+    return text.encode("utf-8")
 
 def _response(request: ChessComRequest, body: bytes) -> ChessComHttpResponse:
     return ChessComHttpResponse(
@@ -144,6 +198,64 @@ class ChessComVariantQuarantineTests(unittest.TestCase):
         self.assertEqual("nonstandard_json_rules", item.reason_code)
         self.assertEqual("bughouse", item.variant_detail)
         self.assertEqual(64, len(item.raw_record_hash))
+
+    def test_oddschess_json_and_pgn_quarantine_same_standard_identity(self) -> None:
+        json_parsed = parse_chesscom_month_json_standard_subset(
+            _mixed_json_with_oddschess(),
+            request_contract=ChessComRequest.month_json(USERNAME, 2025, 1),
+        )
+        pgn_replay = (
+            quarantine_module._parse_chesscom_month_pgn_standard_subset_with_routing(
+                _mixed_pgn_with_oddschess(),
+                request_contract=ChessComRequest.month_pgn(USERNAME, 2025, 1),
+            )
+        )
+        pgn_parsed = pgn_replay.parsed
+
+        self.assertEqual((1,), json_parsed.game_record_numbers)
+        self.assertEqual((1,), pgn_parsed.game_record_numbers)
+        self.assertEqual(
+            (json_parsed.games[0].source_game_id,),
+            (pgn_parsed.games[0].source_game_id,),
+        )
+        self.assertEqual(1, len(json_parsed.quarantined_games))
+        self.assertEqual(1, len(pgn_parsed.quarantined_games))
+        json_quarantine = json_parsed.quarantined_games[0]
+        pgn_quarantine = pgn_parsed.quarantined_games[0]
+        self.assertEqual(json_quarantine.source_game_id, pgn_quarantine.source_game_id)
+        self.assertEqual("nonstandard_json_rules", json_quarantine.reason_code)
+        self.assertEqual("nonstandard_pgn_variant", pgn_quarantine.reason_code)
+        self.assertEqual("oddschess", json_quarantine.variant_detail)
+        self.assertEqual("oddschess", pgn_quarantine.variant_detail)
+        self.assertEqual("oddschess", pgn_replay.quarantine_routing_facts[0].normalized_variant)
+
+    def test_oddschess_edges_fail_closed_and_standard_setup_fen_passes(self) -> None:
+        payload = json.loads(MONTH_JSON.read_text(encoding="utf-8"))
+        payload["games"][1]["rules"] = "atomic"
+        with self.assertRaisesRegex(ChessComParseError, "unsupported rules value"):
+            parse_chesscom_month_json_standard_subset(
+                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+                    "utf-8"
+                ),
+                request_contract=ChessComRequest.month_json(USERNAME, 2025, 1),
+            )
+
+        with self.assertRaisesRegex(
+            ChessComParseError, "incomplete or ambiguous Odds Chess marker"
+        ):
+            parse_chesscom_month_pgn_standard_subset(
+                _mixed_pgn_with_oddschess(include_setup=False, include_fen=False),
+                request_contract=ChessComRequest.month_pgn(USERNAME, 2025, 1),
+            )
+
+        parsed = parse_chesscom_month_pgn_standard_subset(
+            _first_pgn_with_standard_setup_fen(),
+            request_contract=ChessComRequest.month_pgn(USERNAME, 2025, 1),
+        )
+        self.assertEqual(1, len(parsed.games))
+        self.assertEqual((), parsed.quarantined_games)
+        self.assertEqual("1", parsed.games[0].pgn_headers["SetUp"])
+        self.assertEqual(STANDARD_FEN, parsed.games[0].pgn_headers["FEN"])
 
     def test_private_json_routing_distinguishes_absent_null_and_present_pgn(self) -> None:
         request = ChessComRequest.month_json(USERNAME, 2025, 1)
