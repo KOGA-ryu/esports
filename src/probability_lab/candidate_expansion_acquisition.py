@@ -2051,6 +2051,7 @@ def _bounded_directory_names(
 ) -> tuple[str, ...]:
     names: list[str] = []
     try:
+        os.lseek(descriptor, 0, os.SEEK_SET)
         with os.scandir(descriptor) as entries:
             for entry in entries:
                 names.append(entry.name)

@@ -80,6 +80,26 @@ def _fixture(root: Path):
 
 
 class CandidateExpansionAcquisitionTests(unittest.TestCase):
+    def test_bounded_directory_names_rewinds_advanced_descriptor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            child_name = "raw"
+            (root / child_name).mkdir()
+            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with os.scandir(descriptor) as entries:
+                    self.assertEqual([child_name], [entry.name for entry in entries])
+                self.assertEqual(
+                    (child_name,),
+                    acquisition_module._bounded_directory_names(
+                        descriptor,
+                        maximum=1,
+                        field_name="advanced test directory",
+                    ),
+                )
+            finally:
+                os.close(descriptor)
+
     def test_missing_store_destinations_are_zero_write_dry_and_created_only_live(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
