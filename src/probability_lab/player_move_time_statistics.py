@@ -306,6 +306,7 @@ class _DecisionTiming:
 
 @dataclass(frozen=True, slots=True)
 class _PreparedPlayerMoveTimeCorpus:
+    board_replay: board_chunk._PreparedBoardStructureChunkReplayV2
     source_plan_v2_id: str
     source_bundle_count: int
     target_lineage_occurrence_count: int
@@ -887,6 +888,7 @@ def _prepare_player_move_time_corpus_from_file(
             len(item.lineage_receipt_ids) for item in target_receipts.values()
         )
         return _PreparedPlayerMoveTimeCorpus(
+            board_replay=prepared,
             source_plan_v2_id=source_plan_v2_id,
             source_bundle_count=len(bundle_receipts),
             target_lineage_occurrence_count=target_lineages,

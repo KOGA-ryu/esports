@@ -559,6 +559,74 @@ def _summarize_player_statistics(
     )
 
 
+def _build_board_structure_player_statistics_from_prepared(
+    prepared: board_chunk._PreparedBoardStructureChunkReplayV2,
+) -> tuple[
+    BoardStructurePlayerStatisticsSummary,
+    tuple[BoardStructureDescriptivePlayerGameVectorV1, ...],
+]:
+    """Derive the summary and exact rows from one already-fresh private carrier."""
+
+    if type(prepared) is not board_chunk._PreparedBoardStructureChunkReplayV2:
+        raise BoardStructurePlayerStatisticsError(
+            "prepared BoardStructure replay has invalid type"
+        )
+    fresh_plan = prepared.source_plan
+    fresh_plan_id = semantic_id(
+        fresh_plan.contract_version,
+        fresh_plan._unchecked_content_mapping(),
+    )
+    outcomes: list[_GameOutcome] = []
+    vectors: list[BoardStructureDescriptivePlayerGameVectorV1] = []
+    seen_games: set[str] = set()
+    for chunk in fresh_plan.chunks:
+        board_child = board_chunk._derive_board_structure_chunk_exposure_v2_from_prepared(
+            prepared,
+            chunk_receipt_v2_id=chunk._chunk_receipt_id,
+        )
+        descriptive_child = (
+            descriptive_chunk._derive_board_structure_descriptive_chunk_from_exact_upstream(
+                prepared.manifest_path,
+                source_plan=prepared.supplied_source_plan,
+                policy=(
+                    descriptive_chunk._DEFAULT_BOARD_STRUCTURE_DESCRIPTIVE_CHUNK_POLICY_V1
+                ),
+                upstream_board_chunk=board_child,
+            )
+        )
+        vectors.extend(descriptive_child.player_game_vectors)
+        for source_game_id in chunk.standard_chunk_receipt.member_source_game_ids:
+            if source_game_id in seen_games:
+                raise BoardStructurePlayerStatisticsError("source chunks overlap")
+            seen_games.add(source_game_id)
+            game = prepared.replayable_games_by_source_game_id[source_game_id]
+            white = game.white_username.casefold()
+            black = game.black_username.casefold()
+            outcomes.append(
+                _GameOutcome(
+                    source_game_id=source_game_id,
+                    event_start_utc=game.start_time_utc,
+                    utc_day=game.start_time_utc.date().isoformat(),
+                    white_player_id=white,
+                    black_player_id=black,
+                    unordered_pair_id=semantic_id(
+                        "chess-unordered-player-pair-v1",
+                        {"players": sorted((white, black))},
+                    ),
+                    result=game.result,
+                )
+            )
+    ordered_vectors = tuple(vectors)
+    return (
+        _summarize_player_statistics(
+            outcomes,
+            ordered_vectors,
+            source_plan_v2_id=fresh_plan_id,
+        ),
+        ordered_vectors,
+    )
+
+
 def build_board_structure_player_statistics_from_file(
     manifest_path: Path,
     *,
@@ -574,56 +642,10 @@ def build_board_structure_player_statistics_from_file(
             source_plan=source_plan,
             policy=board_chunk.DEFAULT_BOARD_STRUCTURE_EXPOSURE_POLICY,
         )
-        fresh_plan = prepared.source_plan
-        fresh_plan_id = semantic_id(
-            fresh_plan.contract_version,
-            fresh_plan._unchecked_content_mapping(),
+        summary, _vectors = _build_board_structure_player_statistics_from_prepared(
+            prepared
         )
-        outcomes: list[_GameOutcome] = []
-        vectors: list[BoardStructureDescriptivePlayerGameVectorV1] = []
-        seen_games: set[str] = set()
-        for chunk in fresh_plan.chunks:
-            board_child = board_chunk._derive_board_structure_chunk_exposure_v2_from_prepared(
-                prepared,
-                chunk_receipt_v2_id=chunk._chunk_receipt_id,
-            )
-            descriptive_child = (
-                descriptive_chunk._derive_board_structure_descriptive_chunk_from_exact_upstream(
-                    prepared.manifest_path,
-                    source_plan=source_plan,
-                    policy=(
-                        descriptive_chunk._DEFAULT_BOARD_STRUCTURE_DESCRIPTIVE_CHUNK_POLICY_V1
-                    ),
-                    upstream_board_chunk=board_child,
-                )
-            )
-            vectors.extend(descriptive_child.player_game_vectors)
-            for source_game_id in chunk.standard_chunk_receipt.member_source_game_ids:
-                if source_game_id in seen_games:
-                    raise BoardStructurePlayerStatisticsError("source chunks overlap")
-                seen_games.add(source_game_id)
-                game = prepared.replayable_games_by_source_game_id[source_game_id]
-                white = game.white_username.casefold()
-                black = game.black_username.casefold()
-                outcomes.append(
-                    _GameOutcome(
-                        source_game_id=source_game_id,
-                        event_start_utc=game.start_time_utc,
-                        utc_day=game.start_time_utc.date().isoformat(),
-                        white_player_id=white,
-                        black_player_id=black,
-                        unordered_pair_id=semantic_id(
-                            "chess-unordered-player-pair-v1",
-                            {"players": sorted((white, black))},
-                        ),
-                        result=game.result,
-                    )
-                )
-        return _summarize_player_statistics(
-            outcomes,
-            vectors,
-            source_plan_v2_id=fresh_plan_id,
-        )
+        return summary
     except BoardStructurePlayerStatisticsError:
         raise
     except (DomainValidationError, OSError, AttributeError, KeyError, TypeError, ValueError) as exc:
