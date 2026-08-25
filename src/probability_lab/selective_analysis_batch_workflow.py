@@ -78,7 +78,8 @@ from probability_lab.tactical_pgn import TacticalPgnBatch
 SELECTIVE_ANALYSIS_BATCH_WORKFLOW_VERSION = (
     "chess-selective-analysis-batch-workflow-v2"
 )
-MAX_SELECTIVE_ANALYSIS_BATCH_GAMES = 100
+MAX_SELECTIVE_ANALYSIS_BATCH_GAMES = 200
+MAX_SELECTIVE_ANALYSIS_BATCH_REPORTS = 100
 MAX_SELECTIVE_ANALYSIS_BATCH_OCCURRENCES = 10_000
 MAX_SELECTIVE_ANALYSIS_BATCH_RUNS = 16
 _IDENTITY_RE = re.compile(r"^[a-z0-9][a-z0-9-]*-v[0-9]+:[0-9a-f]{64}$")
@@ -119,7 +120,7 @@ class SelectiveAnalysisBatchBounds:
             self.max_reports,
             "batch max reports",
             1,
-            MAX_SELECTIVE_ANALYSIS_BATCH_GAMES,
+            MAX_SELECTIVE_ANALYSIS_BATCH_REPORTS,
         )
         _strict_int(
             self.max_selected_occurrences,

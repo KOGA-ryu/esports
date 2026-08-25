@@ -115,6 +115,16 @@ def _multi_run_request(root: Path) -> SelectiveAnalysisMultiRunWorkflowRequest:
 
 
 class SelectiveAnalysisBatchWorkflowTests(unittest.TestCase):
+    def test_batch_game_bound_supports_one_frozen_month(self) -> None:
+        bounds = SelectiveAnalysisBatchBounds(max_engine_games=129)
+
+        self.assertEqual(129, bounds.max_engine_games)
+        self.assertEqual(200, batch_module.MAX_SELECTIVE_ANALYSIS_BATCH_GAMES)
+        with self.assertRaises(SelectiveAnalysisBatchWorkflowError):
+            SelectiveAnalysisBatchBounds(max_engine_games=201)
+        with self.assertRaises(SelectiveAnalysisBatchWorkflowError):
+            SelectiveAnalysisBatchBounds(max_reports=101)
+
     def test_multi_run_shares_engine_and_performance_replay_once(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
