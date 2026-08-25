@@ -346,8 +346,9 @@ def execute_board_structure_operational_acquisition_run(
             collector = collector_factory(player_id, store_path)
 
             class _CountedCollector:
-                store = collector.store
-                clock = collector.clock
+                def __init__(self) -> None:
+                    self.store = collector.store
+                    self.clock = collector.clock
 
                 def collect(self, request_contract: object) -> object:
                     nonlocal unit_network_requests

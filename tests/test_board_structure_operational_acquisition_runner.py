@@ -76,11 +76,11 @@ class BoardStructureOperationalAcquisitionRunnerTests(unittest.TestCase):
             return value.bundle_id
 
         class Collector:
-            store = object()
-            clock = staticmethod(lambda: object())
+            def __init__(self) -> None:
+                self.store = object()
+                self.clock = lambda: object()
 
-            @staticmethod
-            def collect(request):
+            def collect(self, request):
                 return types.SimpleNamespace(attempts=1)
 
         with tempfile.TemporaryDirectory() as directory:
