@@ -732,25 +732,7 @@ def build_board_structure_split_readiness_from_file(
             policy=board_chunk.DEFAULT_BOARD_STRUCTURE_EXPOSURE_POLICY,
         )
         fresh_plan = prepared.source_plan
-        vectors: list[BoardStructureDescriptivePlayerGameVectorV1] = []
-        for chunk in fresh_plan.chunks:
-            board_child = (
-                board_chunk._derive_board_structure_chunk_exposure_v2_from_prepared(
-                    prepared,
-                    chunk_receipt_v2_id=chunk._chunk_receipt_id,
-                )
-            )
-            descriptive_child = (
-                descriptive_chunk._derive_board_structure_descriptive_chunk_from_exact_upstream(
-                    prepared.manifest_path,
-                    source_plan=prepared.supplied_source_plan,
-                    policy=(
-                        descriptive_chunk._DEFAULT_BOARD_STRUCTURE_DESCRIPTIVE_CHUNK_POLICY_V1
-                    ),
-                    upstream_board_chunk=board_child,
-                )
-            )
-            vectors.extend(descriptive_child.player_game_vectors)
+        vectors = _derive_descriptive_vectors_from_prepared(prepared)
         fresh_plan_id = semantic_id(
             fresh_plan.contract_version,
             fresh_plan._unchecked_content_mapping(),
@@ -772,6 +754,44 @@ def build_board_structure_split_readiness_from_file(
     ) as exc:
         raise BoardStructureSplitReadinessError(
             "BoardStructure split-readiness build failed"
+        ) from exc
+
+
+def _derive_descriptive_vectors_from_prepared(
+    prepared: board_chunk._PreparedBoardStructureChunkReplayV2,
+) -> tuple[BoardStructureDescriptivePlayerGameVectorV1, ...]:
+    """Derive every fixed descriptive target row from one fresh carrier."""
+
+    if type(prepared) is not board_chunk._PreparedBoardStructureChunkReplayV2:
+        raise BoardStructureSplitReadinessError(
+            "prepared BoardStructure replay type is invalid"
+        )
+    vectors: list[BoardStructureDescriptivePlayerGameVectorV1] = []
+    try:
+        for chunk in prepared.source_plan.chunks:
+            board_child = (
+                board_chunk._derive_board_structure_chunk_exposure_v2_from_prepared(
+                    prepared,
+                    chunk_receipt_v2_id=chunk._chunk_receipt_id,
+                )
+            )
+            descriptive_child = (
+                descriptive_chunk._derive_board_structure_descriptive_chunk_from_exact_upstream(
+                    prepared.manifest_path,
+                    source_plan=prepared.supplied_source_plan,
+                    policy=(
+                        descriptive_chunk._DEFAULT_BOARD_STRUCTURE_DESCRIPTIVE_CHUNK_POLICY_V1
+                    ),
+                    upstream_board_chunk=board_child,
+                )
+            )
+            vectors.extend(descriptive_child.player_game_vectors)
+        return tuple(vectors)
+    except BoardStructureSplitReadinessError:
+        raise
+    except (AttributeError, DomainValidationError, KeyError, TypeError, ValueError) as exc:
+        raise BoardStructureSplitReadinessError(
+            "prepared BoardStructure descriptive derivation failed"
         ) from exc
 
 
