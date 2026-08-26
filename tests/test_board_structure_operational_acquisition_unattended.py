@@ -27,6 +27,14 @@ SPEC.loader.exec_module(unattended)
 
 
 class UnattendedAcquisitionTests(unittest.TestCase):
+    @staticmethod
+    def _core_result(mode: str) -> object:
+        acquisition = types.SimpleNamespace(to_mapping=lambda: {"mode": mode})
+        return unattended._CoreResult(
+            acquisition=acquisition,
+            operational_reference={"status": "operator-test"},
+        )
+
     def _roots(self, stack):
         root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         output = root / "stores"
@@ -165,7 +173,7 @@ class UnattendedAcquisitionTests(unittest.TestCase):
             snapshot = types.SimpleNamespace(
                 manifest_bytes=b"manifest\n", generation_rows=(("alpha", (1, 2)),)
             )
-            result = types.SimpleNamespace(to_mapping=lambda: {"mode": "dry-run"})
+            result = self._core_result("dry-run")
             with (
                 mock.patch.object(
                     unattended, "_git_state", return_value=("a" * 40, True)
@@ -185,6 +193,10 @@ class UnattendedAcquisitionTests(unittest.TestCase):
             self.assertEqual("completed", current["state"])
             self.assertTrue(current["result"]["source_unchanged"])
             self.assertEqual("dry-run", current["result"]["run_result"]["mode"])
+            self.assertEqual(
+                "operator-test",
+                current["result"]["operational_reference"]["status"],
+            )
 
     def test_generation_drift_fails_closed_after_core(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -204,7 +216,7 @@ class UnattendedAcquisitionTests(unittest.TestCase):
             after = types.SimpleNamespace(
                 manifest_bytes=b"manifest\n", generation_rows=((2,),)
             )
-            result = types.SimpleNamespace(to_mapping=lambda: {"mode": "dry-run"})
+            result = self._core_result("dry-run")
             with (
                 mock.patch.object(
                     unattended, "_git_state", return_value=("a" * 40, True)
@@ -238,7 +250,7 @@ class UnattendedAcquisitionTests(unittest.TestCase):
             snapshot = types.SimpleNamespace(
                 manifest_bytes=b"manifest\n", generation_rows=((1,),)
             )
-            result = types.SimpleNamespace(to_mapping=lambda: {"mode": "live"})
+            result = self._core_result("live")
             with (
                 mock.patch.object(
                     unattended, "_git_state", return_value=("a" * 40, True)
@@ -270,7 +282,7 @@ class UnattendedAcquisitionTests(unittest.TestCase):
             snapshot = types.SimpleNamespace(
                 manifest_bytes=b"manifest\n", generation_rows=((1,),)
             )
-            result = types.SimpleNamespace(to_mapping=lambda: {})
+            result = self._core_result("dry-run")
             with (
                 mock.patch.object(
                     unattended, "_git_state", return_value=("a" * 40, True)
@@ -371,6 +383,170 @@ class UnattendedAcquisitionTests(unittest.TestCase):
                 "PROBABILITY_LAB_CHESSCOM_CONTACT", keywords["env"]
             )
             self.assertNotIn("operator@example.com", json.dumps(arguments))
+
+    def test_core_reuses_one_handoff_for_acquisition_and_reference(self) -> None:
+        plan = object()
+        source_unit = types.SimpleNamespace(player_id="alpha")
+        handoff = types.SimpleNamespace(
+            handoff_id="handoff-1",
+            source_plan_v2_id="plan-1",
+            units=(types.SimpleNamespace(source_unit=source_unit),),
+        )
+        acquisition = types.SimpleNamespace(completed_unit_count_after_run=1)
+        coverage = types.SimpleNamespace(
+            to_mapping=lambda: {
+                "exact_3plus0_unique_game_count": 12,
+                "historical_operational_repair_count": 0,
+            }
+        )
+        player_coverage = types.SimpleNamespace(
+            player_id="alpha",
+            complete_10_game_all_color_window=True,
+            complete_10_game_black_window=False,
+            complete_10_game_white_window=False,
+        )
+        player_statistics = types.SimpleNamespace(
+            player_id="alpha",
+            game_count=12,
+            white_game_count=6,
+            black_game_count=6,
+            win_count=7,
+            draw_count=1,
+            loss_count=4,
+            score_rate_ppm=625000,
+            distinct_opponent_count=8,
+            largest_opponent_game_share_ppm=166667,
+        )
+        global_statistics = types.SimpleNamespace(
+            game_count=12,
+            player_game_count=24,
+            distinct_player_count=9,
+            unordered_pair_count=10,
+            utc_day_count=3,
+            white_win_game_count=5,
+            draw_game_count=1,
+            black_win_game_count=6,
+            largest_player_id="alpha",
+            largest_player_game_count=12,
+            largest_player_game_share_ppm=1000000,
+            largest_player_exposure_share_ppm=500000,
+            player_exposure_hhi_ppm=280000,
+            largest_pair_player_ids=("alpha", "beta"),
+            largest_pair_game_count=2,
+            largest_pair_game_share_ppm=166667,
+            pair_hhi_ppm=90000,
+        )
+        reference = types.SimpleNamespace(
+            handoff_id="handoff-1",
+            source_plan_v2_id="plan-1",
+            reference_ready_after_utc=unattended.datetime(
+                2026, 8, 25, tzinfo=unattended.timezone.utc
+            ),
+            units=(types.SimpleNamespace(player_id="alpha", status="completed"),),
+            coverage=coverage,
+            player_coverage=(player_coverage,),
+            statistics=types.SimpleNamespace(
+                descriptive_metric_registry_id="registry-1",
+                global_statistics=global_statistics,
+                players=(player_statistics,),
+            ),
+        )
+        spec = {
+            "live_source": False,
+            "manifest": "/source/manifest.json",
+            "maximum_units": 2,
+            "output_root": "/operator/stores",
+        }
+        with (
+            mock.patch.object(
+                unattended,
+                "build_cohort_source_chunk_plan_v2_from_file",
+                return_value=plan,
+            ) as build_plan,
+            mock.patch.object(
+                unattended,
+                "build_board_structure_operational_acquisition_handoff_from_file",
+                return_value=handoff,
+            ) as build_handoff,
+            mock.patch.object(
+                unattended,
+                "execute_board_structure_operational_acquisition_run",
+                return_value=acquisition,
+            ) as acquire,
+            mock.patch.object(
+                unattended,
+                "build_board_structure_operational_reference",
+                return_value=reference,
+            ) as build_reference,
+        ):
+            result = unattended._core(spec, None)
+        build_plan.assert_called_once()
+        build_handoff.assert_called_once()
+        self.assertIs(plan, build_handoff.call_args.kwargs["source_plan"])
+        self.assertIs(handoff, acquire.call_args.args[0])
+        self.assertIs(handoff, build_reference.call_args.args[0])
+        self.assertIs(acquisition, result.acquisition)
+        self.assertEqual("ready", result.operational_reference["status"])
+        self.assertEqual(
+            12,
+            result.operational_reference["global_statistics"]["game_count"],
+        )
+        self.assertEqual(
+            "alpha",
+            result.operational_reference["planned_player_highlights"][0][
+                "player_id"
+            ],
+        )
+        compact = json.dumps(result.operational_reference, sort_keys=True)
+        self.assertNotIn("vectors", result.operational_reference)
+        self.assertNotIn("player_game_vectors", result.operational_reference)
+        self.assertNotIn("measurements", result.operational_reference)
+        self.assertNotIn("/operator/stores", compact)
+
+    def test_core_skips_reference_when_no_store_is_complete(self) -> None:
+        plan = object()
+        handoff = types.SimpleNamespace(
+            handoff_id="handoff-1",
+            source_plan_v2_id="plan-1",
+            units=(),
+        )
+        acquisition = types.SimpleNamespace(completed_unit_count_after_run=0)
+        spec = {
+            "live_source": False,
+            "manifest": "/source/manifest.json",
+            "maximum_units": 2,
+            "output_root": "/operator/stores",
+        }
+        with (
+            mock.patch.object(
+                unattended,
+                "build_cohort_source_chunk_plan_v2_from_file",
+                return_value=plan,
+            ),
+            mock.patch.object(
+                unattended,
+                "build_board_structure_operational_acquisition_handoff_from_file",
+                return_value=handoff,
+            ),
+            mock.patch.object(
+                unattended,
+                "execute_board_structure_operational_acquisition_run",
+                return_value=acquisition,
+            ),
+            mock.patch.object(
+                unattended,
+                "build_board_structure_operational_reference",
+            ) as build_reference,
+        ):
+            result = unattended._core(spec, None)
+        build_reference.assert_not_called()
+        self.assertEqual(
+            "not-available-no-completed-store",
+            result.operational_reference["status"],
+        )
+        self.assertFalse(
+            result.operational_reference["claim_boundary"]["evidence_authority"]
+        )
 
 
 if __name__ == "__main__":

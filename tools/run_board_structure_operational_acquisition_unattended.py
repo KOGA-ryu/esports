@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -37,7 +38,12 @@ from probability_lab.board_structure_operational_acquisition_handoff import (
 from probability_lab.board_structure_operational_acquisition_runner import (
     MAXIMUM_SOURCE_STORE_BYTES,
     MAXIMUM_UNITS_PER_RUN,
+    BoardStructureOperationalAcquisitionRunResult,
     execute_board_structure_operational_acquisition_run,
+)
+from probability_lab.board_structure_operational_reference import (
+    BoardStructureOperationalReferenceSummary,
+    build_board_structure_operational_reference,
 )
 from probability_lab.candidate_expansion_acquisition import (
     CandidateExpansionAcquisitionPermissions,
@@ -52,6 +58,7 @@ from probability_lab.cohort_source_universe_v2 import (
     build_cohort_source_chunk_plan_v2_from_file,
 )
 from probability_lab.performance import MAX_CHESSCOM_RAW_OBSERVATION_BYTES
+from probability_lab.domain import utc_text
 
 
 VERSION = "chess-board-structure-operational-acquisition-supervisor-v1"
@@ -61,6 +68,12 @@ ACTIVE_STATES = {"launching", "running"}
 
 class UnattendedAcquisitionError(ValueError):
     """The unattended operator request or private state is unsafe."""
+
+
+@dataclass(frozen=True, slots=True)
+class _CoreResult:
+    acquisition: BoardStructureOperationalAcquisitionRunResult
+    operational_reference: Mapping[str, object]
 
 
 def _now() -> str:
@@ -405,7 +418,154 @@ def start(
     return _read(run_directory / "status.json")
 
 
-def _core(spec: Mapping[str, object], contact: str | None) -> object:
+def _unavailable_reference_summary(
+    handoff: object,
+) -> dict[str, object]:
+    return {
+        "claim_boundary": {
+            "compact_operator_summary_only": True,
+            "evidence_authority": False,
+            "full_player_game_vectors_persisted": False,
+            "historical_operational_repairs": 0,
+        },
+        "handoff_id": getattr(handoff, "handoff_id"),
+        "source_plan_v2_id": getattr(handoff, "source_plan_v2_id"),
+        "status": "not-available-no-completed-store",
+    }
+
+
+def _reference_operator_summary(
+    value: BoardStructureOperationalReferenceSummary,
+    handoff: object,
+) -> dict[str, object]:
+    global_statistics = value.statistics.global_statistics
+    statistics_by_player = {
+        item.player_id: item for item in value.statistics.players
+    }
+    coverage_by_player = {item.player_id: item for item in value.player_coverage}
+    unit_counts: dict[str, list[int]] = {}
+    for item in value.units:
+        counts = unit_counts.setdefault(item.player_id, [0, 0])
+        counts[0] += 1
+        counts[1] += item.status == "completed"
+    planned_players = sorted(
+        {
+            item.source_unit.player_id
+            for item in getattr(handoff, "units")
+        }
+    )
+    highlights: list[dict[str, object]] = []
+    for player_id in planned_players:
+        player_statistics = statistics_by_player.get(player_id)
+        player_coverage = coverage_by_player.get(player_id)
+        source_units = unit_counts.get(player_id, [0, 0])
+        highlights.append(
+            {
+                "black_game_count": (
+                    0 if player_statistics is None else player_statistics.black_game_count
+                ),
+                "complete_10_game_all_color_window": (
+                    False
+                    if player_coverage is None
+                    else player_coverage.complete_10_game_all_color_window
+                ),
+                "complete_10_game_black_window": (
+                    False
+                    if player_coverage is None
+                    else player_coverage.complete_10_game_black_window
+                ),
+                "complete_10_game_white_window": (
+                    False
+                    if player_coverage is None
+                    else player_coverage.complete_10_game_white_window
+                ),
+                "completed_source_unit_count": source_units[1],
+                "distinct_opponent_count": (
+                    0
+                    if player_statistics is None
+                    else player_statistics.distinct_opponent_count
+                ),
+                "draw_count": (
+                    0 if player_statistics is None else player_statistics.draw_count
+                ),
+                "game_count": (
+                    0 if player_statistics is None else player_statistics.game_count
+                ),
+                "largest_opponent_game_share_ppm": (
+                    None
+                    if player_statistics is None
+                    else player_statistics.largest_opponent_game_share_ppm
+                ),
+                "loss_count": (
+                    0 if player_statistics is None else player_statistics.loss_count
+                ),
+                "player_id": player_id,
+                "score_rate_ppm": (
+                    None
+                    if player_statistics is None
+                    else player_statistics.score_rate_ppm
+                ),
+                "source_unit_count": source_units[0],
+                "white_game_count": (
+                    0 if player_statistics is None else player_statistics.white_game_count
+                ),
+                "win_count": (
+                    0 if player_statistics is None else player_statistics.win_count
+                ),
+            }
+        )
+    return {
+        "claim_boundary": {
+            "board_metrics_are_postgame_mechanical_descriptions": True,
+            "compact_operator_summary_only": True,
+            "effective_sample_size_model_probability_or_score": False,
+            "evidence_authority": False,
+            "full_player_game_vectors_persisted": False,
+            "historical_operational_repairs": 0,
+            "outcomes_are_retrospective_descriptions_only": True,
+            "strictly_future_target_required": True,
+            "style_intent_skill_quality_or_causality": False,
+        },
+        "coverage": value.coverage.to_mapping(),
+        "descriptive_metric_registry_id": (
+            value.statistics.descriptive_metric_registry_id
+        ),
+        "global_statistics": {
+            "black_win_game_count": global_statistics.black_win_game_count,
+            "distinct_player_count": global_statistics.distinct_player_count,
+            "draw_game_count": global_statistics.draw_game_count,
+            "game_count": global_statistics.game_count,
+            "largest_pair_game_count": global_statistics.largest_pair_game_count,
+            "largest_pair_game_share_ppm": (
+                global_statistics.largest_pair_game_share_ppm
+            ),
+            "largest_pair_player_ids": list(
+                global_statistics.largest_pair_player_ids
+            ),
+            "largest_player_exposure_share_ppm": (
+                global_statistics.largest_player_exposure_share_ppm
+            ),
+            "largest_player_game_count": global_statistics.largest_player_game_count,
+            "largest_player_game_share_ppm": (
+                global_statistics.largest_player_game_share_ppm
+            ),
+            "largest_player_id": global_statistics.largest_player_id,
+            "pair_hhi_ppm": global_statistics.pair_hhi_ppm,
+            "player_exposure_hhi_ppm": global_statistics.player_exposure_hhi_ppm,
+            "player_game_count": global_statistics.player_game_count,
+            "unordered_pair_count": global_statistics.unordered_pair_count,
+            "utc_day_count": global_statistics.utc_day_count,
+            "white_win_game_count": global_statistics.white_win_game_count,
+        },
+        "handoff_id": value.handoff_id,
+        "planned_player_highlights": highlights,
+        "reference_ready_after_utc": utc_text(value.reference_ready_after_utc),
+        "source_plan_v2_id": value.source_plan_v2_id,
+        "status": "ready",
+    }
+
+
+def _core(spec: Mapping[str, object], contact: str | None) -> _CoreResult:
     manifest = Path(str(spec["manifest"]))
     source_plan = build_cohort_source_chunk_plan_v2_from_file(manifest)
     handoff = build_board_structure_operational_acquisition_handoff_from_file(
@@ -421,7 +581,7 @@ def _core(spec: Mapping[str, object], contact: str | None) -> object:
             ChessComStandardSubsetEvidenceStore(store),
         )
 
-    return execute_board_structure_operational_acquisition_run(
+    acquisition = execute_board_structure_operational_acquisition_run(
         handoff,
         output_root=Path(str(spec["output_root"])),
         maximum_units=int(spec["maximum_units"]),
@@ -429,6 +589,18 @@ def _core(spec: Mapping[str, object], contact: str | None) -> object:
             allow_source_writes=live, allow_network=live
         ),
         collector_factory=factory if live else None,
+    )
+    if acquisition.completed_unit_count_after_run == 0:
+        reference = _unavailable_reference_summary(handoff)
+    else:
+        full_reference = build_board_structure_operational_reference(
+            handoff,
+            output_root=Path(str(spec["output_root"])),
+        )
+        reference = _reference_operator_summary(full_reference, handoff)
+    return _CoreResult(
+        acquisition=acquisition,
+        operational_reference=reference,
     )
 
 
@@ -484,7 +656,8 @@ def worker(run_directory: Path) -> int:
                 "peak_rss_bytes": int(usage.ru_maxrss * rss_scale),
                 "repository_revision": revision_after,
                 "run_id": spec["run_id"],
-                "run_result": result.to_mapping(),
+                "operational_reference": result.operational_reference,
+                "run_result": result.acquisition.to_mapping(),
                 "source_generation_sha256": _snapshot_digest(before),
                 "source_unchanged": True,
                 "version": VERSION,
