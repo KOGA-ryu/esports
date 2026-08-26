@@ -1081,7 +1081,7 @@ class ChessComStandardSubsetEvidenceStore:
                     inserted += cursor.rowcount
         return inserted
 
-    def _record_strict_full_month_bundle(
+    def _record_strict_full_month_bundle_from_empty_subset(
         self,
         json_result: ChessComStandardSubsetCollectedResponse,
         pgn_result: ChessComStandardSubsetCollectedResponse,
@@ -1090,65 +1090,65 @@ class ChessComStandardSubsetEvidenceStore:
     ) -> str:
         json_month = json_result.parsed
         pgn_month = pgn_result.parsed
-        assert isinstance(json_month, ChessComMonthlyJsonStandardSubset)
-        assert isinstance(pgn_month, ChessComMonthlyPgnStandardSubset)
         json_request = ChessComRequest.month_json(
             json_month.username, json_month.year, json_month.month
         )
         pgn_request = ChessComRequest.month_pgn(
             pgn_month.username, pgn_month.year, pgn_month.month
         )
-        legacy_json = parse_chesscom_month_json(
-            self.acquisitions.load_raw(json_result.acquisition),
-            request_contract=json_request,
-        )
-        legacy_pgn = parse_chesscom_month_pgn(
-            self.acquisitions.load_raw(pgn_result.acquisition),
-            request_contract=pgn_request,
-        )
+        try:
+            strict_json_month = parse_chesscom_month_json(
+                self.acquisitions.load_raw(json_result.acquisition),
+                request_contract=json_request,
+            )
+            strict_pgn_month = parse_chesscom_month_pgn(
+                self.acquisitions.load_raw(pgn_result.acquisition),
+                request_contract=pgn_request,
+            )
+        except ChessComParseError as exc:
+            raise ChessComConsistencyError(
+                "zero-quarantine subset cannot replay as a strict full month"
+            ) from exc
         if (
-            legacy_json.games != json_month.games
-            or legacy_pgn.games != pgn_month.games
+            strict_json_month.games != json_month.games
+            or strict_pgn_month.games != pgn_month.games
         ):
             raise ChessComConsistencyError(
                 "zero-quarantine subset differs from strict full-month replay"
             )
-        for result, parsed, parser_version in (
+        for acquisition, parsed, parser_version in (
             (
-                json_result,
-                legacy_json,
+                json_result.acquisition,
+                strict_json_month,
                 CHESSCOM_MONTH_JSON_PARSER_VERSION,
             ),
             (
-                pgn_result,
-                legacy_pgn,
+                pgn_result.acquisition,
+                strict_pgn_month,
                 CHESSCOM_MONTH_PGN_PARSER_VERSION,
             ),
         ):
-            retrieved_at = result.acquisition.retrieved_at_utc
             self.base.assess(
-                result.acquisition,
+                acquisition,
                 disposition="validated",
                 reason_code="strict_chesscom_response_validated",
                 classifier_version=parser_version,
                 detail=f"validated {len(parsed.games)} Chess.com archive items",
-                assessed_at_utc=retrieved_at,
+                assessed_at_utc=acquisition.retrieved_at_utc,
             )
             self.base.record(
-                result.acquisition,
-                parsed,
-                parsed_at_utc=retrieved_at,
+                acquisition, parsed, parsed_at_utc=acquisition.retrieved_at_utc
             )
         return self.base.record_month_bundle(
             ChessComCollectedResponse(
-                json_result.acquisition,
-                legacy_json,
-                json_result.attempts,
+                acquisition=json_result.acquisition,
+                parsed=strict_json_month,
+                attempts=json_result.attempts,
             ),
             ChessComCollectedResponse(
-                pgn_result.acquisition,
-                legacy_pgn,
-                pgn_result.attempts,
+                acquisition=pgn_result.acquisition,
+                parsed=strict_pgn_month,
+                attempts=pgn_result.attempts,
             ),
             assessed_at_utc=assessed_at_utc,
         )
@@ -1177,15 +1177,6 @@ class ChessComStandardSubsetEvidenceStore:
             raise ChessComConsistencyError("Chess.com subset members identify different months")
         self.acquisitions.require_validated(json_result.acquisition)
         self.acquisitions.require_validated(pgn_result.acquisition)
-        if (
-            not json_month.quarantined_games
-            and not pgn_month.quarantined_games
-        ):
-            return self._record_strict_full_month_bundle(
-                json_result,
-                pgn_result,
-                assessed_at_utc=assessed_at_utc,
-            )
         identity = {
             "json_acquisition_id": json_result.acquisition.acquisition_id,
             "json_parser_version": CHESSCOM_STANDARD_SUBSET_JSON_PARSER_VERSION,
@@ -1240,8 +1231,10 @@ class ChessComStandardSubsetEvidenceStore:
             item.source_game_id for item in json_month.quarantined_games
         } | {item.source_game_id for item in pgn_month.quarantined_games}
         if not quarantined_ids:
-            raise ChessComConsistencyError(
-                "standard-subset contract requires at least one quarantined record"
+            return self._record_strict_full_month_bundle_from_empty_subset(
+                json_result,
+                pgn_result,
+                assessed_at_utc=assessed_at_utc,
             )
         with closing(self._connect()) as connection:
             with connection:

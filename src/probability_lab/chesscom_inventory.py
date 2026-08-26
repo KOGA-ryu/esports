@@ -956,6 +956,61 @@ def _read_open_raw(member: _OpenRawMember) -> _LoadedRawMember:
         raise ChessComInventoryError(error) from None
 
 
+def _allowed_zero_quarantine_subset_validated_rows(
+    connection: sqlite3.Connection,
+    *,
+    acquisition_id: str,
+    parser_version: str,
+    response_kind: str,
+) -> tuple[tuple[str, str, str, datetime], ...]:
+    try:
+        rows = connection.execute(
+            "SELECT raw_item_count, admitted_item_count, quarantined_item_count, "
+            "parsed_at_utc FROM chesscom_month_standard_subset_parses_v4 "
+            "WHERE acquisition_id = ? AND parser_version = ? "
+            "AND response_kind = ? LIMIT 2",
+            (acquisition_id, parser_version, response_kind),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table: chesscom_month_standard_subset_parses_v4" in str(exc):
+            return ()
+        raise
+    if not rows:
+        return ()
+    if len(rows) != 1:
+        raise ChessComInventoryError(
+            "strict source subset validation row is inconsistent"
+        )
+    row = rows[0]
+    raw_item_count = row["raw_item_count"]
+    admitted_item_count = row["admitted_item_count"]
+    quarantined_item_count = row["quarantined_item_count"]
+    if (
+        type(raw_item_count) is not int
+        or type(admitted_item_count) is not int
+        or type(quarantined_item_count) is not int
+        or raw_item_count < 1
+        or admitted_item_count != raw_item_count
+        or quarantined_item_count != 0
+    ):
+        raise ChessComInventoryError(
+            "strict source subset validation row is inconsistent"
+        )
+    detail = (
+        f"classified {raw_item_count} Chess.com archive items: "
+        f"admitted {admitted_item_count} standard; quarantined "
+        "0 nonstandard"
+    )
+    return (
+        (
+            "standard_subset_response_validated",
+            parser_version,
+            detail,
+            _parse_canonical_utc(row["parsed_at_utc"], "subset parsed_at_utc"),
+        ),
+    )
+
+
 def _verify_observation_from_loaded(
     connection: sqlite3.Connection,
     *,
@@ -968,6 +1023,7 @@ def _verify_observation_from_loaded(
     validated_assessed_at_utc: datetime | None = None,
     allowed_parser_error_versions: tuple[str, ...] = (),
     allowed_validated_rows: tuple[tuple[str, str, str], ...] = (),
+    allowed_validated_rows_at: tuple[tuple[str, str, str, datetime], ...] = (),
 ) -> tuple[sqlite3.Row, datetime]:
     """Verify source metadata while retaining the already verified raw bytes."""
 
@@ -1100,6 +1156,9 @@ def _verify_observation_from_loaded(
     permitted_other_validated = {
         ("validated", reason, version, detail, utc_text(retrieved_at))
         for reason, version, detail in allowed_validated_rows
+    } | {
+        ("validated", reason, version, detail, utc_text(assessed_at))
+        for reason, version, detail, assessed_at in allowed_validated_rows_at
     }
     if (
         len(assessments) != 1 + len(validated) + len(parser_errors)
@@ -1177,23 +1236,25 @@ def _verify_loaded_bundle(
         raise ChessComInventoryError("strict raw bundle member is missing") from None
     if json_member.source_kind != "json" or pgn_member.source_kind != "pgn":
         raise ChessComInventoryError("strict raw bundle member kind is inconsistent")
+    json_subset_validations = _allowed_zero_quarantine_subset_validated_rows(
+        connection,
+        acquisition_id=json_member.acquisition_id,
+        parser_version=CHESSCOM_STANDARD_SUBSET_JSON_PARSER_VERSION,
+        response_kind="month_json",
+    )
+    pgn_subset_validations = _allowed_zero_quarantine_subset_validated_rows(
+        connection,
+        acquisition_id=pgn_member.acquisition_id,
+        parser_version=CHESSCOM_STANDARD_SUBSET_PGN_PARSER_VERSION,
+        response_kind="month_pgn",
+    )
     json_observation, json_retrieved = _verify_observation_from_loaded(
         connection,
         request=json_request,
         accepted_content_types=CHESSCOM_JSON_CONTENT_TYPES,
         parser_version=CHESSCOM_MONTH_JSON_PARSER_VERSION,
         member=json_member,
-        allowed_validated_rows=(
-            (
-                "standard_subset_response_validated",
-                CHESSCOM_STANDARD_SUBSET_JSON_PARSER_VERSION,
-                (
-                    f"classified {row['item_count']} Chess.com archive items: "
-                    f"admitted {row['item_count']} standard; quarantined 0 "
-                    "nonstandard"
-                ),
-            ),
-        ),
+        allowed_validated_rows_at=json_subset_validations,
     )
     pgn_observation, pgn_retrieved = _verify_observation_from_loaded(
         connection,
@@ -1201,17 +1262,7 @@ def _verify_loaded_bundle(
         accepted_content_types=CHESSCOM_PGN_CONTENT_TYPES,
         parser_version=CHESSCOM_MONTH_PGN_PARSER_VERSION,
         member=pgn_member,
-        allowed_validated_rows=(
-            (
-                "standard_subset_response_validated",
-                CHESSCOM_STANDARD_SUBSET_PGN_PARSER_VERSION,
-                (
-                    f"classified {row['item_count']} Chess.com archive items: "
-                    f"admitted {row['item_count']} standard; quarantined 0 "
-                    "nonstandard"
-                ),
-            ),
-        ),
+        allowed_validated_rows_at=pgn_subset_validations,
     )
     try:
         json_parsed = parse_chesscom_month_json(
@@ -1236,28 +1287,36 @@ def _verify_loaded_bundle(
     if row["item_count"] != item_count:
         raise ChessComInventoryError("strict bundle item count is inconsistent")
 
-    for observation, count, parser_version in (
+    for observation, count, parser_version, retrieved_at in (
         (
             json_observation,
             len(json_parsed.games),
             CHESSCOM_MONTH_JSON_PARSER_VERSION,
+            json_retrieved,
         ),
         (
             pgn_observation,
             len(pgn_parsed.games),
             CHESSCOM_MONTH_PGN_PARSER_VERSION,
+            pgn_retrieved,
         ),
     ):
         rows = connection.execute(
-            "SELECT detail FROM source_observation_assessments_v2 "
-            "WHERE acquisition_id = ? AND disposition = 'validated' "
-            "AND reason_code = 'strict_chesscom_response_validated' "
-            "AND classifier_version = ? LIMIT 2",
-            (str(observation["acquisition_id"]), parser_version),
+            "SELECT reason_code, classifier_version, detail, assessed_at_utc "
+            "FROM source_observation_assessments_v2 "
+            "WHERE acquisition_id = ? AND disposition = 'validated' LIMIT 8",
+            (str(observation["acquisition_id"]),),
         ).fetchall()
-        if len(rows) != 1 or str(rows[0]["detail"]) != (
-            f"validated {count} Chess.com archive items"
-        ):
+        strict_rows = [
+            item
+            for item in rows
+            if str(item["reason_code"]) == "strict_chesscom_response_validated"
+            and str(item["classifier_version"]) == parser_version
+            and str(item["detail"])
+            == f"validated {count} Chess.com archive items"
+            and str(item["assessed_at_utc"]) == utc_text(retrieved_at)
+        ]
+        if len(strict_rows) != 1:
             raise ChessComInventoryError(
                 "strict source validation item count is inconsistent"
             )

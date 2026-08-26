@@ -403,59 +403,6 @@ class ChessComVariantQuarantineTests(unittest.TestCase):
         self.assertEqual("Opponent One", parsed.games[0].pgn_headers["Black"])
         self.assertEqual((), parsed.quarantined_games)
 
-    def test_zero_quarantine_uses_strict_full_month_bundle(self) -> None:
-        json_request = ChessComRequest.month_json(USERNAME, 2025, 1)
-        pgn_request = ChessComRequest.month_pgn(USERNAME, 2025, 1)
-        client = _SequenceClient(
-            [
-                _response(json_request, MONTH_JSON.read_bytes()),
-                _response(pgn_request, MONTH_PGN.read_bytes()),
-            ]
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "strict.sqlite3"
-            store = ChessComStandardSubsetEvidenceStore(path)
-            collector = ChessComStandardSubsetCollector(
-                client,
-                store,
-                clock=lambda: RETRIEVED,
-            )
-            bundle_id = store.record_month_bundle(
-                collector.collect(json_request),
-                collector.collect(pgn_request),
-                assessed_at_utc=RETRIEVED,
-            )
-            inventory = read_trusted_chesscom_bundle_inventory(
-                path,
-                username=USERNAME,
-                year=2025,
-                month=1,
-                max_bundles=2,
-            )
-            with closing(sqlite3.connect(path)) as connection:
-                subset_receipts = connection.execute(
-                    "SELECT count(*) FROM "
-                    "chesscom_month_standard_subset_bundle_receipts_v4"
-                ).fetchone()[0]
-        self.assertEqual(2, len(client.calls))
-        self.assertEqual(1, len(inventory.bundles))
-        trusted = inventory.bundles[0]
-        self.assertEqual(bundle_id, trusted.bundle_id)
-        self.assertEqual(
-            CHESSCOM_MONTH_JSON_PARSER_VERSION,
-            trusted.json_parser_version,
-        )
-        self.assertEqual(
-            CHESSCOM_MONTH_PGN_PARSER_VERSION,
-            trusted.pgn_parser_version,
-        )
-        self.assertEqual(
-            CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION,
-            trusted.trust_contract_version,
-        )
-        self.assertNotIn("subset_coverage", trusted.to_mapping())
-        self.assertEqual(0, subset_receipts)
-
     def test_exact_standard_sets_are_bundled_with_append_only_receipt(self) -> None:
         index_request = ChessComRequest.archives(USERNAME)
         json_request = ChessComRequest.month_json(USERNAME, 2025, 1)
@@ -515,6 +462,55 @@ class ChessComVariantQuarantineTests(unittest.TestCase):
         forged = object.__new__(TrustedChessComMonthBundle)
         with self.assertRaises(Exception):
             forged.to_mapping()
+
+    def test_zero_quarantine_subset_falls_back_to_strict_full_month_bundle(self) -> None:
+        json_request = ChessComRequest.month_json(USERNAME, 2025, 1)
+        pgn_request = ChessComRequest.month_pgn(USERNAME, 2025, 1)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "subset.sqlite3"
+            store = ChessComStandardSubsetEvidenceStore(path)
+            client = _SequenceClient(
+                [
+                    _response(json_request, MONTH_JSON.read_bytes()),
+                    _response(pgn_request, MONTH_PGN.read_bytes()),
+                ]
+            )
+            collector = ChessComStandardSubsetCollector(
+                client, store, clock=lambda: RETRIEVED
+            )
+            json_result = collector.collect(json_request)  # type: ignore[arg-type]
+            pgn_result = collector.collect(pgn_request)  # type: ignore[arg-type]
+            bundle_id = store.record_month_bundle(
+                json_result, pgn_result, assessed_at_utc=RETRIEVED
+            )
+            with closing(sqlite3.connect(path)) as connection:
+                bundle_rows = connection.execute(
+                    "SELECT bundle_id, json_parser_version, pgn_parser_version, "
+                    "trust_contract_version FROM chesscom_month_bundles_v3"
+                ).fetchall()
+                subset_receipt_count = connection.execute(
+                    "SELECT count(*) "
+                    "FROM chesscom_month_standard_subset_bundle_receipts_v4"
+                ).fetchone()[0]
+            inventory = read_trusted_chesscom_bundle_inventory(
+                path, username=USERNAME, year=2025, month=1, max_bundles=2
+            )
+        self.assertEqual([json_request, pgn_request], client.calls)
+        self.assertEqual(2, json_result.attempts + pgn_result.attempts)
+        self.assertEqual(1, len(bundle_rows))
+        self.assertEqual(bundle_id, bundle_rows[0][0])
+        self.assertEqual(CHESSCOM_MONTH_JSON_PARSER_VERSION, bundle_rows[0][1])
+        self.assertEqual(CHESSCOM_MONTH_PGN_PARSER_VERSION, bundle_rows[0][2])
+        self.assertEqual(CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION, bundle_rows[0][3])
+        self.assertEqual(0, subset_receipt_count)
+        self.assertEqual(1, len(inventory.bundles))
+        trusted = inventory.bundles[0]
+        self.assertEqual(bundle_id, trusted.bundle_id)
+        self.assertEqual(2, trusted.game_count)
+        self.assertEqual(CHESSCOM_MONTH_JSON_PARSER_VERSION, trusted.json_parser_version)
+        self.assertEqual(CHESSCOM_MONTH_PGN_PARSER_VERSION, trusted.pgn_parser_version)
+        self.assertEqual(CHESSCOM_STRICT_BUNDLE_CONTRACT_VERSION, trusted.trust_contract_version)
+        self.assertNotIn("subset_coverage", trusted.to_mapping())
 
     def test_standard_set_mismatch_is_never_promoted(self) -> None:
         json_request = ChessComRequest.month_json(USERNAME, 2025, 1)
