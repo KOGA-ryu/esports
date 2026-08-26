@@ -1183,6 +1183,17 @@ def _verify_loaded_bundle(
         accepted_content_types=CHESSCOM_JSON_CONTENT_TYPES,
         parser_version=CHESSCOM_MONTH_JSON_PARSER_VERSION,
         member=json_member,
+        allowed_validated_rows=(
+            (
+                "standard_subset_response_validated",
+                CHESSCOM_STANDARD_SUBSET_JSON_PARSER_VERSION,
+                (
+                    f"classified {row['item_count']} Chess.com archive items: "
+                    f"admitted {row['item_count']} standard; quarantined 0 "
+                    "nonstandard"
+                ),
+            ),
+        ),
     )
     pgn_observation, pgn_retrieved = _verify_observation_from_loaded(
         connection,
@@ -1190,6 +1201,17 @@ def _verify_loaded_bundle(
         accepted_content_types=CHESSCOM_PGN_CONTENT_TYPES,
         parser_version=CHESSCOM_MONTH_PGN_PARSER_VERSION,
         member=pgn_member,
+        allowed_validated_rows=(
+            (
+                "standard_subset_response_validated",
+                CHESSCOM_STANDARD_SUBSET_PGN_PARSER_VERSION,
+                (
+                    f"classified {row['item_count']} Chess.com archive items: "
+                    f"admitted {row['item_count']} standard; quarantined 0 "
+                    "nonstandard"
+                ),
+            ),
+        ),
     )
     try:
         json_parsed = parse_chesscom_month_json(
@@ -1214,14 +1236,24 @@ def _verify_loaded_bundle(
     if row["item_count"] != item_count:
         raise ChessComInventoryError("strict bundle item count is inconsistent")
 
-    for observation, count in (
-        (json_observation, len(json_parsed.games)),
-        (pgn_observation, len(pgn_parsed.games)),
+    for observation, count, parser_version in (
+        (
+            json_observation,
+            len(json_parsed.games),
+            CHESSCOM_MONTH_JSON_PARSER_VERSION,
+        ),
+        (
+            pgn_observation,
+            len(pgn_parsed.games),
+            CHESSCOM_MONTH_PGN_PARSER_VERSION,
+        ),
     ):
         rows = connection.execute(
-            "SELECT disposition, detail FROM source_observation_assessments_v2 "
-            "WHERE acquisition_id = ? AND disposition = 'validated' LIMIT 2",
-            (str(observation["acquisition_id"]),),
+            "SELECT detail FROM source_observation_assessments_v2 "
+            "WHERE acquisition_id = ? AND disposition = 'validated' "
+            "AND reason_code = 'strict_chesscom_response_validated' "
+            "AND classifier_version = ? LIMIT 2",
+            (str(observation["acquisition_id"]), parser_version),
         ).fetchall()
         if len(rows) != 1 or str(rows[0]["detail"]) != (
             f"validated {count} Chess.com archive items"

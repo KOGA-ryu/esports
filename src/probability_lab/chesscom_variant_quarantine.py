@@ -25,6 +25,8 @@ from probability_lab.acquisition import SourceAcquisition
 from probability_lab.canonical import canonical_json, semantic_id
 from probability_lab.chesscom import (
     CHESSCOM_CLASSIFIER_VERSION,
+    CHESSCOM_MONTH_JSON_PARSER_VERSION,
+    CHESSCOM_MONTH_PGN_PARSER_VERSION,
     MAX_ATTEMPTS,
     MAX_MONTH_GAMES,
     MAX_PGN_GAME_BYTES,
@@ -57,6 +59,8 @@ from probability_lab.chesscom import (
     chesscom_retry_delay_seconds,
     classify_chesscom_response,
     parse_chesscom_archive_index,
+    parse_chesscom_month_json,
+    parse_chesscom_month_pgn,
 )
 from probability_lab.domain import DomainValidationError, require_utc, utc_text
 from probability_lab.ledger import LedgerConflictError
@@ -1077,6 +1081,78 @@ class ChessComStandardSubsetEvidenceStore:
                     inserted += cursor.rowcount
         return inserted
 
+    def _record_strict_full_month_bundle(
+        self,
+        json_result: ChessComStandardSubsetCollectedResponse,
+        pgn_result: ChessComStandardSubsetCollectedResponse,
+        *,
+        assessed_at_utc: datetime,
+    ) -> str:
+        json_month = json_result.parsed
+        pgn_month = pgn_result.parsed
+        assert isinstance(json_month, ChessComMonthlyJsonStandardSubset)
+        assert isinstance(pgn_month, ChessComMonthlyPgnStandardSubset)
+        json_request = ChessComRequest.month_json(
+            json_month.username, json_month.year, json_month.month
+        )
+        pgn_request = ChessComRequest.month_pgn(
+            pgn_month.username, pgn_month.year, pgn_month.month
+        )
+        legacy_json = parse_chesscom_month_json(
+            self.acquisitions.load_raw(json_result.acquisition),
+            request_contract=json_request,
+        )
+        legacy_pgn = parse_chesscom_month_pgn(
+            self.acquisitions.load_raw(pgn_result.acquisition),
+            request_contract=pgn_request,
+        )
+        if (
+            legacy_json.games != json_month.games
+            or legacy_pgn.games != pgn_month.games
+        ):
+            raise ChessComConsistencyError(
+                "zero-quarantine subset differs from strict full-month replay"
+            )
+        for result, parsed, parser_version in (
+            (
+                json_result,
+                legacy_json,
+                CHESSCOM_MONTH_JSON_PARSER_VERSION,
+            ),
+            (
+                pgn_result,
+                legacy_pgn,
+                CHESSCOM_MONTH_PGN_PARSER_VERSION,
+            ),
+        ):
+            retrieved_at = result.acquisition.retrieved_at_utc
+            self.base.assess(
+                result.acquisition,
+                disposition="validated",
+                reason_code="strict_chesscom_response_validated",
+                classifier_version=parser_version,
+                detail=f"validated {len(parsed.games)} Chess.com archive items",
+                assessed_at_utc=retrieved_at,
+            )
+            self.base.record(
+                result.acquisition,
+                parsed,
+                parsed_at_utc=retrieved_at,
+            )
+        return self.base.record_month_bundle(
+            ChessComCollectedResponse(
+                json_result.acquisition,
+                legacy_json,
+                json_result.attempts,
+            ),
+            ChessComCollectedResponse(
+                pgn_result.acquisition,
+                legacy_pgn,
+                pgn_result.attempts,
+            ),
+            assessed_at_utc=assessed_at_utc,
+        )
+
     def record_month_bundle(
         self,
         json_result: ChessComStandardSubsetCollectedResponse,
@@ -1101,6 +1177,15 @@ class ChessComStandardSubsetEvidenceStore:
             raise ChessComConsistencyError("Chess.com subset members identify different months")
         self.acquisitions.require_validated(json_result.acquisition)
         self.acquisitions.require_validated(pgn_result.acquisition)
+        if (
+            not json_month.quarantined_games
+            and not pgn_month.quarantined_games
+        ):
+            return self._record_strict_full_month_bundle(
+                json_result,
+                pgn_result,
+                assessed_at_utc=assessed_at_utc,
+            )
         identity = {
             "json_acquisition_id": json_result.acquisition.acquisition_id,
             "json_parser_version": CHESSCOM_STANDARD_SUBSET_JSON_PARSER_VERSION,
