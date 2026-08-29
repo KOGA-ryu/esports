@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from fractions import Fraction
 from math import isfinite
 from statistics import mean, median
 from typing import Any, Iterable, Sequence
@@ -24,6 +25,14 @@ SCREEN_BREAKDOWN_AXES = (
     "opening",
     "time_control",
     "clock_pressure",
+)
+SCREEN_COMPARISON_AXES = (
+    "phase",
+    "player_color",
+    "opening",
+    "time_control",
+    "clock_pressure",
+    "opponent",
 )
 
 
@@ -361,6 +370,260 @@ def _screening_breakdowns(
     }
 
 
+def _rate_delta_ppm(
+    left_numerator: int,
+    left_denominator: int,
+    right_numerator: int,
+    right_denominator: int,
+) -> int | None:
+    if left_denominator == 0 or right_denominator == 0:
+        return None
+    return round(
+        (
+            Fraction(left_numerator, left_denominator)
+            - Fraction(right_numerator, right_denominator)
+        )
+        * 1_000_000
+    )
+
+
+@dataclass(slots=True)
+class _PairedGameLosses:
+    player_loss_sum_cp: int = 0
+    player_observation_count: int = 0
+    opponent_loss_sum_cp: int = 0
+    opponent_observation_count: int = 0
+
+    def add(self, *, player_move: bool, evaluation: MoveEvaluation | None) -> None:
+        if evaluation is None or evaluation.loss_cp is None:
+            return
+        if player_move:
+            self.player_loss_sum_cp += evaluation.loss_cp
+            self.player_observation_count += 1
+        else:
+            self.opponent_loss_sum_cp += evaluation.loss_cp
+            self.opponent_observation_count += 1
+
+    @property
+    def is_paired(self) -> bool:
+        return (
+            self.player_observation_count > 0
+            and self.opponent_observation_count > 0
+        )
+
+
+@dataclass(slots=True)
+class _ComparisonAccumulator:
+    game_ids: set[str] = field(default_factory=set)
+    player: _ScreenAccumulator = field(default_factory=_ScreenAccumulator)
+    opponent: _ScreenAccumulator = field(default_factory=_ScreenAccumulator)
+    per_game_losses: dict[str, _PairedGameLosses] = field(default_factory=dict)
+
+    def add(
+        self,
+        game_id: str,
+        *,
+        player_move: bool,
+        evaluation: MoveEvaluation | None,
+    ) -> None:
+        self.game_ids.add(game_id)
+        accumulator = self.player if player_move else self.opponent
+        accumulator.add(evaluation)
+        self.per_game_losses.setdefault(game_id, _PairedGameLosses()).add(
+            player_move=player_move,
+            evaluation=evaluation,
+        )
+
+    def to_mapping(self, label: str) -> dict[str, Any]:
+        player = self.player.to_mapping("player")
+        opponent = self.opponent.to_mapping("opponent")
+        paired = tuple(
+            value for value in self.per_game_losses.values() if value.is_paired
+        )
+        player_loss_sum = sum(value.player_loss_sum_cp for value in paired)
+        player_count = sum(value.player_observation_count for value in paired)
+        opponent_loss_sum = sum(value.opponent_loss_sum_cp for value in paired)
+        opponent_count = sum(value.opponent_observation_count for value in paired)
+        if paired:
+            player_mean = Fraction(player_loss_sum, player_count)
+            opponent_mean = Fraction(opponent_loss_sum, opponent_count)
+            paired_delta = round(player_mean - opponent_mean)
+        else:
+            paired_delta = None
+        if self.player.loss_values and self.opponent.loss_values:
+            ordinary_delta = round(
+                Fraction(sum(self.player.loss_values), len(self.player.loss_values))
+                - Fraction(
+                    sum(self.opponent.loss_values),
+                    len(self.opponent.loss_values),
+                )
+            )
+        else:
+            ordinary_delta = None
+        return {
+            "classification_rate_deltas_ppm": {
+                name: _rate_delta_ppm(
+                    self.player.classifications[name],
+                    self.player.screened_move_count,
+                    self.opponent.classifications[name],
+                    self.opponent.screened_move_count,
+                )
+                for name in SCREEN_CLASSIFICATIONS
+            },
+            "deep_analysis_retained_rate_delta_ppm": _rate_delta_ppm(
+                self.player.deep_analysis_retained_count,
+                self.player.screened_move_count,
+                self.opponent.deep_analysis_retained_count,
+                self.opponent.screened_move_count,
+            ),
+            "game_count": len(self.game_ids),
+            "label": label,
+            "mate_state_rate_delta_ppm": _rate_delta_ppm(
+                self.player.mate_state_move_count,
+                self.player.screened_move_count,
+                self.opponent.mate_state_move_count,
+                self.opponent.screened_move_count,
+            ),
+            "opponent": opponent,
+            "all_observed_pooled_mean_loss_delta_cp": ordinary_delta,
+            "ordinary_loss_observation_rate_delta_ppm": _rate_delta_ppm(
+                len(self.player.loss_values),
+                self.player.screened_move_count,
+                len(self.opponent.loss_values),
+                self.opponent.screened_move_count,
+            ),
+            "ordinary_loss_paired_game_count": len(paired),
+            "ordinary_loss_unpaired_game_count": len(self.game_ids) - len(paired),
+            "paired_subset_opponent_loss_sum_cp": opponent_loss_sum,
+            "paired_subset_opponent_observation_count": opponent_count,
+            "paired_subset_player_loss_sum_cp": player_loss_sum,
+            "paired_subset_player_observation_count": player_count,
+            "paired_subset_pooled_mean_loss_delta_cp": paired_delta,
+            "player": player,
+            "screening_coverage_delta_ppm": _rate_delta_ppm(
+                self.player.screened_move_count,
+                self.player.move_count,
+                self.opponent.screened_move_count,
+                self.opponent.move_count,
+            ),
+        }
+
+
+def _screening_comparisons(
+    games: Sequence[GameAnalysis],
+    *,
+    player: str,
+) -> dict[str, Any]:
+    overall = _ComparisonAccumulator()
+    grouped: dict[str, dict[str, _ComparisonAccumulator]] = {
+        axis: {} for axis in SCREEN_COMPARISON_AXES
+    }
+    for game in games:
+        if game.white.casefold() == player:
+            player_color = "white"
+            opponent = game.black.casefold()
+        elif game.black.casefold() == player:
+            player_color = "black"
+            opponent = game.white.casefold()
+        else:
+            raise ValueError("player comparison received an unrelated game")
+        evaluations = {row.ply: row for row in game.move_evaluations}
+        if len(evaluations) != len(game.move_evaluations):
+            raise ValueError("move evaluation timeline repeats a ply")
+        opening = _opening(game)
+        time_control = game.time_control.strip() or "unavailable"
+        for move in game.moves:
+            evaluation = evaluations.get(move.ply)
+            player_move = move.color == player_color
+            overall.add(
+                game.game_id,
+                player_move=player_move,
+                evaluation=evaluation,
+            )
+            labels = {
+                "phase": move.phase,
+                "player_color": player_color,
+                "opening": opening,
+                "time_control": time_control,
+                "clock_pressure": _clock_pressure(game, move),
+                "opponent": opponent,
+            }
+            for axis, label in labels.items():
+                grouped[axis].setdefault(label, _ComparisonAccumulator()).add(
+                    game.game_id,
+                    player_move=player_move,
+                    evaluation=evaluation,
+                )
+
+    axes = {
+        axis: [
+            accumulator.to_mapping(label)
+            for label, accumulator in sorted(groups.items())
+        ]
+        for axis, groups in grouped.items()
+    }
+    expected = {
+        "opponent_move_count": overall.opponent.move_count,
+        "opponent_ordinary_loss_observed_count": len(
+            overall.opponent.loss_values
+        ),
+        "opponent_screened_move_count": overall.opponent.screened_move_count,
+        "player_move_count": overall.player.move_count,
+        "player_ordinary_loss_observed_count": len(overall.player.loss_values),
+        "player_screened_move_count": overall.player.screened_move_count,
+    }
+    for axis, rows in axes.items():
+        observed = {
+            "opponent_move_count": sum(
+                row["opponent"]["move_count"] for row in rows
+            ),
+            "opponent_ordinary_loss_observed_count": sum(
+                row["opponent"]["ordinary_loss_observed_count"] for row in rows
+            ),
+            "opponent_screened_move_count": sum(
+                row["opponent"]["screened_move_count"] for row in rows
+            ),
+            "player_move_count": sum(row["player"]["move_count"] for row in rows),
+            "player_ordinary_loss_observed_count": sum(
+                row["player"]["ordinary_loss_observed_count"] for row in rows
+            ),
+            "player_screened_move_count": sum(
+                row["player"]["screened_move_count"] for row in rows
+            ),
+        }
+        if observed != expected:
+            raise ValueError(f"{axis} screening comparison does not conserve totals")
+    return {
+        "axes": axes,
+        "classification_rate_delta_interpretation": (
+            "positive-means-the-named-player-had-a-higher-rate-of-the-"
+            "specific-classification"
+        ),
+        "conservation": {
+            "all_axes_conserve_both_sides": True,
+            "comparison_game_count": len(overall.game_ids),
+            "input_game_count": len(games),
+            "zero_move_game_count": len(games) - len(overall.game_ids),
+            **expected,
+        },
+        "delta_direction": "player-minus-opponent",
+        "non_additive_counts": [
+            "game_count_across_phase",
+            "game_count_across_clock_pressure",
+            "ordinary_loss_paired_game_count_across_any_axis",
+        ],
+        "ordinary_loss_delta_interpretation": (
+            "positive-means-the-named-player-lost-more-centipawns"
+        ),
+        "ordinary_loss_pairing": (
+            "same-game-and-axis-label-with-at-least-one-ordinary-loss-"
+            "observation-for-each-side"
+        ),
+        "overall": overall.to_mapping("all"),
+        "scope": "same-game-retrospective-descriptive-comparisons-v1",
+    }
+
+
 def _head_to_head(games: Sequence[GameAnalysis], player: str) -> list[dict[str, Any]]:
     grouped: dict[str, list[GameAnalysis]] = defaultdict(list)
     for game in games:
@@ -417,6 +680,7 @@ def _player_summary(games: Sequence[GameAnalysis], player: str) -> dict[str, Any
         "score_rate_ppm": _ppm(score, completed),
         "screening": _screening_summary(evaluations),
         "screening_breakdowns": _screening_breakdowns(games, player=player),
+        "screening_comparisons": _screening_comparisons(games, player=player),
         "screening_game_coverage": {
             "complete": sum(game.engine_timeline_complete for game in games),
             "unavailable_or_refresh_required": sum(
@@ -434,11 +698,13 @@ def summarize_corpus(analyses: Iterable[GameAnalysis]) -> dict[str, Any]:
     games = tuple(sorted(analyses, key=lambda item: item.game_id))
     if not games:
         return {
-            "schema": "clean-chess-corpus-summary-v3",
+            "schema": "clean-chess-corpus-summary-v4",
             "claim_boundary": {
                 "descriptive_only": True,
                 "effective_sample_size_estimated": False,
                 "independence_assumed": False,
+                "paired_comparisons_are_predictive_features": False,
+                "paired_comparisons_use_game_outcome": False,
                 "predictive_or_causal_claim": False,
             },
             "global": {
@@ -482,11 +748,13 @@ def summarize_corpus(analyses: Iterable[GameAnalysis]) -> dict[str, Any]:
     )
     known_dates = sorted(game.date for game in games if game.date and "?" not in game.date)
     summary = {
-        "schema": "clean-chess-corpus-summary-v3",
+        "schema": "clean-chess-corpus-summary-v4",
         "claim_boundary": {
             "descriptive_only": True,
             "effective_sample_size_estimated": False,
             "independence_assumed": False,
+            "paired_comparisons_are_predictive_features": False,
+            "paired_comparisons_use_game_outcome": False,
             "predictive_or_causal_claim": False,
         },
         "global": {

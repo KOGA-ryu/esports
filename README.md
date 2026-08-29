@@ -84,6 +84,20 @@ with the initial base time for simple `base` and `base+increment` controls:
 critical is at most 10%, low at most 25%, medium at most 50%, and high above
 50%. Missing clocks and staged or unsupported controls remain `unavailable`.
 
+Each player summary also contains same-game player-minus-opponent comparisons.
+They are available overall and by phase, the player's color, opening, time
+control, clock pressure, and opponent. Both sides retain their own move,
+screening, mate-state, classification, and ordinary-loss denominators. A paired
+ordinary-loss comparison includes a game in a bucket only when both players
+have at least one ordinary centipawn observation in that same game and bucket;
+the output retains both sides' exact loss sums and observation counts. It keeps
+the all-observed pooled delta separate from the stricter paired-game-subset
+pooled delta. Positive ordinary-loss deltas mean that the named player lost
+more centipawns than the opponent. Games can appear in more than one phase or
+clock-pressure bucket, so paired-game counts across those buckets are
+explicitly non-additive. These are retrospective descriptions, not player
+ratings, predictive features, or claims of independent evidence.
+
 ## Storage choice
 
 SQLite is the corpus and query boundary. JSON is used inside each immutable
