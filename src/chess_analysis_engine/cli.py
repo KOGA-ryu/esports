@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from .corpus import intake_corpus
+from .coverage import build_coverage_index
+from .engine import EnginePolicy
+from .pipeline import AnalysisOptions, analyze_pgn_file
+from .repair import repair_corpus
+from .statistics import summarize_corpus
+from .storage import AnalysisStore
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="chess-analysis",
+        description="Analyze PGNs and compute honest descriptive chess statistics.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    analyze = commands.add_parser("analyze", help="analyze one or more PGN files")
+    analyze.add_argument("pgn", nargs="+", type=Path)
+    analyze.add_argument("--database", required=True, type=Path)
+    analyze.add_argument("--stockfish", type=Path)
+    analyze.add_argument("--screen-nodes", type=int, default=8_000)
+    analyze.add_argument("--deep-nodes", type=int, default=80_000)
+    analyze.add_argument("--multipv", type=int, default=3)
+    analyze.add_argument("--minimum-loss-cp", type=int, default=50)
+    analyze.add_argument("--maximum-deep-moments", type=int, default=12)
+    analyze.add_argument("--replace", action="store_true")
+
+    ingest = commands.add_parser(
+        "ingest", help="inventory and resumably analyze PGN files or directories"
+    )
+    ingest.add_argument("input", nargs="+", type=Path)
+    ingest.add_argument("--database", required=True, type=Path)
+    ingest.add_argument("--stockfish", type=Path)
+    ingest.add_argument("--screen-nodes", type=int, default=8_000)
+    ingest.add_argument("--deep-nodes", type=int, default=80_000)
+    ingest.add_argument("--multipv", type=int, default=3)
+    ingest.add_argument("--minimum-loss-cp", type=int, default=50)
+    ingest.add_argument("--maximum-deep-moments", type=int, default=12)
+    ingest.add_argument("--no-recursive", action="store_true")
+    ingest.add_argument("--dry-run", action="store_true")
+    ingest.add_argument("--replace-existing", action="store_true")
+    ingest.add_argument("--fail-fast", action="store_true")
+
+    repair = commands.add_parser(
+        "repair",
+        help="plan or execute only unfinished and recoverable corpus work",
+    )
+    repair.add_argument(
+        "input",
+        nargs="*",
+        type=Path,
+        help="optional new PGN files or directories; omit to use recorded work",
+    )
+    repair.add_argument("--database", required=True, type=Path)
+    repair.add_argument("--stockfish", type=Path)
+    repair.add_argument("--screen-nodes", type=int, default=8_000)
+    repair.add_argument("--deep-nodes", type=int, default=80_000)
+    repair.add_argument("--multipv", type=int, default=3)
+    repair.add_argument("--minimum-loss-cp", type=int, default=50)
+    repair.add_argument("--maximum-deep-moments", type=int, default=12)
+    repair.add_argument("--no-recursive", action="store_true")
+    repair.add_argument(
+        "--execute",
+        action="store_true",
+        help="write repairs and, when requested, start Stockfish",
+    )
+    repair.add_argument("--fail-fast", action="store_true")
+
+    summary = commands.add_parser("summary", help="summarize the stored corpus")
+    summary.add_argument("--database", required=True, type=Path)
+    summary.add_argument("--output", type=Path)
+
+    coverage = commands.add_parser(
+        "coverage", help="show analysis, engine, opening, and intake coverage"
+    )
+    coverage.add_argument("--database", required=True, type=Path)
+    coverage.add_argument("--output", type=Path)
+
+    inspect = commands.add_parser("game", help="print one stored game analysis")
+    inspect.add_argument("game_id")
+    inspect.add_argument("--database", required=True, type=Path)
+    return parser
+
+
+def _print(value: object) -> None:
+    print(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+def _options(arguments: argparse.Namespace) -> AnalysisOptions:
+    return AnalysisOptions(
+        stockfish_path=arguments.stockfish,
+        engine_policy=EnginePolicy(
+            screen_nodes=arguments.screen_nodes,
+            deep_nodes=arguments.deep_nodes,
+            multipv=arguments.multipv,
+            minimum_loss_cp=arguments.minimum_loss_cp,
+            maximum_deep_moments=arguments.maximum_deep_moments,
+        ),
+    )
+
+
+def _analyze(arguments: argparse.Namespace) -> int:
+    options = _options(arguments)
+    store = AnalysisStore(arguments.database)
+    statuses: dict[str, int] = {"created": 0, "replaced": 0, "reused": 0}
+    games = 0
+    for path in arguments.pgn:
+        for analysis in analyze_pgn_file(path, options=options):
+            status = store.save(analysis, replace=arguments.replace)
+            statuses[status] += 1
+            games += 1
+    _print(
+        {
+            "database": str(store.path),
+            "engine_used": arguments.stockfish is not None,
+            "games_processed": games,
+            "statuses": statuses,
+            "stored_game_count": store.count(),
+        }
+    )
+    return 0
+
+
+def _ingest(arguments: argparse.Namespace) -> int:
+    report = intake_corpus(
+        arguments.input,
+        store=AnalysisStore(arguments.database),
+        options=_options(arguments),
+        recursive=not arguments.no_recursive,
+        dry_run=arguments.dry_run,
+        replace_existing=arguments.replace_existing,
+        fail_fast=arguments.fail_fast,
+    )
+    _print(report.to_mapping())
+    return (
+        0
+        if not any(
+            item.failed_count or item.conflict_count for item in report.files
+        )
+        else 1
+    )
+
+
+def _repair(arguments: argparse.Namespace) -> int:
+    report = repair_corpus(
+        arguments.input,
+        store=AnalysisStore(arguments.database),
+        options=_options(arguments),
+        recursive=not arguments.no_recursive,
+        dry_run=not arguments.execute,
+        fail_fast=arguments.fail_fast,
+    )
+    _print(report.to_mapping())
+    return 1 if report.has_failures else 0
+
+
+def _summary(arguments: argparse.Namespace) -> int:
+    store = AnalysisStore(arguments.database)
+    value = summarize_corpus(store.analyses())
+    raw = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if arguments.output is None:
+        sys.stdout.write(raw)
+    else:
+        arguments.output.write_text(raw, encoding="utf-8")
+    return 0
+
+
+def _coverage(arguments: argparse.Namespace) -> int:
+    value = build_coverage_index(AnalysisStore(arguments.database)).to_mapping()
+    raw = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if arguments.output is None:
+        sys.stdout.write(raw)
+    else:
+        arguments.output.write_text(raw, encoding="utf-8")
+    return 0
+
+
+def _game(arguments: argparse.Namespace) -> int:
+    analysis = AnalysisStore(arguments.database).load(arguments.game_id)
+    if analysis is None:
+        raise ValueError("game ID was not found")
+    _print(analysis.to_mapping())
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    arguments = _parser().parse_args(argv)
+    try:
+        if arguments.command == "analyze":
+            return _analyze(arguments)
+        if arguments.command == "ingest":
+            return _ingest(arguments)
+        if arguments.command == "repair":
+            return _repair(arguments)
+        if arguments.command == "summary":
+            return _summary(arguments)
+        if arguments.command == "coverage":
+            return _coverage(arguments)
+        if arguments.command == "game":
+            return _game(arguments)
+        raise ValueError("unknown command")
+    except (OSError, TypeError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,192 @@
+# Clean Chess Analysis Engine
+
+This is a standalone backend for turning PGN games into useful mechanical
+analysis and descriptive chess statistics. It is intentionally separate from
+the older esports research repository and from ParlAWL's desktop application.
+
+The first version does six things:
+
+1. reads one or more standard PGN games;
+2. legally replays every mainline move and records mechanical board facts;
+3. optionally screens every position with Stockfish and deeply analyzes only a
+   bounded set of important moments;
+4. stores immutable per-game JSON payloads in SQLite and produces player,
+   opponent, opening, timing, result, mechanical-event, and selected-engine-
+   moment summaries.
+5. resolves openings from the deepest exact board position reached by the
+   legally replayed moves, independently of optional PGN opening headers;
+6. reports which games have mechanical analysis, selective engine analysis,
+   pending engine work, incomplete results, source bindings, and intake issues.
+
+## ParlAWL extraction boundary
+
+The project keeps only a few proven ideas from ParlAWL:
+
+- a source game is identified independently of a local filename;
+- engine evidence retains played move, best move, score, mate state, depth,
+  nodes, and principal variation;
+- critical moments are bounded and retain their selection reasons;
+- mechanical board facts and engine judgments remain separate.
+
+No ParlAWL source file was copied wholesale. The Qt desktop application,
+widgets, avatars, Lichess client, puzzle runner, database migrations, worker
+protocol, report formatter, tests, fixtures, golden files, and local attempt
+journal are not part of this project. No test file has been ported.
+
+## What is measured
+
+Each move can include:
+
+- legal move count and before/after FEN;
+- SAN and UCI notation;
+- opening, middlegame, or endgame phase;
+- capture, en passant, castling, promotion, check, checkmate, fork, and newly
+  created pin tags;
+- material change from the mover's perspective;
+- recorded clock remaining and derived think time when PGN clock comments are
+  present;
+- a `long-think` tag for the three longest recorded thinks in that game.
+
+Opening names come from a pinned 3,810-record snapshot of
+`lichess-org/chess-openings`. Every catalog UCI line is legally replayed and
+checked against its recorded position before the local catalog is admitted.
+The deepest exact position match handles transpositions. Original PGN ECO,
+opening, and variation headers remain visible as source claims, while a
+separate status says whether those headers match, are compatible with,
+conflict with, or cannot be verified against the move-derived result. Unknown
+and ambiguous positions remain typed as such rather than being guessed.
+
+Optional Stockfish analysis uses one shallow call per mainline position. It
+then selects a bounded set of mechanical or evaluation-loss moments for deeper
+MultiPV analysis. The shallow results are retained as one compact
+mover-perspective evaluation row per played move: played and best moves,
+before/after centipawn or mate state, ordinary centipawn loss when applicable,
+classification, depth, nodes, selection reasons, and whether a deep result was
+retained. Mate states remain separate from ordinary centipawn loss. The engine
+does not run a full deep search at every ply.
+
+Statistics are retrospective and descriptive. Selected engine moments are not
+an accuracy score for the entire game, and no output claims player intent,
+psychology, causality, independence, prediction, or effective sample size.
+When the v3 screening timeline is present, summaries additionally report
+all-move classifications, ordinary loss distributions, mate-state coverage,
+selection reasons, and the number of moves receiving deeper analysis. Missing
+or legacy timelines remain visible rather than being interpreted as zero loss.
+
+## Storage choice
+
+SQLite is the corpus and query boundary. JSON is used inside each immutable
+game payload and for display/export. Re-analyzing an existing game with exactly
+the same bytes is a reuse; a conflicting replacement requires the explicit
+`--replace` flag.
+
+## Setup
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e .
+```
+
+Analyze PGNs mechanically:
+
+```bash
+.venv/bin/chess-analysis analyze games.pgn --database corpus.sqlite3
+```
+
+Add selective Stockfish analysis:
+
+```bash
+.venv/bin/chess-analysis analyze games.pgn \
+  --database corpus.sqlite3 \
+  --stockfish /path/to/stockfish \
+  --replace
+```
+
+Display corpus statistics:
+
+```bash
+.venv/bin/chess-analysis summary --database corpus.sqlite3
+```
+
+Inspect operational coverage and unfinished work:
+
+```bash
+.venv/bin/chess-analysis coverage --database corpus.sqlite3
+```
+
+Inventory and resumably process a PGN directory:
+
+```bash
+.venv/bin/chess-analysis ingest /path/to/pgn-library \
+  --database corpus.sqlite3 \
+  --stockfish /path/to/stockfish
+```
+
+`ingest` walks PGN files in deterministic path order. It records the exact
+source-file hash, local source path, and game ordinal separately from the game
+analysis. A second run skips an existing matching game before invoking
+Stockfish, while still retaining a newly encountered source lineage. Changed
+normalized PGN content is reported as a conflict unless replacement is
+explicitly requested. Invalid files are reported without making them disappear
+from the intake summary. Use `--dry-run` to inventory and mechanically parse the
+corpus without creating a database or starting Stockfish.
+
+Actual (non-dry-run) intake also records the latest observed state of each
+input file. `coverage` combines that file-level record with stored games and
+reports `mechanical-analysis-only`, `selective-engine-analysis-available`, or
+`analysis-incomplete` per game. A game with zero selected engine moments is
+not described as perfect; it only means the bounded selector retained no deep
+moment. File conflicts and invalid PGNs remain visible as intake issues.
+
+## Incremental repair
+
+Plan unfinished work without writing the database or starting Stockfish:
+
+```bash
+.venv/bin/chess-analysis repair \
+  --database corpus.sqlite3 \
+  --stockfish /path/to/stockfish
+```
+
+Execute exactly that repair pass explicitly:
+
+```bash
+.venv/bin/chess-analysis repair \
+  --database corpus.sqlite3 \
+  --stockfish /path/to/stockfish \
+  --execute
+```
+
+With no positional inputs, `repair` revisits recorded invalid, partial, or
+unavailable files and source files needed by an unfinished stored game. It
+skips accepted files that support no pending stage. Completed selective engine
+analysis is preserved and is not run again. A dry run reports `would_repair`
+and never changes SQLite or launches the engine.
+
+Engine analyses created before the compact v3 move timeline are reported as
+`timeline-refresh-required`. Their retained deep evidence remains readable,
+but only an explicitly configured Stockfish repair can promote them to current
+engine-complete status. Mechanical-only legacy rows can be refreshed without
+starting Stockfish.
+
+Supplying paths expands the pass to newly downloaded PGNs:
+
+```bash
+.venv/bin/chess-analysis repair /path/to/new-pgn-directory \
+  --database corpus.sqlite3 \
+  --execute
+```
+
+Each executed attempt is retained in append-only intake history while
+`coverage` shows the latest state per file and the total attempt count. A
+corrected invalid file can therefore become accepted without erasing the
+earlier failure. A changed normalized game is still a conflict: repair never
+silently chooses or overwrites a conflicting revision.
+
+The opening data snapshot and its CC0 license/provenance live under
+`src/chess_analysis_engine/data/lichess_openings/`. No legacy application code
+or test fixture was copied with it.
+
+The current slice deliberately has no downloader, UI, prediction model, or
+automated test suite. Acquisition and a small set of newly written, high-value
+tests can be added later without importing the legacy test portfolio.

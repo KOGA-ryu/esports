@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clean-chess-analysis-engine"
+version = "0.1.0"
+description = "A compact PGN, Stockfish, and descriptive chess statistics engine"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "KOGA-ryu" }]
+dependencies = ["python-chess>=1.999,<2"]
+
+[project.scripts]
+chess-analysis = "chess_analysis_engine.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+chess_analysis_engine = ["data/lichess_openings/*"]
