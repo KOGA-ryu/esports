@@ -1,10 +1,30 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from math import isfinite
 from statistics import mean, median
 from typing import Any, Iterable, Sequence
 
 from .models import GameAnalysis, MoveAnalysis, MoveEvaluation
+
+
+SCREEN_CLASSIFICATIONS = (
+    "best-or-near-best",
+    "good",
+    "inaccuracy",
+    "mistake",
+    "blunder",
+    "missed-mate",
+    "mate-allowed",
+)
+SCREEN_BREAKDOWN_AXES = (
+    "phase",
+    "color",
+    "opening",
+    "time_control",
+    "clock_pressure",
+)
 
 
 def _ppm(numerator: float, denominator: int) -> int | None:
@@ -144,6 +164,203 @@ def _screening_summary(rows: Iterable[MoveEvaluation]) -> dict[str, Any]:
     }
 
 
+@dataclass(slots=True)
+class _ScreenAccumulator:
+    move_count: int = 0
+    screened_move_count: int = 0
+    mate_state_move_count: int = 0
+    deep_analysis_retained_count: int = 0
+    loss_values: list[int] = field(default_factory=list)
+    classifications: Counter[str] = field(default_factory=Counter)
+    selection_reasons: Counter[str] = field(default_factory=Counter)
+
+    def add(self, evaluation: MoveEvaluation | None) -> None:
+        self.move_count += 1
+        if evaluation is None:
+            return
+        self.screened_move_count += 1
+        self.classifications[evaluation.classification] += 1
+        self.selection_reasons.update(evaluation.selection_reasons)
+        self.deep_analysis_retained_count += evaluation.deep_analysis_retained
+        self.mate_state_move_count += (
+            evaluation.mate_before is not None
+            or evaluation.mate_after is not None
+        )
+        if evaluation.loss_cp is not None:
+            self.loss_values.append(evaluation.loss_cp)
+
+    def to_mapping(self, label: str) -> dict[str, Any]:
+        ordinary_count = len(self.loss_values)
+        classification_counts = {
+            name: self.classifications[name] for name in SCREEN_CLASSIFICATIONS
+        }
+        return {
+            "classification_counts": classification_counts,
+            "classification_rates_ppm": {
+                name: _ppm(count, self.screened_move_count)
+                for name, count in classification_counts.items()
+            },
+            "deep_analysis_retained_count": self.deep_analysis_retained_count,
+            "deep_analysis_retained_rate_ppm": _ppm(
+                self.deep_analysis_retained_count,
+                self.screened_move_count,
+            ),
+            "label": label,
+            "loss_sum_cp": sum(self.loss_values),
+            "mate_state_move_count": self.mate_state_move_count,
+            "mate_state_rate_ppm": _ppm(
+                self.mate_state_move_count,
+                self.screened_move_count,
+            ),
+            "maximum_loss_cp": (
+                None if not self.loss_values else max(self.loss_values)
+            ),
+            "mean_loss_cp": (
+                None if not self.loss_values else round(mean(self.loss_values))
+            ),
+            "median_loss_cp": (
+                None if not self.loss_values else round(median(self.loss_values))
+            ),
+            "move_count": self.move_count,
+            "ordinary_loss_not_applicable_count": (
+                self.screened_move_count - ordinary_count
+            ),
+            "ordinary_loss_observation_rate_ppm": _ppm(
+                ordinary_count,
+                self.screened_move_count,
+            ),
+            "ordinary_loss_observed_count": ordinary_count,
+            "p95_loss_cp": _percentile(self.loss_values, 0.95),
+            "screened_move_count": self.screened_move_count,
+            "screening_coverage_ppm": _ppm(
+                self.screened_move_count,
+                self.move_count,
+            ),
+            "selection_reason_counts": dict(sorted(self.selection_reasons.items())),
+            "selection_reason_rates_ppm": {
+                reason: _ppm(count, self.screened_move_count)
+                for reason, count in sorted(self.selection_reasons.items())
+            },
+            "unscreened_move_count": self.move_count - self.screened_move_count,
+        }
+
+
+def _simple_base_time_ms(value: str) -> int | None:
+    text = value.strip()
+    if not text or text == "-" or ":" in text or "/" in text:
+        return None
+    base, separator, increment = text.partition("+")
+    if not base or (separator and (not increment or "+" in increment)):
+        return None
+    try:
+        seconds = float(base)
+        increment_seconds = float(increment) if separator else 0.0
+    except ValueError:
+        return None
+    if (
+        not isfinite(seconds)
+        or seconds <= 0
+        or not isfinite(increment_seconds)
+        or increment_seconds < 0
+    ):
+        return None
+    milliseconds = seconds * 1_000
+    if not isfinite(milliseconds):
+        return None
+    return round(milliseconds)
+
+
+def _clock_pressure(game: GameAnalysis, move: MoveAnalysis) -> str:
+    base_ms = _simple_base_time_ms(game.time_control)
+    remaining_ms = move.clock_remaining_ms
+    if base_ms is None or remaining_ms is None or remaining_ms < 0:
+        return "unavailable"
+    share_ppm = round(remaining_ms * 1_000_000 / base_ms)
+    if share_ppm <= 100_000:
+        return "critical"
+    if share_ppm <= 250_000:
+        return "low"
+    if share_ppm <= 500_000:
+        return "medium"
+    return "high"
+
+
+def _screening_breakdowns(
+    games: Sequence[GameAnalysis],
+    *,
+    player: str | None = None,
+) -> dict[str, Any]:
+    grouped: dict[str, dict[str, _ScreenAccumulator]] = {
+        axis: {} for axis in SCREEN_BREAKDOWN_AXES
+    }
+    total_moves = total_screened = total_ordinary = 0
+    for game in games:
+        if player is not None:
+            if game.white.casefold() == player:
+                player_color = "white"
+            elif game.black.casefold() == player:
+                player_color = "black"
+            else:
+                raise ValueError("player breakdown received an unrelated game")
+        else:
+            player_color = None
+        evaluations = {row.ply: row for row in game.move_evaluations}
+        if len(evaluations) != len(game.move_evaluations):
+            raise ValueError("move evaluation timeline repeats a ply")
+        for move in game.moves:
+            if player_color is not None and move.color != player_color:
+                continue
+            evaluation = evaluations.get(move.ply)
+            labels = {
+                "phase": move.phase,
+                "color": move.color,
+                "opening": _opening(game),
+                "time_control": game.time_control.strip() or "unavailable",
+                "clock_pressure": _clock_pressure(game, move),
+            }
+            for axis, label in labels.items():
+                grouped[axis].setdefault(label, _ScreenAccumulator()).add(
+                    evaluation
+                )
+            total_moves += 1
+            if evaluation is not None:
+                total_screened += 1
+                total_ordinary += evaluation.loss_cp is not None
+
+    axes = {
+        axis: [
+            accumulator.to_mapping(label)
+            for label, accumulator in sorted(groups.items())
+        ]
+        for axis, groups in grouped.items()
+    }
+    for axis, rows in axes.items():
+        if (
+            sum(row["move_count"] for row in rows) != total_moves
+            or sum(row["screened_move_count"] for row in rows) != total_screened
+            or sum(row["ordinary_loss_observed_count"] for row in rows)
+            != total_ordinary
+        ):
+            raise ValueError(f"{axis} screening breakdown does not conserve totals")
+    return {
+        "axes": axes,
+        "clock_pressure_policy": {
+            "critical_max_initial_time_share_ppm": 100_000,
+            "low_max_initial_time_share_ppm": 250_000,
+            "medium_max_initial_time_share_ppm": 500_000,
+            "reference": "recorded-clock-remaining-divided-by-simple-initial-base-time",
+            "unsupported_or_missing_status": "unavailable",
+        },
+        "conservation": {
+            "all_axes_conserve_move_screening_and_ordinary_loss_counts": True,
+            "move_count": total_moves,
+            "ordinary_loss_observed_count": total_ordinary,
+            "screened_move_count": total_screened,
+        },
+        "scope": "retrospective-descriptive-move-groups-v1",
+    }
+
+
 def _head_to_head(games: Sequence[GameAnalysis], player: str) -> list[dict[str, Any]]:
     grouped: dict[str, list[GameAnalysis]] = defaultdict(list)
     for game in games:
@@ -199,6 +416,7 @@ def _player_summary(games: Sequence[GameAnalysis], player: str) -> dict[str, Any
         "player": player,
         "score_rate_ppm": _ppm(score, completed),
         "screening": _screening_summary(evaluations),
+        "screening_breakdowns": _screening_breakdowns(games, player=player),
         "screening_game_coverage": {
             "complete": sum(game.engine_timeline_complete for game in games),
             "unavailable_or_refresh_required": sum(
@@ -216,8 +434,19 @@ def summarize_corpus(analyses: Iterable[GameAnalysis]) -> dict[str, Any]:
     games = tuple(sorted(analyses, key=lambda item: item.game_id))
     if not games:
         return {
-            "schema": "clean-chess-corpus-summary-v2",
-            "global": {"games": 0, "players": 0},
+            "schema": "clean-chess-corpus-summary-v3",
+            "claim_boundary": {
+                "descriptive_only": True,
+                "effective_sample_size_estimated": False,
+                "independence_assumed": False,
+                "predictive_or_causal_claim": False,
+            },
+            "global": {
+                "games": 0,
+                "players": 0,
+                "screening": _screening_summary(()),
+                "screening_breakdowns": _screening_breakdowns(()),
+            },
             "players": [],
         }
     if len({game.game_id for game in games}) != len(games):
@@ -253,7 +482,7 @@ def summarize_corpus(analyses: Iterable[GameAnalysis]) -> dict[str, Any]:
     )
     known_dates = sorted(game.date for game in games if game.date and "?" not in game.date)
     summary = {
-        "schema": "clean-chess-corpus-summary-v2",
+        "schema": "clean-chess-corpus-summary-v3",
         "claim_boundary": {
             "descriptive_only": True,
             "effective_sample_size_estimated": False,
@@ -295,6 +524,7 @@ def summarize_corpus(analyses: Iterable[GameAnalysis]) -> dict[str, Any]:
             "opening_resolution_counts": dict(sorted(opening_statuses.items())),
             "players": len(by_player),
             "screening": _screening_summary(all_evaluations),
+            "screening_breakdowns": _screening_breakdowns(games),
             "screening_game_coverage": {
                 "complete": sum(game.engine_timeline_complete for game in games),
                 "unavailable_or_refresh_required": sum(

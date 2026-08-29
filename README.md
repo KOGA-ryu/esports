@@ -73,6 +73,17 @@ all-move classifications, ordinary loss distributions, mate-state coverage,
 selection reasons, and the number of moves receiving deeper analysis. Missing
 or legacy timelines remain visible rather than being interpreted as zero loss.
 
+Screening summaries also break those same move-level observations down by
+phase, color, resolved opening label, exact PGN time-control label, and clock
+pressure. Each bucket retains its move, screened, unscreened, ordinary-loss
+observed, and ordinary-loss-not-applicable denominators. Rates are `null` when
+their denominator is zero, and aggregate loss means are calculated from the
+bucket's summed centipawn losses and observed-loss count rather than by
+averaging game-level means. Clock pressure compares a recorded remaining clock
+with the initial base time for simple `base` and `base+increment` controls:
+critical is at most 10%, low at most 25%, medium at most 50%, and high above
+50%. Missing clocks and staged or unsupported controls remain `unavailable`.
+
 ## Storage choice
 
 SQLite is the corpus and query boundary. JSON is used inside each immutable
