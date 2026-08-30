@@ -10,7 +10,7 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from .models import GameAnalysis
-from .pgn import analyze_mechanics, read_single_pgn_text
+from .pgn import ParsedGame, analyze_mechanics, read_single_pgn_text
 from .snapshots import parse_cutoff_utc
 from .statistics import summarize_corpus
 from .storage import (
@@ -27,6 +27,9 @@ PREGAME_SNAPSHOT_SCHEMA = "clean-chess-player-pregame-snapshot-v1"
 MAXIMUM_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAXIMUM_ARCHIVE_GAMES = 10_000
 MAXIMUM_EMBEDDED_PGN_BYTES = 2 * 1024 * 1024
+MAXIMUM_SOURCE_URL_BYTES = 2_048
+MAXIMUM_SOURCE_UUID_BYTES = 128
+MAXIMUM_SOURCE_USERNAME_BYTES = 128
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -59,6 +62,8 @@ def _epoch_utc(value: object) -> str:
 def _chesscom_url(value: object) -> str:
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError("Chess.com game URL must be a trimmed string")
+    if len(value.encode("utf-8")) > MAXIMUM_SOURCE_URL_BYTES:
+        raise ValueError("Chess.com game URL exceeds the supported size bound")
     parsed = urlsplit(value)
     host = (parsed.hostname or "").casefold()
     try:
@@ -83,7 +88,50 @@ def _source_game_key(game: Mapping[str, object], url: str) -> str:
         return f"url:{url}"
     if not isinstance(uuid, str) or not uuid or uuid != uuid.strip():
         raise ValueError("Chess.com game UUID must be a trimmed string")
+    try:
+        uuid_bytes = uuid.encode("ascii")
+    except UnicodeEncodeError:
+        raise ValueError("Chess.com game UUID must be ASCII") from None
+    if len(uuid_bytes) > MAXIMUM_SOURCE_UUID_BYTES or any(
+        byte < 0x21 or byte > 0x7E for byte in uuid_bytes
+    ):
+        raise ValueError("Chess.com game UUID is outside the supported bound")
     return f"uuid:{uuid}"
+
+
+def _structured_participant_usernames(
+    game: Mapping[str, object],
+    *,
+    ordinal: int,
+) -> tuple[str | None, str | None]:
+    has_white = "white" in game
+    has_black = "black" in game
+    if not has_white and not has_black:
+        return None, None
+    if has_white != has_black:
+        raise ValueError(
+            f"Chess.com game {ordinal} must provide both structured participants"
+        )
+
+    output: list[str] = []
+    for color in ("white", "black"):
+        participant = game[color]
+        if not isinstance(participant, dict):
+            raise ValueError(
+                f"Chess.com game {ordinal} {color} participant is not an object"
+            )
+        username = participant.get("username")
+        if (
+            not isinstance(username, str)
+            or not username
+            or username != username.strip()
+            or len(username.encode("utf-8")) > MAXIMUM_SOURCE_USERNAME_BYTES
+        ):
+            raise ValueError(
+                f"Chess.com game {ordinal} {color} username is invalid"
+            )
+        output.append(username)
+    return output[0], output[1]
 
 
 def _same_game_facts(left: GameAnalysis, right: GameAnalysis) -> bool:
@@ -224,6 +272,193 @@ class ChessComArchiveBindingReport:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _ChessComArchiveGame:
+    parsed: ParsedGame
+    analysis: GameAnalysis
+    source_white_username: str | None
+    source_black_username: str | None
+    source_game_key: str
+    source_url: str
+    source_end_time_utc: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedChessComArchive:
+    source_document_sha256: str
+    source_document_byte_count: int
+    source_game_count: int
+    standard_games: tuple[_ChessComArchiveGame, ...]
+    excluded_variant_game_count: int
+
+
+def _validate_chesscom_archive_player_month(
+    archive: _ParsedChessComArchive,
+    *,
+    player: str,
+    year: int,
+    month: int,
+    require_structured_scope: bool = False,
+) -> None:
+    """Require every standard source game to belong to one requested player-month."""
+
+    if not isinstance(archive, _ParsedChessComArchive):
+        raise TypeError("Chess.com player-month validation requires a parsed archive")
+    if type(require_structured_scope) is not bool:
+        raise TypeError("structured Chess.com scope requirement must be boolean")
+    if (
+        not isinstance(player, str)
+        or not player
+        or player != player.strip()
+    ):
+        raise ValueError("requested Chess.com player is invalid")
+    if (
+        isinstance(year, bool)
+        or not isinstance(year, int)
+        or isinstance(month, bool)
+        or not isinstance(month, int)
+        or year < 1
+        or month < 1
+        or month > 12
+    ):
+        raise ValueError("requested Chess.com year or month is invalid")
+
+    normalized_player = player.casefold()
+    expected_month_prefix = f"{year:04d}-{month:02d}-"
+    for source_game in archive.standard_games:
+        has_structured_participants = (
+            source_game.source_white_username is not None
+            and source_game.source_black_username is not None
+        )
+        if require_structured_scope and not has_structured_participants:
+            raise ValueError(
+                "incremental Chess.com archives require structured participants"
+            )
+        if require_structured_scope and not source_game.source_game_key.startswith(
+            "uuid:"
+        ):
+            raise ValueError(
+                "incremental Chess.com archives require a stable source UUID"
+            )
+        white = (
+            source_game.source_white_username
+            if has_structured_participants
+            else source_game.analysis.white
+        )
+        black = (
+            source_game.source_black_username
+            if has_structured_participants
+            else source_game.analysis.black
+        )
+        if sum(
+            username.casefold() == normalized_player
+            for username in (white, black)
+        ) != 1:
+            raise ValueError(
+                "Chess.com archive game does not contain the requested player "
+                "on exactly one side"
+            )
+        if not source_game.source_end_time_utc.startswith(expected_month_prefix):
+            raise ValueError(
+                "Chess.com archive game end time is outside the requested UTC month"
+            )
+
+
+def _parse_chesscom_archive_bytes(
+    *,
+    archive_path: Path,
+    raw: bytes,
+) -> _ParsedChessComArchive:
+    if not isinstance(archive_path, Path) or not archive_path.is_absolute():
+        raise TypeError("Chess.com archive path must be an absolute Path")
+    if not isinstance(raw, bytes):
+        raise TypeError("Chess.com archive payload must be bytes")
+    if not raw or len(raw) > MAXIMUM_ARCHIVE_BYTES:
+        raise ValueError("Chess.com archive size is outside the supported bound")
+    try:
+        value = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Chess.com archive must be valid UTF-8 JSON") from exc
+    if not isinstance(value, dict) or set(value) != {"games"}:
+        raise ValueError("Chess.com archive must contain exactly one games collection")
+    source_games = value["games"]
+    if not isinstance(source_games, list) or len(source_games) > MAXIMUM_ARCHIVE_GAMES:
+        raise ValueError("Chess.com archive games collection is invalid or oversized")
+
+    document_sha256 = hashlib.sha256(raw).hexdigest()
+    excluded_variant_count = 0
+    now_utc = _utc_now()
+    seen_source_keys: set[str] = set()
+    seen_game_ids: set[str] = set()
+    standard_games: list[_ChessComArchiveGame] = []
+    for ordinal, source_game in enumerate(source_games, start=1):
+        if not isinstance(source_game, dict):
+            raise ValueError(f"Chess.com game {ordinal} is not an object")
+        rules = source_game.get("rules")
+        if not isinstance(rules, str) or not rules:
+            raise ValueError(f"Chess.com game {ordinal} has no valid rules field")
+        if rules != "chess":
+            excluded_variant_count += 1
+            continue
+        url = _chesscom_url(source_game.get("url"))
+        source_key = _source_game_key(source_game, url)
+        if source_key in seen_source_keys:
+            raise ValueError("Chess.com archive repeats a source game key")
+        seen_source_keys.add(source_key)
+        source_end_time_utc = _epoch_utc(source_game.get("end_time"))
+        if source_end_time_utc > now_utc:
+            raise ValueError("Chess.com source reports an end time in the future")
+        pgn = source_game.get("pgn")
+        if not isinstance(pgn, str) or not pgn:
+            raise ValueError(f"Chess.com game {ordinal} has no PGN")
+        if len(pgn.encode("utf-8")) > MAXIMUM_EMBEDDED_PGN_BYTES:
+            raise ValueError(f"Chess.com game {ordinal} PGN exceeds the size bound")
+        parsed = read_single_pgn_text(
+            pgn,
+            source_file_sha256=document_sha256,
+            source_file_byte_count=len(raw),
+            source_game_ordinal=ordinal,
+            source_path=archive_path,
+        )
+        source_analysis = analyze_mechanics(parsed)
+        source_white_username, source_black_username = (
+            _structured_participant_usernames(source_game, ordinal=ordinal)
+        )
+        if source_white_username is not None and (
+            source_white_username != source_analysis.white
+            or source_black_username != source_analysis.black
+        ):
+            raise ValueError(
+                "Chess.com structured participants disagree with the PGN headers"
+            )
+        _validate_end_after_start(source_analysis, source_end_time_utc)
+        if source_analysis.game_id in seen_game_ids:
+            raise ValueError("Chess.com archive repeats a stable analyzed game")
+        seen_game_ids.add(source_analysis.game_id)
+        standard_games.append(
+            _ChessComArchiveGame(
+                parsed=parsed,
+                analysis=source_analysis,
+                source_white_username=source_white_username,
+                source_black_username=source_black_username,
+                source_game_key=source_key,
+                source_url=url,
+                source_end_time_utc=source_end_time_utc,
+            )
+        )
+    return _ParsedChessComArchive(
+        source_document_sha256=document_sha256,
+        source_document_byte_count=len(raw),
+        source_game_count=len(source_games),
+        standard_games=tuple(standard_games),
+        excluded_variant_game_count=excluded_variant_count,
+    )
+
+
 def bind_chesscom_archive(
     store: AnalysisStore,
     archive_path: Path,
@@ -254,6 +489,10 @@ def _bind_chesscom_archive_bytes(
     archive_path: Path,
     raw: bytes,
     dry_run: bool,
+    expected_player: str | None = None,
+    expected_year: int | None = None,
+    expected_month: int | None = None,
+    require_structured_scope: bool = False,
 ) -> ChessComArchiveBindingReport:
     """Validate and bind exact bytes already held by a package-internal caller."""
     if not isinstance(store, AnalysisStore):
@@ -264,71 +503,32 @@ def _bind_chesscom_archive_bytes(
         raise TypeError("Chess.com archive path must be an absolute Path")
     if not isinstance(raw, bytes):
         raise TypeError("Chess.com archive payload must be bytes")
+    if type(require_structured_scope) is not bool:
+        raise TypeError("structured Chess.com scope requirement must be boolean")
     path = archive_path
-    if not raw or len(raw) > MAXIMUM_ARCHIVE_BYTES:
-        raise ValueError("Chess.com archive size is outside the supported bound")
-    try:
-        value = json.loads(
-            raw.decode("utf-8"),
-            object_pairs_hook=_unique_object,
-            parse_constant=_reject_json_constant,
+    archive = _parse_chesscom_archive_bytes(archive_path=path, raw=raw)
+    requested_scope = (expected_player, expected_year, expected_month)
+    if any(value is not None for value in requested_scope):
+        if any(value is None for value in requested_scope):
+            raise TypeError("Chess.com expected player-month must be complete")
+        _validate_chesscom_archive_player_month(
+            archive,
+            player=expected_player,
+            year=expected_year,
+            month=expected_month,
+            require_structured_scope=require_structured_scope,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError("Chess.com archive must be valid UTF-8 JSON") from exc
-    if not isinstance(value, dict) or set(value) != {"games"}:
-        raise ValueError("Chess.com archive must contain exactly one games collection")
-    source_games = value["games"]
-    if not isinstance(source_games, list) or len(source_games) > MAXIMUM_ARCHIVE_GAMES:
-        raise ValueError("Chess.com archive games collection is invalid or oversized")
-
-    document_sha256 = hashlib.sha256(raw).hexdigest()
+    elif require_structured_scope:
+        raise TypeError("structured Chess.com scope requires an expected player-month")
     analyses = {row.analysis.game_id: row.analysis for row in store.analyses_with_recorded_at()}
     bindings: list[SourceAvailabilityBinding] = []
     unmatched: list[str] = []
-    excluded_variant_count = 0
-    standard_count = 0
-    now_utc = _utc_now()
-    seen_source_keys: set[str] = set()
-    seen_game_ids: set[str] = set()
-
-    for ordinal, source_game in enumerate(source_games, start=1):
-        if not isinstance(source_game, dict):
-            raise ValueError(f"Chess.com game {ordinal} is not an object")
-        rules = source_game.get("rules")
-        if not isinstance(rules, str) or not rules:
-            raise ValueError(f"Chess.com game {ordinal} has no valid rules field")
-        if rules != "chess":
-            excluded_variant_count += 1
-            continue
-        standard_count += 1
-        url = _chesscom_url(source_game.get("url"))
-        source_key = _source_game_key(source_game, url)
-        if source_key in seen_source_keys:
-            raise ValueError("Chess.com archive repeats a source game key")
-        seen_source_keys.add(source_key)
-        source_end_time_utc = _epoch_utc(source_game.get("end_time"))
-        if source_end_time_utc > now_utc:
-            raise ValueError("Chess.com source reports an end time in the future")
-        pgn = source_game.get("pgn")
-        if not isinstance(pgn, str) or not pgn:
-            raise ValueError(f"Chess.com game {ordinal} has no PGN")
-        if len(pgn.encode("utf-8")) > MAXIMUM_EMBEDDED_PGN_BYTES:
-            raise ValueError(f"Chess.com game {ordinal} PGN exceeds the size bound")
-        parsed = read_single_pgn_text(
-            pgn,
-            source_file_sha256=document_sha256,
-            source_file_byte_count=len(raw),
-            source_game_ordinal=ordinal,
-            source_path=path,
-        )
-        source_analysis = analyze_mechanics(parsed)
-        _validate_end_after_start(source_analysis, source_end_time_utc)
-        if source_analysis.game_id in seen_game_ids:
-            raise ValueError("Chess.com archive repeats a stable analyzed game")
-        seen_game_ids.add(source_analysis.game_id)
+    for source_game in archive.standard_games:
+        source_analysis = source_game.analysis
+        parsed = source_game.parsed
         stored = analyses.get(source_analysis.game_id)
         if stored is None:
-            unmatched.append(source_key)
+            unmatched.append(source_game.source_game_key)
             continue
         if not _same_game_facts(source_analysis, stored):
             raise ValueError("Chess.com PGN conflicts with the stored game analysis")
@@ -336,14 +536,14 @@ def _bind_chesscom_archive_bytes(
             SourceAvailabilityBinding(
                 game_id=stored.game_id,
                 source_kind=CHESSCOM_SOURCE_KIND,
-                source_document_sha256=document_sha256,
-                source_document_byte_count=len(raw),
+                source_document_sha256=archive.source_document_sha256,
+                source_document_byte_count=archive.source_document_byte_count,
                 source_path=path,
-                source_game_ordinal=ordinal,
-                source_game_key=source_key,
-                source_url=url,
+                source_game_ordinal=parsed.source_game_ordinal,
+                source_game_key=source_game.source_game_key,
+                source_url=source_game.source_url,
                 source_pgn_sha256=parsed.source_pgn_sha256,
-                source_end_time_utc=source_end_time_utc,
+                source_end_time_utc=source_game.source_end_time_utc,
             )
         )
 
@@ -362,18 +562,18 @@ def _bind_chesscom_archive_bytes(
                 row.observed_at_utc
                 for row in store.source_availability_records()
                 if row.binding.source_kind == CHESSCOM_SOURCE_KIND
-                and row.binding.source_document_sha256 == document_sha256
+                and row.binding.source_document_sha256 == archive.source_document_sha256
             }
         )
     )
     return ChessComArchiveBindingReport(
         archive_path=str(path),
         dry_run=dry_run,
-        source_document_sha256=document_sha256,
-        source_document_byte_count=len(raw),
-        source_game_count=len(source_games),
-        standard_chess_game_count=standard_count,
-        excluded_variant_game_count=excluded_variant_count,
+        source_document_sha256=archive.source_document_sha256,
+        source_document_byte_count=archive.source_document_byte_count,
+        source_game_count=archive.source_game_count,
+        standard_chess_game_count=len(archive.standard_games),
+        excluded_variant_game_count=archive.excluded_variant_game_count,
         matched_game_count=len(binding_tuple),
         unmatched_source_game_keys=tuple(sorted(unmatched)),
         created_count=sum(status == "created" for status in statuses),

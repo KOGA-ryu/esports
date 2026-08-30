@@ -13,6 +13,11 @@ from .availability import (
 )
 from .corpus import CorpusIntakeReport, intake_corpus
 from .coverage import CorpusCoverageIndex, build_coverage_index
+from .incremental import (
+    ChessComIncrementalRunReport,
+    ChessComMonthRunResult,
+    run_incremental_chesscom,
+)
 from .models import EventTimeEvidence, GameAnalysis, MoveEvaluation, OpeningResolution
 from .openings import opening_corpus_metadata
 from .pipeline import AnalysisOptions, analyze_pgn_file
@@ -27,6 +32,8 @@ __all__ = [
     "ChessComArchiveAcquisitionReport",
     "ChessComArchiveBindingReport",
     "ChessComArchiveRetrievalReceipt",
+    "ChessComIncrementalRunReport",
+    "ChessComMonthRunResult",
     "CorpusCoverageIndex",
     "CorpusIntakeReport",
     "CorpusRepairReport",
@@ -45,5 +52,6 @@ __all__ = [
     "intake_corpus",
     "opening_corpus_metadata",
     "repair_corpus",
+    "run_incremental_chesscom",
     "summarize_corpus",
 ]

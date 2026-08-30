@@ -3,11 +3,12 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from .corpus import (
     CorpusFileResult,
     CorpusIntakeReport,
+    _validated_expected_path_fingerprints,
     discover_pgn_files,
     intake_corpus,
 )
@@ -305,6 +306,7 @@ def repair_corpus(
     recursive: bool = True,
     dry_run: bool = True,
     fail_fast: bool = False,
+    _expected_path_fingerprints: Mapping[Path, tuple[str, int]] | None = None,
 ) -> CorpusRepairReport:
     """Plan or execute only new work and recoverable missing analysis stages."""
 
@@ -332,15 +334,31 @@ def repair_corpus(
 
     available: list[Path] = []
     unavailable: list[CorpusFileResult] = []
-    for path in selected:
-        if path.is_symlink():
-            unavailable.append(_unavailable_result(path, "source path is now a symlink"))
-        elif not path.is_file():
-            unavailable.append(_unavailable_result(path, "source file is unavailable"))
-        elif path.suffix.casefold() != ".pgn":
-            unavailable.append(_unavailable_result(path, "source path is no longer a PGN"))
-        else:
-            available.append(path)
+    expected_fingerprints: dict[Path, tuple[str, int]] | None = None
+    if _expected_path_fingerprints is not None:
+        if not supplied:
+            raise ValueError(
+                "expected PGN fingerprints require explicit repair inputs"
+            )
+        expected_fingerprints = _validated_expected_path_fingerprints(
+            _expected_path_fingerprints,
+            selected,
+        )
+        available.extend(selected)
+    else:
+        for path in selected:
+            if path.is_symlink():
+                unavailable.append(
+                    _unavailable_result(path, "source path is now a symlink")
+                )
+            elif not path.is_file():
+                unavailable.append(_unavailable_result(path, "source file is unavailable"))
+            elif path.suffix.casefold() != ".pgn":
+                unavailable.append(
+                    _unavailable_result(path, "source path is no longer a PGN")
+                )
+            else:
+                available.append(path)
 
     if available:
         intake = intake_corpus(
@@ -352,6 +370,7 @@ def repair_corpus(
             replace_existing=False,
             repair_missing_stages=True,
             fail_fast=fail_fast,
+            _expected_path_fingerprints=expected_fingerprints,
         )
     else:
         intake = _empty_intake(

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import urllib.error
 import urllib.request
@@ -488,6 +489,33 @@ def _assert_parent_binding(parent_fd: int, parent: Path) -> None:
         raise ChessComAcquisitionError("archive output parent changed during acquisition")
 
 
+def _validated_parent_identity(
+    value: tuple[int, int] | None,
+) -> tuple[int, int] | None:
+    if value is None:
+        return None
+    if (
+        type(value) is not tuple
+        or len(value) != 2
+        or any(type(item) is not int or item < 0 for item in value)
+    ):
+        raise TypeError("expected parent identity must be an exact device/inode pair")
+    return value
+
+
+def _assert_expected_parent_identity(
+    parent_fd: int,
+    expected: tuple[int, int] | None,
+) -> None:
+    if expected is None:
+        return
+    opened = os.fstat(parent_fd)
+    if not stat.S_ISDIR(opened.st_mode) or (opened.st_dev, opened.st_ino) != expected:
+        raise ChessComAcquisitionError(
+            "opened acquisition parent differs from the runner's retained root"
+        )
+
+
 def _entry_exists(parent_fd: int, name: str) -> bool:
     try:
         metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -531,28 +559,207 @@ def _read_direct(parent_fd: int, name: str, maximum_bytes: int) -> bytes:
         os.close(descriptor)
 
 
+def _cleanup_stale_staging(parent_fd: int, name: str) -> None:
+    """Remove only same-target staging files whose recorded process is gone."""
+
+    name_digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+    pattern = re.compile(
+        rf"\.chess-acq-{name_digest}-([1-9][0-9]{{0,18}})-[0-9a-f]{{24}}\.tmp\Z"
+    )
+    removed = False
+    for candidate in os.listdir(parent_fd):
+        match = pattern.fullmatch(candidate)
+        if match is None:
+            continue
+        process_id = int(match.group(1))
+        if process_id == os.getpid():
+            continue
+        try:
+            os.kill(process_id, 0)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            continue
+        else:
+            continue
+        try:
+            metadata = os.stat(
+                candidate,
+                dir_fd=parent_fd,
+                follow_symlinks=False,
+            )
+        except FileNotFoundError:
+            continue
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+        ):
+            raise ChessComAcquisitionError(
+                "stale acquisition staging entry is not a private regular file"
+            )
+        os.unlink(candidate, dir_fd=parent_fd)
+        removed = True
+    if removed:
+        os.fsync(parent_fd)
+
+
 def _create_direct(parent_fd: int, name: str, raw: bytes) -> None:
+    name_digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+    staging_name = (
+        f".chess-acq-{name_digest}-{os.getpid()}-{secrets.token_hex(12)}.tmp"
+    )
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(name, flags, 0o600, dir_fd=parent_fd)
-    completed = False
+    descriptor = os.open(staging_name, flags, 0o600, dir_fd=parent_fd)
+    link_created = False
+    primary_error: BaseException | None = None
     try:
         view = memoryview(raw)
         offset = 0
         while offset < len(view):
-            offset += os.write(descriptor, view[offset:])
+            written = os.write(descriptor, view[offset:])
+            if written <= 0:
+                raise ChessComAcquisitionError(
+                    "acquisition staging write made no progress"
+                )
+            offset += written
         os.fsync(descriptor)
-        if stat.S_IMODE(os.fstat(descriptor).st_mode) != 0o600:
+        opened = os.fstat(descriptor)
+        named = os.stat(staging_name, dir_fd=parent_fd, follow_symlinks=False)
+        expected_identity = (opened.st_dev, opened.st_ino)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or stat.S_IMODE(opened.st_mode) != 0o600
+            or opened.st_size != len(raw)
+            or (named.st_dev, named.st_ino) != expected_identity
+            or not stat.S_ISREG(named.st_mode)
+            or stat.S_IMODE(named.st_mode) != 0o600
+            or named.st_size != len(raw)
+        ):
             raise ChessComAcquisitionError("created acquisition file is not mode 0600")
-        completed = True
+        os.link(
+            staging_name,
+            name,
+            src_dir_fd=parent_fd,
+            dst_dir_fd=parent_fd,
+            follow_symlinks=False,
+        )
+        link_created = True
+        published = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            (published.st_dev, published.st_ino) != expected_identity
+            or not stat.S_ISREG(published.st_mode)
+            or stat.S_IMODE(published.st_mode) != 0o600
+            or published.st_size != len(raw)
+        ):
+            raise ChessComAcquisitionError(
+                "published acquisition file differs from its staged inode"
+            )
+        os.fsync(parent_fd)
+    except BaseException as exc:
+        primary_error = exc
+        raise
     finally:
-        os.close(descriptor)
-        if not completed:
+        cleanup_error: OSError | None = None
+        try:
+            descriptor_to_close = descriptor
+            descriptor = -1
+            os.close(descriptor_to_close)
+        except OSError as exc:
+            cleanup_error = exc
+        try:
             try:
-                os.unlink(name, dir_fd=parent_fd)
+                os.unlink(staging_name, dir_fd=parent_fd)
             except FileNotFoundError:
                 pass
-    os.fsync(parent_fd)
+        except OSError as exc:
+            cleanup_error = cleanup_error or exc
+        finally:
+            if link_created:
+                try:
+                    os.fsync(parent_fd)
+                except OSError as exc:
+                    cleanup_error = cleanup_error or exc
+        if primary_error is None and cleanup_error is not None:
+            raise ChessComAcquisitionError(
+                "could not finish acquisition staging cleanup"
+            ) from cleanup_error
+
+
+def _read_mode_0600_file(
+    path: Path,
+    *,
+    maximum_bytes: int,
+    _expected_parent_identity: tuple[int, int] | None = None,
+) -> bytes:
+    """Read one bounded regular file through a pinned non-symlink parent."""
+    if not isinstance(path, Path) or not path.is_absolute():
+        raise TypeError("exact file path must be an absolute Path")
+    if type(maximum_bytes) is not int or maximum_bytes <= 0:
+        raise TypeError("exact file size bound must be a positive integer")
+    expected_parent_identity = _validated_parent_identity(
+        _expected_parent_identity
+    )
+    parent_fd = _open_parent(path.parent)
+    try:
+        _assert_expected_parent_identity(parent_fd, expected_parent_identity)
+        if not _entry_exists(parent_fd, path.name):
+            raise ChessComAcquisitionError("exact file does not exist")
+        raw = _read_direct(parent_fd, path.name, maximum_bytes)
+        _assert_parent_binding(parent_fd, path.parent)
+        return raw
+    finally:
+        os.close(parent_fd)
+
+
+def _plan_or_create_mode_0600_file(
+    path: Path,
+    raw: bytes,
+    *,
+    maximum_bytes: int,
+    execute: bool,
+    _expected_parent_identity: tuple[int, int] | None = None,
+) -> str:
+    """Plan, exact-reuse, or crash-safely publish one bounded private artifact."""
+    if not isinstance(path, Path) or not path.is_absolute():
+        raise TypeError("exact file path must be an absolute Path")
+    if type(raw) is not bytes or not raw or len(raw) > maximum_bytes:
+        raise ChessComAcquisitionError("exact file bytes are outside their bound")
+    if type(execute) is not bool:
+        raise TypeError("exact file execute flag must be boolean")
+    expected_parent_identity = _validated_parent_identity(
+        _expected_parent_identity
+    )
+    parent_fd = _open_parent(path.parent)
+    try:
+        _assert_expected_parent_identity(parent_fd, expected_parent_identity)
+        if execute:
+            _cleanup_stale_staging(parent_fd, path.name)
+        exists = _entry_exists(parent_fd, path.name)
+        if exists:
+            if _read_direct(parent_fd, path.name, maximum_bytes) != raw:
+                raise ChessComAcquisitionError(
+                    "existing exact file differs from the required bytes"
+                )
+            _assert_parent_binding(parent_fd, path.parent)
+            return "reused"
+        if not execute:
+            _assert_parent_binding(parent_fd, path.parent)
+            return "would-create"
+        _assert_parent_binding(parent_fd, path.parent)
+        try:
+            _create_direct(parent_fd, path.name, raw)
+            status = "created"
+        except FileExistsError:
+            status = "reused"
+        _assert_parent_binding(parent_fd, path.parent)
+        if _read_direct(parent_fd, path.name, maximum_bytes) != raw:
+            raise ChessComAcquisitionError(
+                "published exact file differs from the required bytes"
+            )
+        return status
+    finally:
+        os.close(parent_fd)
 
 
 def acquire_chesscom_archive(
@@ -565,6 +772,9 @@ def acquire_chesscom_archive(
     contact_email: str,
     execute: bool = False,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    _require_structured_scope: bool = False,
+    _expected_parent_identity: tuple[int, int] | None = None,
+    _defer_database_binding: bool = False,
 ) -> ChessComArchiveAcquisitionReport:
     """Plan or perform one serial Chess.com monthly archive retrieval."""
     if not isinstance(store, AnalysisStore):
@@ -575,6 +785,13 @@ def acquire_chesscom_archive(
         )
     if type(execute) is not bool:
         raise TypeError("Chess.com acquisition execute flag must be boolean")
+    if type(_require_structured_scope) is not bool:
+        raise TypeError("structured Chess.com scope requirement must be boolean")
+    if type(_defer_database_binding) is not bool:
+        raise TypeError("deferred Chess.com binding flag must be boolean")
+    expected_parent_identity = _validated_parent_identity(
+        _expected_parent_identity
+    )
     if (
         type(timeout_seconds) is not int
         or not 1 <= timeout_seconds <= MAXIMUM_TIMEOUT_SECONDS
@@ -592,6 +809,10 @@ def acquire_chesscom_archive(
     request_url = _request_url(normalized_player, year, month)
     parent_fd = _open_parent(archive.parent)
     try:
+        _assert_expected_parent_identity(parent_fd, expected_parent_identity)
+        if execute:
+            _cleanup_stale_staging(parent_fd, archive.name)
+            _cleanup_stale_staging(parent_fd, receipt_path.name)
         archive_exists = _entry_exists(parent_fd, archive.name)
         receipt_exists = _entry_exists(parent_fd, receipt_path.name)
         if archive_exists != receipt_exists and not execute:
@@ -622,9 +843,18 @@ def acquire_chesscom_archive(
                 store,
                 archive_path=archive,
                 raw=raw,
-                dry_run=not execute,
+                dry_run=not execute or _defer_database_binding,
+                expected_player=normalized_player,
+                expected_year=year,
+                expected_month=month,
+                require_structured_scope=_require_structured_scope,
             )
-            status = "reused-and-bound" if execute else "exact-reuse-planned"
+            if not execute:
+                status = "exact-reuse-planned"
+            elif _defer_database_binding:
+                status = "exact-reuse-binding-deferred"
+            else:
+                status = "reused-and-bound"
             archive_status = receipt_status = "reused"
         elif not execute:
             status = "planned"
@@ -670,6 +900,10 @@ def acquire_chesscom_archive(
                 archive_path=archive,
                 raw=raw,
                 dry_run=True,
+                expected_player=normalized_player,
+                expected_year=year,
+                expected_month=month,
+                require_structured_scope=_require_structured_scope,
             )
             _assert_parent_binding(parent_fd, archive.parent)
             if not archive_exists:
@@ -687,10 +921,21 @@ def acquire_chesscom_archive(
                 store,
                 archive_path=archive,
                 raw=raw,
-                dry_run=False,
+                dry_run=_defer_database_binding,
+                expected_player=normalized_player,
+                expected_year=year,
+                expected_month=month,
+                require_structured_scope=_require_structured_scope,
             )
             repaired = archive_exists or receipt_exists
-            status = "repaired-and-bound" if repaired else "created-and-bound"
+            if _defer_database_binding:
+                status = (
+                    "repaired-binding-deferred"
+                    if repaired
+                    else "created-binding-deferred"
+                )
+            else:
+                status = "repaired-and-bound" if repaired else "created-and-bound"
             archive_status = "reused" if archive_exists else "created"
             receipt_status = "reused" if receipt_exists else "created"
 

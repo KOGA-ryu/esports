@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+import stat
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
+from urllib.parse import quote
 
 from .models import GameAnalysis
 
@@ -70,10 +74,62 @@ CREATE TABLE IF NOT EXISTS source_availability (
 CREATE INDEX IF NOT EXISTS source_availability_game_id
 ON source_availability(game_id);
 """
+REQUIRED_SCHEMA_TABLES = frozenset(
+    {
+        "game_analyses",
+        "game_sources",
+        "intake_attempts",
+        "intake_files",
+        "source_availability",
+    }
+)
 
 
 def canonical_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _open_descriptor_numbers() -> frozenset[int]:
+    """Return descriptors that remain open after inspecting the process table."""
+
+    directory = Path("/proc/self/fd")
+    if not directory.is_dir():
+        directory = Path("/dev/fd")
+    try:
+        names = os.listdir(directory)
+    except OSError as exc:
+        raise ValueError(
+            "cannot inspect process descriptors to authenticate SQLite"
+        ) from exc
+    descriptors: set[int] = set()
+    for name in names:
+        try:
+            descriptor = int(name)
+            os.fstat(descriptor)
+        except (OSError, ValueError):
+            continue
+        descriptors.add(descriptor)
+    return frozenset(descriptors)
+
+
+def _require_new_database_descriptor(
+    descriptors_before: frozenset[int],
+    expected_identity: tuple[int, int],
+) -> None:
+    """Prove that this SQLite connection opened the already-pinned database."""
+
+    descriptors_after = _open_descriptor_numbers()
+    regular_identities: list[tuple[int, int]] = []
+    for descriptor in descriptors_after.difference(descriptors_before):
+        try:
+            opened = os.fstat(descriptor)
+        except OSError:
+            continue
+        if stat.S_ISREG(opened.st_mode):
+            regular_identities.append((opened.st_dev, opened.st_ino))
+    if regular_identities == [expected_identity]:
+        return
+    raise ValueError("SQLite connection opened an ambiguous or different file")
 
 
 def _valid_sha256(value: str) -> bool:
@@ -263,10 +319,76 @@ class AnalysisStore:
         if not isinstance(path, Path):
             raise TypeError("database path must be a Path")
         self.path = path.expanduser().absolute()
+        self._session_connection: sqlite3.Connection | None = None
+        self._session_write = False
+        self._session_operation = 0
+        self._session_before_commit: Callable[[], None] | None = None
 
-    @contextmanager
-    def _connect(self, *, write: bool) -> Iterator[sqlite3.Connection]:
-        if write:
+    def _open_connection(
+        self,
+        *,
+        write: bool,
+        initialize: bool = True,
+        parent_descriptor: int | None = None,
+        expected_database_identity: tuple[int, int] | None = None,
+    ) -> sqlite3.Connection:
+        if type(initialize) is not bool:
+            raise TypeError("analysis-store initialization flag must be boolean")
+        if expected_database_identity is not None:
+            if (
+                type(expected_database_identity) is not tuple
+                or len(expected_database_identity) != 2
+                or any(
+                    type(value) is not int or value < 0
+                    for value in expected_database_identity
+                )
+            ):
+                raise TypeError(
+                    "expected database identity must be an exact device/inode tuple"
+                )
+            if parent_descriptor is None:
+                raise ValueError(
+                    "database identity authentication requires a parent descriptor"
+                )
+        if parent_descriptor is not None:
+            if type(parent_descriptor) is not int or parent_descriptor < 0:
+                raise TypeError("database parent descriptor must be an integer")
+            parent = os.fstat(parent_descriptor)
+            if not stat.S_ISDIR(parent.st_mode):
+                raise ValueError("database parent descriptor is not a directory")
+            if threading.active_count() != 1:
+                raise RuntimeError(
+                    "retained database connection requires a single-threaded process"
+                )
+            cwd_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            cwd_flags |= getattr(os, "O_CLOEXEC", 0)
+            cwd_descriptor = os.open(".", cwd_flags)
+            try:
+                os.fchdir(parent_descriptor)
+                descriptors_before = _open_descriptor_numbers()
+                if write:
+                    connection = sqlite3.connect(
+                        f"file:{quote(self.path.name, safe='')}?mode=rw",
+                        uri=True,
+                    )
+                else:
+                    connection = sqlite3.connect(
+                        f"file:{quote(self.path.name, safe='')}?mode=ro",
+                        uri=True,
+                    )
+                if expected_database_identity is not None:
+                    try:
+                        _require_new_database_descriptor(
+                            descriptors_before,
+                            expected_database_identity,
+                        )
+                    except BaseException:
+                        connection.close()
+                        raise
+            finally:
+                os.fchdir(cwd_descriptor)
+                os.close(cwd_descriptor)
+        elif write:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             connection = sqlite3.connect(self.path)
         else:
@@ -276,7 +398,7 @@ class AnalysisStore:
         try:
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute("PRAGMA busy_timeout = 5000")
-            if write:
+            if write and initialize:
                 connection.executescript(SCHEMA_SQL)
                 connection.execute(
                     "INSERT INTO intake_attempts "
@@ -288,6 +410,90 @@ class AnalysisStore:
                     "errors_json, last_seen_at_utc FROM intake_files "
                     "WHERE NOT EXISTS (SELECT 1 FROM intake_attempts)"
                 )
+                connection.commit()
+            elif not initialize:
+                tables = {
+                    str(row[0])
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                if not REQUIRED_SCHEMA_TABLES.issubset(tables):
+                    raise ValueError(
+                        "analysis database must be initialized before incremental use"
+                    )
+            return connection
+        except BaseException:
+            connection.close()
+            raise
+
+    @contextmanager
+    def _connection_session(
+        self,
+        *,
+        write: bool,
+        before_commit: Callable[[], None] | None = None,
+        initialize: bool = True,
+        parent_descriptor: int | None = None,
+        expected_database_identity: tuple[int, int] | None = None,
+    ) -> Iterator[None]:
+        """Reuse one opened SQLite handle across one package-internal operation."""
+
+        if self._session_connection is not None:
+            raise RuntimeError("analysis-store connection session is already active")
+        if before_commit is not None and not callable(before_commit):
+            raise TypeError("analysis-store commit guard must be callable")
+        connection = self._open_connection(
+            write=write,
+            initialize=initialize,
+            parent_descriptor=parent_descriptor,
+            expected_database_identity=expected_database_identity,
+        )
+        self._session_connection = connection
+        self._session_write = write
+        self._session_operation = 0
+        self._session_before_commit = before_commit
+        try:
+            yield
+            if write:
+                if before_commit is not None:
+                    before_commit()
+                connection.commit()
+        except BaseException:
+            if write:
+                connection.rollback()
+            raise
+        finally:
+            self._session_connection = None
+            self._session_write = False
+            self._session_operation = 0
+            self._session_before_commit = None
+            connection.close()
+
+    @contextmanager
+    def _connect(self, *, write: bool) -> Iterator[sqlite3.Connection]:
+        if self._session_connection is not None:
+            if write and not self._session_write:
+                raise RuntimeError("read-only analysis-store session cannot write")
+            connection = self._session_connection
+            self._session_operation += 1
+            savepoint = f"clean_chess_session_{self._session_operation}"
+            if write and self._session_before_commit is not None:
+                self._session_before_commit()
+            connection.execute(f"SAVEPOINT {savepoint}")
+            try:
+                yield connection
+                if write and self._session_before_commit is not None:
+                    self._session_before_commit()
+                connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+            except BaseException:
+                connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+                raise
+            return
+
+        connection = self._open_connection(write=write)
+        try:
             yield connection
             if write:
                 connection.commit()
@@ -303,8 +509,9 @@ class AnalysisStore:
         connection: sqlite3.Connection,
         game_id: str,
         source: SourceRecord,
-    ) -> None:
+    ) -> str:
         source.__post_init__()
+        before = connection.total_changes
         connection.execute(
             "INSERT OR IGNORE INTO game_sources "
             "(game_id, source_file_sha256, source_file_byte_count, "
@@ -317,14 +524,15 @@ class AnalysisStore:
                 str(source.source_path),
             ),
         )
+        return "created" if connection.total_changes > before else "reused"
 
-    def save(
+    def _save(
         self,
         analysis: GameAnalysis,
         *,
-        replace: bool = False,
-        source: SourceRecord | None = None,
-    ) -> str:
+        replace: bool,
+        source: SourceRecord | None,
+    ) -> tuple[str, str | None]:
         payload = canonical_json(analysis.to_mapping())
         digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
         with self._connect(write=True) as connection:
@@ -354,9 +562,37 @@ class AnalysisStore:
                     (analysis.game_id, digest, payload),
                 )
                 status = "created"
-            if source is not None:
-                self._insert_source(connection, analysis.game_id, source)
-            return status
+            source_status = (
+                None
+                if source is None
+                else self._insert_source(connection, analysis.game_id, source)
+            )
+            return status, source_status
+
+    def save(
+        self,
+        analysis: GameAnalysis,
+        *,
+        replace: bool = False,
+        source: SourceRecord | None = None,
+    ) -> str:
+        return self._save(analysis, replace=replace, source=source)[0]
+
+    def save_with_source(
+        self,
+        analysis: GameAnalysis,
+        *,
+        source: SourceRecord,
+        replace: bool = False,
+    ) -> tuple[str, str]:
+        status, source_status = self._save(
+            analysis,
+            replace=replace,
+            source=source,
+        )
+        if source_status is None:
+            raise AssertionError("source status was not returned")
+        return status, source_status
 
     def record_source(self, game_id: str, source: SourceRecord) -> str:
         with self._connect(write=True) as connection:
@@ -365,9 +601,7 @@ class AnalysisStore:
             ).fetchone()
             if exists is None:
                 raise ValueError("cannot bind a source to an unknown game")
-            before = connection.total_changes
-            self._insert_source(connection, game_id, source)
-            return "created" if connection.total_changes > before else "reused"
+            return self._insert_source(connection, game_id, source)
 
     def record_source_availability(
         self,
@@ -656,6 +890,42 @@ class AnalysisStore:
             game_id: tuple(dict.fromkeys(paths))
             for game_id, paths in grouped.items()
         }
+
+    def source_game_ids_for_file(
+        self,
+        source_path: Path,
+        *,
+        source_file_sha256: str,
+        source_file_byte_count: int,
+    ) -> tuple[str, ...]:
+        if not isinstance(source_path, Path) or not source_path.is_absolute():
+            raise ValueError("source path must be explicit and absolute")
+        if not _valid_sha256(source_file_sha256):
+            raise ValueError("source file SHA-256 is invalid")
+        if (
+            isinstance(source_file_byte_count, bool)
+            or not isinstance(source_file_byte_count, int)
+            or source_file_byte_count <= 0
+        ):
+            raise ValueError("source file byte count must be positive")
+        with self._connect(write=False) as connection:
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'game_sources'"
+            ).fetchone()
+            if exists is None:
+                return ()
+            rows = connection.execute(
+                "SELECT game_id FROM game_sources "
+                "WHERE source_path = ? AND source_file_sha256 = ? "
+                "AND source_file_byte_count = ? ORDER BY game_id",
+                (
+                    str(source_path),
+                    source_file_sha256,
+                    source_file_byte_count,
+                ),
+            ).fetchall()
+        return tuple(str(row[0]) for row in rows)
 
     def intake_files(self) -> tuple[IntakeFileRecord, ...]:
         with self._connect(write=False) as connection:

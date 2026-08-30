@@ -239,6 +239,88 @@ consistency only; the report truthfully shows that it made zero new network
 requests. Operational snapshots remain conservative: the database binding
 clock is recorded at execution and is never backdated to file metadata.
 
+## Incremental closed-month sync
+
+Plan a serial, resumable sync without using the network, writing files, changing
+SQLite, or starting Stockfish:
+
+```bash
+.venv/bin/chess-analysis sync-chesscom \
+  --player caesar \
+  --month 2025-06 \
+  --month 2025-07 \
+  --archive-root raw/chesscom \
+  --database corpus.sqlite3 \
+  --contact-email you@example.com
+```
+
+Add `--execute` to perform the operation. Add `--stockfish /path/to/stockfish`
+and the existing engine-policy flags only when missing selective engine stages
+should also be completed. The database and archive root must already exist.
+The database must already contain the current clean-engine schema; this runner
+does not create or migrate schema before its database guard is active. Months
+are explicit, deduplicated, sorted chronologically, and must be closed; the
+mutable current month is deliberately refused. One run accepts at most 240
+months and 20,000 projected standard games; either excess is refused without
+truncation.
+
+For each month, the runner exact-reuses or acquires the raw JSON and receipt.
+For every projected standard-chess game it requires a bounded stable source
+UUID, requires the JSON participants to agree with the PGN, requires the
+requested account on exactly one side, and requires the source-provided game
+end time to belong to the requested UTC month. Nonstandard variants are counted
+and excluded before projection; the runner does not claim those excluded rows
+carry the same chess-game scope fields. It writes a deterministic monthly PGN
+and runs all materialized PGNs through one resumable mechanical corpus intake.
+PGN comments are retained for clock evidence while side variations are omitted
+from the mainline analysis bundle. The raw archive is then bound again so newly
+stored games receive Chess.com's provider-attributed end-time evidence before
+any optional Stockfish repair begins. A month containing only variants creates
+no empty PGN and starts no analysis.
+
+Preparation is bounded month by month: raw JSON, parsed games, and derived PGN
+bodies are released before the next month, leaving only receipts and compact
+game fingerprints. Retained source files are replayed when needed. Immediately
+after a selected PGN is parsed, its exact SHA-256 and size are checked again
+before any game can be saved, so a changed file cannot commit foreign games and
+then fail only during a later audit. Before the first corpus repair, compact
+source-key, stable-game, URL, end-clock, and normalized-PGN facts are reconciled
+across every selected month, prior Chess.com bindings, and matching stored
+games. A cross-month or prior-source contradiction therefore fails before
+mechanical rows are written.
+
+Raw archives, receipts, and derived PGNs are mode-`0600`, exact-reuse files.
+Publication uses a fully synced staging inode followed by an atomic no-clobber
+link, so an interrupted write never exposes partial bytes at the final name.
+Any changed retained bytes are a hard conflict rather than an overwrite. One
+nonblocking advisory lock on a persistent mode-`0600` coordination file beside
+the database prevents two `sync-chesscom` runners from duplicating expensive
+work without conflicting with SQLite's own locks. A crash releases the OS lock;
+unrelated commands are not claimed to honor it. The runner also reuses one
+SQLite connection opened relative to the retained database-directory
+descriptor for its complete operation. It also inspects the newly opened
+SQLite file descriptor and requires its device/inode to match the separately
+pinned database file, closing the transient same-directory filename-swap gap.
+The retained device/inode guard runs before and after each package write, so a
+later rebound database path is refused as well. Opening that
+descriptor-relative connection briefly changes the process working directory,
+so the runner refuses to start when another Python thread is active; the normal
+CLI process is single-threaded. On a later executing run,
+same-target staging files whose recorded process no longer exists are removed;
+live or ambiguous staging owners are left alone.
+
+When a dry run finds no local archive, future game and analysis counts are
+reported as unknown rather than zero. The stdout report is an operational
+summary, not an authenticated artifact. A stored engine-complete game is
+skipped; that does not prove equivalence to a newly requested Stockfish binary
+or policy, and policy upgrades require a separate deliberate reanalysis. When
+Stockfish does run, its executable path, inode, and content digest are
+validated before launch and again after the process exits before a result can
+be saved. This detects persistent path or content drift. On the supported
+macOS/Python execution path the child is launched by pathname, so the report
+explicitly does not claim that the bytes executed by the child are
+descriptor-authenticated against a transient parent-directory swap.
+
 ## Storage choice
 
 SQLite is the corpus and query boundary. JSON is used inside each immutable
@@ -358,6 +440,6 @@ The opening data snapshot and its CC0 license/provenance live under
 `src/chess_analysis_engine/data/lichess_openings/`. No legacy application code
 or test fixture was copied with it.
 
-The current slice deliberately has no downloader, UI, prediction model, or
-automated test suite. Acquisition and a small set of newly written, high-value
-tests can be added later without importing the legacy test portfolio.
+The clean project still has no UI, prediction model, or imported legacy test
+suite. Acquisition is explicit, serial, dry-run-first, and limited to the
+documented Chess.com archive workflows.

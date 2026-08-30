@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -11,11 +12,19 @@ from .availability import bind_chesscom_archive, build_player_pregame_snapshot
 from .corpus import intake_corpus
 from .coverage import build_coverage_index
 from .engine import EnginePolicy
+from .incremental import run_incremental_chesscom
 from .pipeline import AnalysisOptions, analyze_pgn_file
 from .repair import repair_corpus
 from .snapshots import build_player_event_start_snapshot, parse_cutoff_utc
 from .statistics import summarize_corpus
 from .storage import AnalysisStore
+
+
+def _canonical_player_month(value: str) -> tuple[int, int]:
+    match = re.fullmatch(r"([0-9]{4})-(0[1-9]|1[0-2])", value)
+    if match is None:
+        raise argparse.ArgumentTypeError("month must use canonical YYYY-MM")
+    return int(match.group(1)), int(match.group(2))
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -117,6 +126,34 @@ def _parser() -> argparse.ArgumentParser:
         "--execute",
         action="store_true",
         help="perform one HTTPS request, preserve its bytes, and bind matches",
+    )
+
+    sync_chesscom = commands.add_parser(
+        "sync-chesscom",
+        help="incrementally acquire and analyze exact closed Chess.com player-months",
+    )
+    sync_chesscom.add_argument("--player", required=True)
+    sync_chesscom.add_argument(
+        "--month",
+        action="append",
+        required=True,
+        type=_canonical_player_month,
+        metavar="YYYY-MM",
+    )
+    sync_chesscom.add_argument("--archive-root", required=True, type=Path)
+    sync_chesscom.add_argument("--database", required=True, type=Path)
+    sync_chesscom.add_argument("--contact-email", required=True)
+    sync_chesscom.add_argument("--timeout-seconds", type=int, default=30)
+    sync_chesscom.add_argument("--stockfish", type=Path)
+    sync_chesscom.add_argument("--screen-nodes", type=int, default=8_000)
+    sync_chesscom.add_argument("--deep-nodes", type=int, default=80_000)
+    sync_chesscom.add_argument("--multipv", type=int, default=3)
+    sync_chesscom.add_argument("--minimum-loss-cp", type=int, default=50)
+    sync_chesscom.add_argument("--maximum-deep-moments", type=int, default=12)
+    sync_chesscom.add_argument(
+        "--execute",
+        action="store_true",
+        help="perform serial retrieval, PGN projection, and resumable analysis",
     )
 
     pregame = commands.add_parser(
@@ -262,6 +299,21 @@ def _fetch_chesscom(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _sync_chesscom(arguments: argparse.Namespace) -> int:
+    report = run_incremental_chesscom(
+        AnalysisStore(arguments.database),
+        player=arguments.player,
+        months=arguments.month,
+        archive_root=arguments.archive_root,
+        contact_email=arguments.contact_email,
+        options=_options(arguments),
+        execute=arguments.execute,
+        timeout_seconds=arguments.timeout_seconds,
+    )
+    _print(report.to_mapping())
+    return 1 if report.has_failures else 0
+
+
 def _pregame_snapshot(arguments: argparse.Namespace) -> int:
     value = build_player_pregame_snapshot(
         AnalysisStore(arguments.database),
@@ -311,6 +363,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _bind_chesscom(arguments)
         if arguments.command == "fetch-chesscom":
             return _fetch_chesscom(arguments)
+        if arguments.command == "sync-chesscom":
+            return _sync_chesscom(arguments)
         if arguments.command == "pregame-snapshot":
             return _pregame_snapshot(arguments)
         if arguments.command == "coverage":

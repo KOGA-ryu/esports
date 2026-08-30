@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from .engine import analyze_with_stockfish
 from .models import SCHEMA_VERSION
@@ -13,6 +13,41 @@ from .storage import AnalysisStore, IntakeFileRecord, SourceRecord
 
 
 MAXIMUM_PGN_FILES = 20_000
+
+
+def _validated_expected_path_fingerprints(
+    values: Mapping[Path, tuple[str, int]],
+    files: tuple[Path, ...],
+) -> dict[Path, tuple[str, int]]:
+    """Validate one private exact-file fence against the selected PGNs."""
+
+    fingerprints: dict[Path, tuple[str, int]] = {}
+    for supplied_path, supplied_fingerprint in values.items():
+        if not isinstance(supplied_path, Path) or not supplied_path.is_absolute():
+            raise ValueError("expected PGN fingerprint path must be absolute")
+        if (
+            type(supplied_fingerprint) is not tuple
+            or len(supplied_fingerprint) != 2
+        ):
+            raise ValueError("expected PGN fingerprint must be a SHA/size pair")
+        digest, byte_count = supplied_fingerprint
+        if (
+            type(digest) is not str
+            or len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+        ):
+            raise ValueError("expected PGN SHA-256 is invalid")
+        if type(byte_count) is not int or byte_count <= 0:
+            raise ValueError("expected PGN byte count must be positive")
+        fingerprints[supplied_path] = (digest, byte_count)
+    if not fingerprints:
+        raise ValueError("expected PGN fingerprint mapping cannot be empty")
+    if set(files) != set(fingerprints):
+        raise ValueError("selected PGN paths do not match the expected fingerprint keys")
+    for path in files:
+        if _fingerprint(path) != fingerprints[path]:
+            raise ValueError("selected PGN changed before corpus intake")
+    return fingerprints
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,15 +232,24 @@ def intake_corpus(
     replace_existing: bool = False,
     repair_missing_stages: bool = False,
     fail_fast: bool = False,
+    _expected_path_fingerprints: Mapping[Path, tuple[str, int]] | None = None,
 ) -> CorpusIntakeReport:
     files = discover_pgn_files(inputs, recursive=recursive)
+    expected_fingerprints = (
+        None
+        if _expected_path_fingerprints is None
+        else _validated_expected_path_fingerprints(
+            _expected_path_fingerprints,
+            files,
+        )
+    )
     results: list[CorpusFileResult] = []
     processed_games: dict[str, str] = {}
     for path in files:
         try:
             parsed_games = read_pgn_file(path)
         except (OSError, TypeError, ValueError) as exc:
-            if fail_fast:
+            if fail_fast or expected_fingerprints is not None:
                 raise
             digest, byte_count = _fingerprint(path)
             result = CorpusFileResult(
@@ -235,6 +279,12 @@ def intake_corpus(
                 engine_requested=options.stockfish_path is not None,
             )
             continue
+
+        if expected_fingerprints is not None and (
+            parsed_games[0].source_file_sha256,
+            parsed_games[0].source_file_byte_count,
+        ) != expected_fingerprints[path]:
+            raise ValueError("selected PGN changed while it was being read")
 
         created = replaced = existing = duplicates = would_create = conflicts = failed = 0
         repaired = would_repair = 0
@@ -334,11 +384,12 @@ def intake_corpus(
                         policy=options.engine_policy,
                     )
                     engine_completed += 1
-                save_status = store.save(
+                save_status, source_status = store.save_with_source(
                     analysis,
                     replace=replace_existing,
+                    source=_source(parsed),
                 )
-                if store.record_source(analysis.game_id, _source(parsed)) == "created":
+                if source_status == "created":
                     source_bindings += 1
                 if save_status == "created":
                     created += 1

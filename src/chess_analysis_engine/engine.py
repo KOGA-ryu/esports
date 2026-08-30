@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import stat
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 import chess
 import chess.engine
@@ -68,6 +71,110 @@ class _Evaluation:
     selective_depth: int
     nodes: int
     pv: tuple[chess.Move, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _EngineBinarySnapshot:
+    device: int
+    inode: int
+    mode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    sha256: str
+
+
+def _binary_snapshot(descriptor: int) -> _EngineBinarySnapshot:
+    before = os.fstat(descriptor)
+    if not stat.S_ISREG(before.st_mode) or before.st_size <= 0:
+        raise ValueError("Stockfish path is not a nonempty regular file")
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    digest = hashlib.sha256()
+    while True:
+        chunk = os.read(descriptor, 1024 * 1024)
+        if not chunk:
+            break
+        digest.update(chunk)
+    after = os.fstat(descriptor)
+    before_identity = (
+        before.st_dev,
+        before.st_ino,
+        before.st_mode,
+        before.st_size,
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+    )
+    after_identity = (
+        after.st_dev,
+        after.st_ino,
+        after.st_mode,
+        after.st_size,
+        after.st_mtime_ns,
+        after.st_ctime_ns,
+    )
+    if before_identity != after_identity:
+        raise ValueError("Stockfish binary changed while it was being fingerprinted")
+    return _EngineBinarySnapshot(
+        device=after.st_dev,
+        inode=after.st_ino,
+        mode=after.st_mode,
+        size=after.st_size,
+        mtime_ns=after.st_mtime_ns,
+        ctime_ns=after.st_ctime_ns,
+        sha256=digest.hexdigest(),
+    )
+
+
+def _assert_binary_path_matches(
+    binary: Path,
+    expected: _EngineBinarySnapshot,
+) -> None:
+    try:
+        current = os.stat(binary, follow_symlinks=False)
+    except OSError as exc:
+        raise ValueError("Stockfish binary disappeared during analysis") from exc
+    if (
+        not stat.S_ISREG(current.st_mode)
+        or current.st_dev != expected.device
+        or current.st_ino != expected.inode
+        or current.st_mode != expected.mode
+        or current.st_size != expected.size
+        or current.st_mtime_ns != expected.mtime_ns
+        or current.st_ctime_ns != expected.ctime_ns
+    ):
+        raise ValueError("Stockfish binary path changed during analysis")
+
+
+def _assert_binary_unchanged(
+    binary: Path,
+    descriptor: int,
+    expected: _EngineBinarySnapshot,
+) -> None:
+    _assert_binary_path_matches(binary, expected)
+    if _binary_snapshot(descriptor) != expected:
+        raise ValueError("Stockfish binary content changed during analysis")
+    _assert_binary_path_matches(binary, expected)
+
+
+@contextmanager
+def _validated_stockfish_path(
+    binary: Path,
+) -> Iterator[tuple[chess.engine.SimpleEngine, _EngineBinarySnapshot]]:
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(binary, flags)
+    except OSError as exc:
+        raise ValueError("Stockfish binary could not be opened for validation") from exc
+    try:
+        expected = _binary_snapshot(descriptor)
+        _assert_binary_path_matches(binary, expected)
+        with chess.engine.SimpleEngine.popen_uci(str(binary)) as engine:
+            _assert_binary_path_matches(binary, expected)
+            yield engine, expected
+        _assert_binary_unchanged(binary, descriptor, expected)
+    finally:
+        os.close(descriptor)
 
 
 def _evaluation(info: dict[str, Any], pov: chess.Color) -> _Evaluation:
@@ -225,7 +332,7 @@ def analyze_with_stockfish(
     if len(positions) != len(mechanical.moves) + 1:
         raise ValueError("position and move counts differ")
 
-    with chess.engine.SimpleEngine.popen_uci(str(binary)) as engine:
+    with _validated_stockfish_path(binary) as (engine, binary_snapshot):
         available = engine.options
         configuration: dict[str, Any] = {}
         if "Threads" in available:
@@ -336,7 +443,9 @@ def analyze_with_stockfish(
 
         engine_metadata = {
             "author": str(engine.id.get("author", "")),
-            "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+            "binary_binding": "path-and-content-validated-before-and-after-process",
+            "binary_sha256": binary_snapshot.sha256,
+            "executed_bytes_descriptor_authenticated": False,
             "name": str(engine.id.get("name", "Stockfish")),
             "policy": policy.to_mapping(),
             "screen_timeline": SCREEN_TIMELINE_VERSION,
