@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+from .acquisition import acquire_chesscom_archive
 from .availability import bind_chesscom_archive, build_player_pregame_snapshot
 from .corpus import intake_corpus
 from .coverage import build_coverage_index
@@ -99,6 +100,23 @@ def _parser() -> argparse.ArgumentParser:
         "--execute",
         action="store_true",
         help="record matching source clocks; default is a read-only dry run",
+    )
+
+    fetch_chesscom = commands.add_parser(
+        "fetch-chesscom",
+        help="plan or fetch one Chess.com monthly archive over HTTPS",
+    )
+    fetch_chesscom.add_argument("--player", required=True)
+    fetch_chesscom.add_argument("--year", required=True, type=int)
+    fetch_chesscom.add_argument("--month", required=True, type=int)
+    fetch_chesscom.add_argument("--archive", required=True, type=Path)
+    fetch_chesscom.add_argument("--database", required=True, type=Path)
+    fetch_chesscom.add_argument("--contact-email", required=True)
+    fetch_chesscom.add_argument("--timeout-seconds", type=int, default=30)
+    fetch_chesscom.add_argument(
+        "--execute",
+        action="store_true",
+        help="perform one HTTPS request, preserve its bytes, and bind matches",
     )
 
     pregame = commands.add_parser(
@@ -229,6 +247,21 @@ def _bind_chesscom(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _fetch_chesscom(arguments: argparse.Namespace) -> int:
+    report = acquire_chesscom_archive(
+        AnalysisStore(arguments.database),
+        player=arguments.player,
+        year=arguments.year,
+        month=arguments.month,
+        archive_path=arguments.archive,
+        contact_email=arguments.contact_email,
+        execute=arguments.execute,
+        timeout_seconds=arguments.timeout_seconds,
+    )
+    _print(report.to_mapping())
+    return 0
+
+
 def _pregame_snapshot(arguments: argparse.Namespace) -> int:
     value = build_player_pregame_snapshot(
         AnalysisStore(arguments.database),
@@ -276,6 +309,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _snapshot(arguments)
         if arguments.command == "bind-chesscom":
             return _bind_chesscom(arguments)
+        if arguments.command == "fetch-chesscom":
+            return _fetch_chesscom(arguments)
         if arguments.command == "pregame-snapshot":
             return _pregame_snapshot(arguments)
         if arguments.command == "coverage":

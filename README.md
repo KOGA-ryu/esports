@@ -180,9 +180,64 @@ the earliest effective availability.
 
 This is a local research provenance boundary, not cryptographic proof that an
 arbitrary file originated at Chess.com. The raw bytes and their hash are bound,
-and the `end_time` is treated as a provider-attributed source claim. A future
-direct HTTPS acquisition receipt can strengthen origin authentication without
-changing the conservative three-clock admission rule.
+and the `end_time` is treated as a provider-attributed source claim. The direct
+HTTPS command below adds a retrieval receipt without changing the conservative
+three-clock admission rule.
+
+## Direct Chess.com archive acquisition
+
+Plan one monthly PubAPI retrieval without making a network request or writing
+anything:
+
+```bash
+.venv/bin/chess-analysis fetch-chesscom \
+  --player hikaru \
+  --year 2026 \
+  --month 8 \
+  --archive raw/hikaru-2026-08.json \
+  --database corpus.sqlite3 \
+  --contact-email you@example.com
+```
+
+Execute it explicitly:
+
+```bash
+.venv/bin/chess-analysis fetch-chesscom \
+  --player hikaru \
+  --year 2026 \
+  --month 8 \
+  --archive raw/hikaru-2026-08.json \
+  --database corpus.sqlite3 \
+  --contact-email you@example.com \
+  --execute
+```
+
+Execution makes one serial HTTPS request to the exact player-month endpoint,
+using the contact email only in a descriptive `User-Agent`. It
+preserves the response bytes at the requested path and writes a companion
+`hikaru-2026-08.json.receipt.json`; both files are direct-created with mode
+`0600`. The receipt retains the request and final URL, local retrieval clock,
+HTTP status, selected response headers, response hash and size, but never the
+contact email or a local path. The downloaded archive is fully replayed against
+the existing database before publication and then passed through the same
+strict binding logic as `bind-chesscom`. The archive's parent directory must
+already exist; the command will not silently create or redirect it.
+
+An exact existing archive/receipt pair is validated and reused without another
+network request. A one-file partial pair can be repaired only by an explicit
+execution whose current response exactly matches the retained half. Changed,
+noncanonical, symlinked, non-regular, or non-`0600` outputs are refused rather
+than overwritten. There are no parallel calls or automatic retries; HTTP 429 is
+reported with `Retry-After` when supplied.
+
+During a fresh execution, Python's default certificate and hostname checks are
+used and the receipt records the resulting request metadata. The receipt format
+itself is deliberately not treated as proof that a historical network request
+occurred: it is not server-signed, and anyone with write access could replace a
+raw file and its self-consistent receipt. Exact reuse proves byte and request
+consistency only; the report truthfully shows that it made zero new network
+requests. Operational snapshots remain conservative: the database binding
+clock is recorded at execution and is never backdated to file metadata.
 
 ## Storage choice
 

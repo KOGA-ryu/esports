@@ -240,6 +240,31 @@ def bind_chesscom_archive(
     if path.is_symlink() or not path.is_file():
         raise ValueError("Chess.com archive must be an existing non-symlink file")
     raw = path.read_bytes()
+    return _bind_chesscom_archive_bytes(
+        store,
+        archive_path=path,
+        raw=raw,
+        dry_run=dry_run,
+    )
+
+
+def _bind_chesscom_archive_bytes(
+    store: AnalysisStore,
+    *,
+    archive_path: Path,
+    raw: bytes,
+    dry_run: bool,
+) -> ChessComArchiveBindingReport:
+    """Validate and bind exact bytes already held by a package-internal caller."""
+    if not isinstance(store, AnalysisStore):
+        raise TypeError("Chess.com binding store must be an AnalysisStore")
+    if not store.path.is_file():
+        raise ValueError("analysis database does not exist")
+    if not isinstance(archive_path, Path) or not archive_path.is_absolute():
+        raise TypeError("Chess.com archive path must be an absolute Path")
+    if not isinstance(raw, bytes):
+        raise TypeError("Chess.com archive payload must be bytes")
+    path = archive_path
     if not raw or len(raw) > MAXIMUM_ARCHIVE_BYTES:
         raise ValueError("Chess.com archive size is outside the supported bound")
     try:

@@ -1,5 +1,10 @@
 """Clean chess analysis and descriptive statistics engine."""
 
+from .acquisition import (
+    ChessComArchiveAcquisitionReport,
+    ChessComArchiveRetrievalReceipt,
+    acquire_chesscom_archive,
+)
 from .availability import (
     ChessComArchiveBindingReport,
     PlayerPregameSnapshot,
@@ -19,7 +24,9 @@ from .storage import AnalysisStore
 __all__ = [
     "AnalysisOptions",
     "AnalysisStore",
+    "ChessComArchiveAcquisitionReport",
     "ChessComArchiveBindingReport",
+    "ChessComArchiveRetrievalReceipt",
     "CorpusCoverageIndex",
     "CorpusIntakeReport",
     "CorpusRepairReport",
@@ -29,6 +36,7 @@ __all__ = [
     "OpeningResolution",
     "PlayerEventStartSnapshot",
     "PlayerPregameSnapshot",
+    "acquire_chesscom_archive",
     "analyze_pgn_file",
     "bind_chesscom_archive",
     "build_coverage_index",
