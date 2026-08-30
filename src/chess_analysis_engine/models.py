@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Mapping
 
 
-SCHEMA_VERSION = "clean-chess-game-analysis-v3"
+SCHEMA_VERSION = "clean-chess-game-analysis-v4"
+LEGACY_SCHEMA_V3 = "clean-chess-game-analysis-v3"
 LEGACY_SCHEMA_V2 = "clean-chess-game-analysis-v2"
 LEGACY_SCHEMA_VERSION = "clean-chess-game-analysis-v1"
 SUPPORTED_SCHEMA_VERSIONS = {
     SCHEMA_VERSION,
+    LEGACY_SCHEMA_V3,
     LEGACY_SCHEMA_V2,
     LEGACY_SCHEMA_VERSION,
 }
+SCREEN_TIMELINE_SCHEMA_VERSIONS = {SCHEMA_VERSION, LEGACY_SCHEMA_V3}
 SCREEN_TIMELINE_VERSION = "one-evaluation-per-played-move-v1"
 
 
@@ -21,6 +25,232 @@ def _valid_eco(value: str) -> bool:
         and value[0] in "ABCDE"
         and value[1:].isdigit()
     )
+
+
+def _valid_calendar_date(value: str) -> bool:
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return parsed.strftime("%Y-%m-%d") == value
+
+
+def _valid_utc_timestamp(value: str) -> bool:
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return parsed.strftime("%Y-%m-%dT%H:%M:%SZ") == value
+
+
+def _source_calendar_date(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        parsed = datetime.strptime(value, "%Y.%m.%d")
+    except ValueError:
+        return None
+    if parsed.strftime("%Y.%m.%d") != value:
+        return None
+    return parsed.strftime("%Y-%m-%d")
+
+
+def _source_clock(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        parsed = datetime.strptime(value, "%H:%M:%S")
+    except ValueError:
+        return None
+    if parsed.strftime("%H:%M:%S") != value:
+        return None
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class EventTimeEvidence:
+    status: str
+    reason: str
+    calendar_date: str | None
+    event_start_utc: str | None
+    date_header: str | None
+    utc_date_header: str | None
+    utc_time_header: str | None
+    start_time_header: str | None
+
+    def __post_init__(self) -> None:
+        exact_reasons = {
+            "utc-date-and-utc-time",
+            "utc-date-and-start-time",
+            "utc-date-and-agreeing-time-headers",
+        }
+        date_only_reasons = {
+            "date-header-only",
+            "utc-date-without-time",
+            "utc-date-with-malformed-time",
+            "utc-date-with-conflicting-time-headers",
+        }
+        unavailable_reasons = {
+            "conflicting-date-headers",
+            "malformed-date-header",
+            "malformed-utc-date-header",
+            "missing-date-header",
+        }
+        if self.status not in {"exact-utc", "date-only", "unavailable"}:
+            raise ValueError("event time status is unsupported")
+        for value in (
+            self.date_header,
+            self.utc_date_header,
+            self.utc_time_header,
+            self.start_time_header,
+        ):
+            if value is not None and (
+                not isinstance(value, str) or not value or value != value.strip()
+            ):
+                raise ValueError("event time source headers must be trimmed strings")
+        if self.status == "exact-utc":
+            if (
+                self.reason not in exact_reasons
+                or self.calendar_date is None
+                or self.event_start_utc is None
+                or not _valid_calendar_date(self.calendar_date)
+                or not _valid_utc_timestamp(self.event_start_utc)
+                or self.event_start_utc[:10] != self.calendar_date
+                or self.utc_date_header is None
+            ):
+                raise ValueError("exact event time evidence is inconsistent")
+            if _source_calendar_date(self.utc_date_header) != self.calendar_date:
+                raise ValueError("exact event date does not match UTCDate")
+            if (
+                _source_calendar_date(self.date_header) is not None
+                and _source_calendar_date(self.date_header) != self.calendar_date
+            ):
+                raise ValueError("exact event date conflicts with Date")
+            clock = self.event_start_utc[11:19]
+            if self.reason == "utc-date-and-utc-time" and (
+                _source_clock(self.utc_time_header) != clock
+                or self.start_time_header is not None
+            ):
+                raise ValueError("exact event time does not match UTCTime")
+            if self.reason == "utc-date-and-start-time" and (
+                _source_clock(self.start_time_header) != clock
+                or self.utc_time_header is not None
+            ):
+                raise ValueError("exact event time does not match StartTime")
+            if self.reason == "utc-date-and-agreeing-time-headers" and (
+                _source_clock(self.utc_time_header) != clock
+                or _source_clock(self.start_time_header) != clock
+            ):
+                raise ValueError("exact event time headers do not agree")
+        elif self.status == "date-only":
+            if (
+                self.reason not in date_only_reasons
+                or self.calendar_date is None
+                or not _valid_calendar_date(self.calendar_date)
+                or self.event_start_utc is not None
+            ):
+                raise ValueError("date-only event time evidence is inconsistent")
+            if self.reason == "date-header-only" and (
+                _source_calendar_date(self.date_header) != self.calendar_date
+                or self.utc_date_header is not None
+            ):
+                raise ValueError("date-only evidence does not match Date")
+            if self.reason != "date-header-only" and (
+                _source_calendar_date(self.utc_date_header) != self.calendar_date
+            ):
+                raise ValueError("date-only evidence does not match UTCDate")
+            raw_times = tuple(
+                value
+                for value in (self.utc_time_header, self.start_time_header)
+                if value is not None
+            )
+            if self.reason == "utc-date-without-time" and raw_times:
+                raise ValueError("date-only evidence unexpectedly carries a time")
+            if self.reason == "utc-date-with-conflicting-time-headers" and (
+                len(raw_times) != 2 or len(set(raw_times)) == 1
+            ):
+                raise ValueError("date-only time headers are not conflicting")
+            if self.reason == "utc-date-with-malformed-time" and (
+                not raw_times
+                or len(set(raw_times)) != 1
+                or _source_clock(raw_times[0]) is not None
+            ):
+                raise ValueError("date-only time header is not malformed")
+        elif (
+            self.reason not in unavailable_reasons
+            or self.calendar_date is not None
+            or self.event_start_utc is not None
+        ):
+            raise ValueError("unavailable event time evidence is inconsistent")
+        elif self.reason == "conflicting-date-headers" and (
+            _source_calendar_date(self.date_header) is None
+            or _source_calendar_date(self.utc_date_header) is None
+            or _source_calendar_date(self.date_header)
+            == _source_calendar_date(self.utc_date_header)
+        ):
+            raise ValueError("unavailable date headers are not conflicting")
+        elif self.reason == "malformed-utc-date-header" and (
+            self.utc_date_header is None
+            or _source_calendar_date(self.utc_date_header) is not None
+        ):
+            raise ValueError("unavailable UTCDate is not malformed")
+        elif self.reason == "malformed-date-header" and (
+            self.utc_date_header is not None
+            or self.date_header is None
+            or _source_calendar_date(self.date_header) is not None
+        ):
+            raise ValueError("unavailable Date is not malformed")
+        elif self.reason == "missing-date-header" and (
+            self.utc_date_header is not None or self.date_header is not None
+        ):
+            raise ValueError("missing event date unexpectedly carries a header")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "calendar_date": self.calendar_date,
+            "date_header": self.date_header,
+            "event_start_utc": self.event_start_utc,
+            "reason": self.reason,
+            "start_time_header": self.start_time_header,
+            "status": self.status,
+            "utc_date_header": self.utc_date_header,
+            "utc_time_header": self.utc_time_header,
+        }
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "EventTimeEvidence":
+        return cls(
+            status=str(value["status"]),
+            reason=str(value["reason"]),
+            calendar_date=(
+                None
+                if value.get("calendar_date") is None
+                else str(value["calendar_date"])
+            ),
+            event_start_utc=(
+                None
+                if value.get("event_start_utc") is None
+                else str(value["event_start_utc"])
+            ),
+            date_header=(
+                None if value.get("date_header") is None else str(value["date_header"])
+            ),
+            utc_date_header=(
+                None
+                if value.get("utc_date_header") is None
+                else str(value["utc_date_header"])
+            ),
+            utc_time_header=(
+                None
+                if value.get("utc_time_header") is None
+                else str(value["utc_time_header"])
+            ),
+            start_time_header=(
+                None
+                if value.get("start_time_header") is None
+                else str(value["start_time_header"])
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,6 +692,7 @@ class GameAnalysis:
     start_fen: str
     moves: tuple[MoveAnalysis, ...]
     opening_resolution: OpeningResolution | None = None
+    event_time: EventTimeEvidence | None = None
     move_evaluations: tuple[MoveEvaluation, ...] = ()
     engine_moments: tuple[EngineMoment, ...] = ()
     engine: Mapping[str, Any] | None = field(default=None)
@@ -470,11 +701,15 @@ class GameAnalysis:
     def __post_init__(self) -> None:
         if self.schema not in SUPPORTED_SCHEMA_VERSIONS:
             raise ValueError("unsupported analysis schema")
-        if self.schema == SCHEMA_VERSION and self.opening_resolution is None:
-            raise ValueError("current analysis schema requires an opening resolution")
-        if self.schema != SCHEMA_VERSION and self.move_evaluations:
-            raise ValueError("legacy analysis cannot carry the v3 move timeline")
-        if self.schema == SCHEMA_VERSION:
+        if self.schema in SCREEN_TIMELINE_SCHEMA_VERSIONS and self.opening_resolution is None:
+            raise ValueError("timeline analysis requires an opening resolution")
+        if self.schema == SCHEMA_VERSION and self.event_time is None:
+            raise ValueError("current analysis schema requires event time evidence")
+        if self.schema != SCHEMA_VERSION and self.event_time is not None:
+            raise ValueError("legacy analysis cannot carry v4 event time evidence")
+        if self.schema not in SCREEN_TIMELINE_SCHEMA_VERSIONS and self.move_evaluations:
+            raise ValueError("legacy analysis cannot carry the move timeline")
+        if self.schema in SCREEN_TIMELINE_SCHEMA_VERSIONS:
             if self.engine is None and (self.move_evaluations or self.engine_moments):
                 raise ValueError("mechanical-only analysis cannot carry engine evidence")
             if self.engine is not None:
@@ -511,7 +746,7 @@ class GameAnalysis:
     @property
     def engine_timeline_complete(self) -> bool:
         return (
-            self.schema == SCHEMA_VERSION
+            self.schema in SCREEN_TIMELINE_SCHEMA_VERSIONS
             and self.engine is not None
             and len(self.move_evaluations) == len(self.moves)
         )
@@ -524,6 +759,9 @@ class GameAnalysis:
             "engine": None if self.engine is None else dict(self.engine),
             "engine_moments": [moment.to_mapping() for moment in self.engine_moments],
             "event": self.event,
+            "event_time": (
+                None if self.event_time is None else self.event_time.to_mapping()
+            ),
             "game_id": self.game_id,
             "moves": [move.to_mapping() for move in self.moves],
             "move_evaluations": [
@@ -551,8 +789,10 @@ class GameAnalysis:
         schema = value.get("schema")
         if schema not in SUPPORTED_SCHEMA_VERSIONS:
             raise ValueError("unsupported analysis schema")
-        if schema == SCHEMA_VERSION and value.get("opening_resolution") is None:
-            raise ValueError("current analysis schema requires an opening resolution")
+        if schema in SCREEN_TIMELINE_SCHEMA_VERSIONS and value.get("opening_resolution") is None:
+            raise ValueError("timeline analysis requires an opening resolution")
+        if schema == SCHEMA_VERSION and value.get("event_time") is None:
+            raise ValueError("current analysis schema requires event time evidence")
         engine = value.get("engine")
         return cls(
             game_id=str(value["game_id"]),
@@ -572,6 +812,11 @@ class GameAnalysis:
                 None
                 if value.get("opening_resolution") is None
                 else OpeningResolution.from_mapping(value["opening_resolution"])
+            ),
+            event_time=(
+                None
+                if value.get("event_time") is None
+                else EventTimeEvidence.from_mapping(value["event_time"])
             ),
             start_fen=str(value["start_fen"]),
             moves=tuple(MoveAnalysis.from_mapping(item) for item in value.get("moves", ())),

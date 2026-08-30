@@ -8,7 +8,7 @@ from .models import GameAnalysis
 from .storage import AnalysisStore, IntakeFileRecord
 
 
-COVERAGE_SCHEMA = "clean-chess-analysis-coverage-v2"
+COVERAGE_SCHEMA = "clean-chess-analysis-coverage-v3"
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,12 +27,20 @@ class GameCoverage:
     opening_header_status: str
     selected_engine_moment_count: int
     review_status: str
+    event_time_status: str
+    event_time_reason: str
+    event_calendar_date: str | None
+    event_start_utc: str | None
 
     def to_mapping(self) -> dict[str, Any]:
         return {
             "black": self.black,
             "date": self.date,
             "engine_status": self.engine_status,
+            "event_calendar_date": self.event_calendar_date,
+            "event_start_utc": self.event_start_utc,
+            "event_time_reason": self.event_time_reason,
+            "event_time_status": self.event_time_status,
             "game_id": self.game_id,
             "mechanical_status": self.mechanical_status,
             "move_count": self.move_count,
@@ -60,6 +68,7 @@ class CorpusCoverageIndex:
         results = Counter(game.result_status for game in self.games)
         openings = Counter(game.opening_status for game in self.games)
         opening_headers = Counter(game.opening_header_status for game in self.games)
+        event_times = Counter(game.event_time_status for game in self.games)
         intake = Counter(record.status for record in self.intake_files)
         intake_issues = [
             {
@@ -80,6 +89,7 @@ class CorpusCoverageIndex:
             "claim_boundary": {
                 "coverage_is_latest_recorded_intake_state": True,
                 "engine_pending_means_no_selective_engine_metadata": True,
+                "event_time_is_game_start_not_authenticated_completion": True,
                 "no_selected_moment_does_not_mean_perfect_game": True,
                 "predictive_or_quality_claim": False,
                 "source_paths_are_operator_local": True,
@@ -99,6 +109,7 @@ class CorpusCoverageIndex:
             "schema": COVERAGE_SCHEMA,
             "totals": {
                 "engine_status_counts": dict(sorted(engine.items())),
+                "event_time_status_counts": dict(sorted(event_times.items())),
                 "games_without_source_binding": sum(
                     game.source_binding_count == 0 for game in self.games
                 ),
@@ -148,6 +159,16 @@ def _game_coverage(game: GameAnalysis, source_binding_count: int) -> GameCoverag
         review_status = "engine-timeline-refresh-required"
     else:
         review_status = "mechanical-analysis-only"
+    if game.event_time is None:
+        event_time_status = "not-recorded"
+        event_time_reason = "legacy-analysis-schema"
+        event_calendar_date = None
+        event_start_utc = None
+    else:
+        event_time_status = game.event_time.status
+        event_time_reason = game.event_time.reason
+        event_calendar_date = game.event_time.calendar_date
+        event_start_utc = game.event_time.event_start_utc
     return GameCoverage(
         game_id=game.game_id,
         date=game.date,
@@ -163,6 +184,10 @@ def _game_coverage(game: GameAnalysis, source_binding_count: int) -> GameCoverag
         opening_header_status=opening_header_status,
         selected_engine_moment_count=len(game.engine_moments),
         review_status=review_status,
+        event_time_status=event_time_status,
+        event_time_reason=event_time_reason,
+        event_calendar_date=event_calendar_date,
+        event_start_utc=event_start_utc,
     )
 
 

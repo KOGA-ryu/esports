@@ -5,13 +5,14 @@ import io
 import json
 import re
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
 import chess
 import chess.pgn
 
-from .models import GameAnalysis, MoveAnalysis
+from .models import EventTimeEvidence, GameAnalysis, MoveAnalysis
 from .openings import resolve_opening
 
 
@@ -203,6 +204,158 @@ def _header(game: chess.pgn.Game, name: str) -> str:
     return str(game.headers.get(name, "")).strip()
 
 
+def _parsed_header_date(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        parsed = datetime.strptime(value, "%Y.%m.%d")
+    except ValueError:
+        return None
+    if parsed.strftime("%Y.%m.%d") != value:
+        return None
+    return parsed.strftime("%Y-%m-%d")
+
+
+def _parsed_header_time(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        parsed = datetime.strptime(value, "%H:%M:%S")
+    except ValueError:
+        return None
+    if parsed.strftime("%H:%M:%S") != value:
+        return None
+    return value
+
+
+def _event_time_evidence(game: chess.pgn.Game) -> EventTimeEvidence:
+    date_header = _header(game, "Date") or None
+    utc_date_header = _header(game, "UTCDate") or None
+    utc_time_header = _header(game, "UTCTime") or None
+    start_time_header = _header(game, "StartTime") or None
+    parsed_date = _parsed_header_date(date_header)
+    parsed_utc_date = _parsed_header_date(utc_date_header)
+
+    if utc_date_header is not None and parsed_utc_date is None:
+        return EventTimeEvidence(
+            status="unavailable",
+            reason="malformed-utc-date-header",
+            calendar_date=None,
+            event_start_utc=None,
+            date_header=date_header,
+            utc_date_header=utc_date_header,
+            utc_time_header=utc_time_header,
+            start_time_header=start_time_header,
+        )
+    if (
+        parsed_utc_date is not None
+        and parsed_date is not None
+        and parsed_utc_date != parsed_date
+    ):
+        return EventTimeEvidence(
+            status="unavailable",
+            reason="conflicting-date-headers",
+            calendar_date=None,
+            event_start_utc=None,
+            date_header=date_header,
+            utc_date_header=utc_date_header,
+            utc_time_header=utc_time_header,
+            start_time_header=start_time_header,
+        )
+    if parsed_utc_date is not None:
+        raw_times = tuple(
+            value
+            for value in (utc_time_header, start_time_header)
+            if value is not None
+        )
+        if not raw_times:
+            return EventTimeEvidence(
+                status="date-only",
+                reason="utc-date-without-time",
+                calendar_date=parsed_utc_date,
+                event_start_utc=None,
+                date_header=date_header,
+                utc_date_header=utc_date_header,
+                utc_time_header=utc_time_header,
+                start_time_header=start_time_header,
+            )
+        if len(set(raw_times)) != 1:
+            return EventTimeEvidence(
+                status="date-only",
+                reason="utc-date-with-conflicting-time-headers",
+                calendar_date=parsed_utc_date,
+                event_start_utc=None,
+                date_header=date_header,
+                utc_date_header=utc_date_header,
+                utc_time_header=utc_time_header,
+                start_time_header=start_time_header,
+            )
+        parsed_time = _parsed_header_time(raw_times[0])
+        if parsed_time is None:
+            return EventTimeEvidence(
+                status="date-only",
+                reason="utc-date-with-malformed-time",
+                calendar_date=parsed_utc_date,
+                event_start_utc=None,
+                date_header=date_header,
+                utc_date_header=utc_date_header,
+                utc_time_header=utc_time_header,
+                start_time_header=start_time_header,
+            )
+        parsed = datetime.strptime(
+            f"{parsed_utc_date} {parsed_time}",
+            "%Y-%m-%d %H:%M:%S",
+        ).replace(tzinfo=timezone.utc)
+        if utc_time_header is not None and start_time_header is not None:
+            reason = "utc-date-and-agreeing-time-headers"
+        elif utc_time_header is not None:
+            reason = "utc-date-and-utc-time"
+        else:
+            reason = "utc-date-and-start-time"
+        return EventTimeEvidence(
+            status="exact-utc",
+            reason=reason,
+            calendar_date=parsed_utc_date,
+            event_start_utc=parsed.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            date_header=date_header,
+            utc_date_header=utc_date_header,
+            utc_time_header=utc_time_header,
+            start_time_header=start_time_header,
+        )
+    if date_header is not None:
+        if parsed_date is None:
+            return EventTimeEvidence(
+                status="unavailable",
+                reason="malformed-date-header",
+                calendar_date=None,
+                event_start_utc=None,
+                date_header=date_header,
+                utc_date_header=utc_date_header,
+                utc_time_header=utc_time_header,
+                start_time_header=start_time_header,
+            )
+        return EventTimeEvidence(
+            status="date-only",
+            reason="date-header-only",
+            calendar_date=parsed_date,
+            event_start_utc=None,
+            date_header=date_header,
+            utc_date_header=utc_date_header,
+            utc_time_header=utc_time_header,
+            start_time_header=start_time_header,
+        )
+    return EventTimeEvidence(
+        status="unavailable",
+        reason="missing-date-header",
+        calendar_date=None,
+        event_start_utc=None,
+        date_header=date_header,
+        utc_date_header=utc_date_header,
+        utc_time_header=utc_time_header,
+        start_time_header=start_time_header,
+    )
+
+
 def analyze_mechanics(parsed: ParsedGame) -> GameAnalysis:
     game = parsed.game
     board = game.board()
@@ -307,6 +460,7 @@ def analyze_mechanics(parsed: ParsedGame) -> GameAnalysis:
         variation=header_variation,
         start_fen=start_fen,
         moves=tuple(move_rows),
+        event_time=_event_time_evidence(game),
         opening_resolution=resolve_opening(
             move_rows,
             start_fen=start_fen,

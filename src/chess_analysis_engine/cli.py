@@ -11,6 +11,7 @@ from .coverage import build_coverage_index
 from .engine import EnginePolicy
 from .pipeline import AnalysisOptions, analyze_pgn_file
 from .repair import repair_corpus
+from .snapshots import build_player_event_start_snapshot, parse_cutoff_utc
 from .statistics import summarize_corpus
 from .storage import AnalysisStore
 
@@ -77,6 +78,15 @@ def _parser() -> argparse.ArgumentParser:
     summary = commands.add_parser("summary", help="summarize the stored corpus")
     summary.add_argument("--database", required=True, type=Path)
     summary.add_argument("--output", type=Path)
+
+    snapshot = commands.add_parser(
+        "snapshot",
+        help="build a strict-prior event-start player snapshot",
+    )
+    snapshot.add_argument("--database", required=True, type=Path)
+    snapshot.add_argument("--player", required=True)
+    snapshot.add_argument("--cutoff-utc", required=True)
+    snapshot.add_argument("--output", type=Path)
 
     coverage = commands.add_parser(
         "coverage", help="show analysis, engine, opening, and intake coverage"
@@ -173,6 +183,20 @@ def _summary(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _snapshot(arguments: argparse.Namespace) -> int:
+    value = build_player_event_start_snapshot(
+        AnalysisStore(arguments.database).analyses(),
+        player=arguments.player,
+        cutoff_utc=parse_cutoff_utc(arguments.cutoff_utc),
+    ).to_mapping()
+    raw = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if arguments.output is None:
+        sys.stdout.write(raw)
+    else:
+        arguments.output.write_text(raw, encoding="utf-8")
+    return 0
+
+
 def _coverage(arguments: argparse.Namespace) -> int:
     value = build_coverage_index(AnalysisStore(arguments.database)).to_mapping()
     raw = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
@@ -202,6 +226,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _repair(arguments)
         if arguments.command == "summary":
             return _summary(arguments)
+        if arguments.command == "snapshot":
+            return _snapshot(arguments)
         if arguments.command == "coverage":
             return _coverage(arguments)
         if arguments.command == "game":

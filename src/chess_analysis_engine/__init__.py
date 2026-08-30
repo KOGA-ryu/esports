@@ -2,10 +2,11 @@
 
 from .corpus import CorpusIntakeReport, intake_corpus
 from .coverage import CorpusCoverageIndex, build_coverage_index
-from .models import GameAnalysis, MoveEvaluation, OpeningResolution
+from .models import EventTimeEvidence, GameAnalysis, MoveEvaluation, OpeningResolution
 from .openings import opening_corpus_metadata
 from .pipeline import AnalysisOptions, analyze_pgn_file
 from .repair import CorpusRepairReport, repair_corpus
+from .snapshots import PlayerEventStartSnapshot, build_player_event_start_snapshot
 from .statistics import summarize_corpus
 from .storage import AnalysisStore
 
@@ -15,11 +16,14 @@ __all__ = [
     "CorpusIntakeReport",
     "CorpusRepairReport",
     "CorpusCoverageIndex",
+    "EventTimeEvidence",
     "GameAnalysis",
     "MoveEvaluation",
     "OpeningResolution",
+    "PlayerEventStartSnapshot",
     "analyze_pgn_file",
     "build_coverage_index",
+    "build_player_event_start_snapshot",
     "intake_corpus",
     "opening_corpus_metadata",
     "repair_corpus",

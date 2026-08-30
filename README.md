@@ -56,6 +56,14 @@ separate status says whether those headers match, are compatible with,
 conflict with, or cannot be verified against the move-derived result. Unknown
 and ambiguous positions remain typed as such rather than being guessed.
 
+PGN chronology is retained separately from the display `Date` field. Complete
+`UTCDate` plus `UTCTime` or `StartTime` produces exact UTC event-start
+evidence; agreeing clock headers are required when both are present. A complete
+calendar date without a trustworthy clock remains `date-only`. Conflicting,
+partial, malformed, and missing date evidence stays explicitly unavailable.
+These headers identify the game start, not an authenticated completion or
+postgame-availability time.
+
 Optional Stockfish analysis uses one shallow call per mainline position. It
 then selects a bounded set of mechanical or evaluation-loss moments for deeper
 MultiPV analysis. The shallow results are retained as one compact
@@ -97,6 +105,30 @@ more centipawns than the opponent. Games can appear in more than one phase or
 clock-pressure bucket, so paired-game counts across those buckets are
 explicitly non-additive. These are retrospective descriptions, not player
 ratings, predictive features, or claims of independent evidence.
+
+## Chronological player snapshots
+
+Build a read-only retrospective snapshot for one player at an explicit cutoff:
+
+```bash
+.venv/bin/chess-analysis snapshot \
+  --database corpus.sqlite3 \
+  --player hikaru \
+  --cutoff-utc 2026-08-29T12:00:00Z
+```
+
+Exact event starts must be strictly earlier than the cutoff; equality is
+excluded. Date-only games are admitted only when their calendar date is before
+the cutoff's UTC date, so same-day games with unknown ordering are excluded.
+Every player game receives an admitted/excluded reason, including legacy rows
+without timestamp evidence. The result embeds the same denominator-aware
+player statistics calculated from admitted games only.
+
+This is deliberately named an event-start snapshot. PGN alone does not prove
+when a game finished or when its result and engine measurements became
+available, so the snapshot makes no operational or pregame-evidence claim. A
+future source adapter with authenticated end times can add that stronger clock
+without relabeling this one.
 
 ## Storage choice
 
@@ -193,6 +225,11 @@ Engine analyses created before the compact v3 move timeline are reported as
 but only an explicitly configured Stockfish repair can promote them to current
 engine-complete status. Mechanical-only legacy rows can be refreshed without
 starting Stockfish.
+
+Existing v3 timeline analyses remain readable as engine-complete evidence after
+the v4 game schema adds event-time provenance. A mechanical refresh can attach
+the new PGN timestamp evidence while preserving the existing v3 move timeline;
+it does not require another Stockfish run.
 
 Supplying paths expands the pass to newly downloaded PGNs:
 
