@@ -1,5 +1,11 @@
 """Clean chess analysis and descriptive statistics engine."""
 
+from .availability import (
+    ChessComArchiveBindingReport,
+    PlayerPregameSnapshot,
+    bind_chesscom_archive,
+    build_player_pregame_snapshot,
+)
 from .corpus import CorpusIntakeReport, intake_corpus
 from .coverage import CorpusCoverageIndex, build_coverage_index
 from .models import EventTimeEvidence, GameAnalysis, MoveEvaluation, OpeningResolution
@@ -13,17 +19,21 @@ from .storage import AnalysisStore
 __all__ = [
     "AnalysisOptions",
     "AnalysisStore",
+    "ChessComArchiveBindingReport",
+    "CorpusCoverageIndex",
     "CorpusIntakeReport",
     "CorpusRepairReport",
-    "CorpusCoverageIndex",
     "EventTimeEvidence",
     "GameAnalysis",
     "MoveEvaluation",
     "OpeningResolution",
     "PlayerEventStartSnapshot",
+    "PlayerPregameSnapshot",
     "analyze_pgn_file",
+    "bind_chesscom_archive",
     "build_coverage_index",
     "build_player_event_start_snapshot",
+    "build_player_pregame_snapshot",
     "intake_corpus",
     "opening_corpus_metadata",
     "repair_corpus",

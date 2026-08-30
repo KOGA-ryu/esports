@@ -127,8 +127,62 @@ player statistics calculated from admitted games only.
 This is deliberately named an event-start snapshot. PGN alone does not prove
 when a game finished or when its result and engine measurements became
 available, so the snapshot makes no operational or pregame-evidence claim. A
-future source adapter with authenticated end times can add that stronger clock
-without relabeling this one.
+separate completion-source adapter adds the stronger clock described below
+without relabeling this weaker snapshot.
+
+## Completion-aware pregame snapshots
+
+Chess.com monthly archive JSON includes a source-provided `end_time`. Bind one
+of those raw archive responses to matching stored analyses with a read-only dry
+run first:
+
+```bash
+.venv/bin/chess-analysis bind-chesscom archive.json \
+  --database corpus.sqlite3
+```
+
+Execute the binding explicitly:
+
+```bash
+.venv/bin/chess-analysis bind-chesscom archive.json \
+  --database corpus.sqlite3 \
+  --execute
+```
+
+The adapter hashes the complete raw JSON document, legally replays every
+standard-chess PGN, and requires the stable game identity, players, result,
+time control, start position, and move sequence to match the stored analysis.
+Variants remain counted but are not bound. Unmatched standard games remain
+visible in the report. The command never downloads data or starts Stockfish.
+
+Execution records when the engine first observed and validated that exact
+local document. It deliberately does not use file creation or modification
+times as a historical retrieval clock. Rebinding identical bytes is an exact
+reuse and keeps the earlier observation. Conflicting source game keys or end
+times are rejected.
+
+Once completion evidence is bound, build a strict local operational snapshot:
+
+```bash
+.venv/bin/chess-analysis pregame-snapshot \
+  --database corpus.sqlite3 \
+  --player hikaru \
+  --cutoff-utc 2026-08-29T12:00:00Z
+```
+
+A game is admitted only when all three clocks are strictly earlier than the
+cutoff: Chess.com's source-provided game end, local source observation, and the
+database's current analysis-record time. Equality on any clock is excluded.
+The effective availability time is their maximum, and every excluded game
+retains its blocking clocks. Multiple consistent source lineages remain stored;
+the snapshot reports their count and deterministically selects the lineage with
+the earliest effective availability.
+
+This is a local research provenance boundary, not cryptographic proof that an
+arbitrary file originated at Chess.com. The raw bytes and their hash are bound,
+and the `end_time` is treated as a provider-attributed source claim. A future
+direct HTTPS acquisition receipt can strengthen origin authentication without
+changing the conservative three-clock admission rule.
 
 ## Storage choice
 

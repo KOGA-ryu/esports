@@ -37,6 +37,71 @@ class ParsedGame:
     source_path: Path
 
 
+def _read_pgn_text(
+    text: str,
+    *,
+    source_file_sha256: str,
+    source_file_byte_count: int,
+    source_path: Path,
+    first_source_game_ordinal: int = 1,
+    reject_empty_games: bool = False,
+) -> tuple[ParsedGame, ...]:
+    if not isinstance(text, str):
+        raise TypeError("PGN text must be a string")
+    if (
+        len(source_file_sha256) != 64
+        or any(character not in "0123456789abcdef" for character in source_file_sha256)
+    ):
+        raise ValueError("PGN source file SHA-256 is invalid")
+    if source_file_byte_count <= 0:
+        raise ValueError("PGN source file byte count must be positive")
+    if not isinstance(source_path, Path) or not source_path.is_absolute():
+        raise ValueError("PGN source path must be explicit and absolute")
+    if first_source_game_ordinal <= 0:
+        raise ValueError("PGN source game ordinal must be positive")
+
+    stream = io.StringIO(text)
+    output: list[ParsedGame] = []
+    while True:
+        start_offset = stream.tell()
+        game = chess.pgn.read_game(stream)
+        if game is None:
+            break
+        end_offset = stream.tell()
+        if game.errors:
+            raise ValueError(f"PGN contains an invalid game: {game.errors[0]}")
+        moves = tuple(game.mainline_moves())
+        if not moves:
+            if reject_empty_games:
+                raise ValueError("embedded PGN contains a game without moves")
+            continue
+        if _mainline_token_count(text[start_offset:end_offset]) != len(moves):
+            raise ValueError("PGN contains unparsed or incomplete movetext")
+        normalized = game.accept(
+            chess.pgn.StringExporter(
+                headers=True,
+                variations=False,
+                comments=True,
+            )
+        )
+        output.append(
+            ParsedGame(
+                game=game,
+                moves=moves,
+                source_pgn_sha256=hashlib.sha256(
+                    normalized.encode("utf-8")
+                ).hexdigest(),
+                source_file_sha256=source_file_sha256,
+                source_file_byte_count=source_file_byte_count,
+                source_game_ordinal=first_source_game_ordinal + len(output),
+                source_path=source_path,
+            )
+        )
+    if not output:
+        raise ValueError("PGN contains no complete move records")
+    return tuple(output)
+
+
 def _canonical_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
@@ -78,45 +143,35 @@ def read_pgn_file(path: Path) -> tuple[ParsedGame, ...]:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ValueError("PGN must be UTF-8") from exc
-    file_digest = hashlib.sha256(raw).hexdigest()
-    stream = io.StringIO(text)
-    output: list[ParsedGame] = []
-    while True:
-        start_offset = stream.tell()
-        game = chess.pgn.read_game(stream)
-        if game is None:
-            break
-        end_offset = stream.tell()
-        if game.errors:
-            raise ValueError(f"PGN contains an invalid game: {game.errors[0]}")
-        moves = tuple(game.mainline_moves())
-        if not moves:
-            continue
-        if _mainline_token_count(text[start_offset:end_offset]) != len(moves):
-            raise ValueError("PGN contains unparsed or incomplete movetext")
-        normalized = game.accept(
-            chess.pgn.StringExporter(
-                headers=True,
-                variations=False,
-                comments=True,
-            )
-        )
-        output.append(
-            ParsedGame(
-                game=game,
-                moves=moves,
-                source_pgn_sha256=hashlib.sha256(
-                    normalized.encode("utf-8")
-                ).hexdigest(),
-                source_file_sha256=file_digest,
-                source_file_byte_count=len(raw),
-                source_game_ordinal=len(output) + 1,
-                source_path=path.expanduser().absolute(),
-            )
-        )
-    if not output:
-        raise ValueError("PGN contains no complete move records")
-    return tuple(output)
+    return _read_pgn_text(
+        text,
+        source_file_sha256=hashlib.sha256(raw).hexdigest(),
+        source_file_byte_count=len(raw),
+        source_path=path.expanduser().absolute(),
+    )
+
+
+def read_single_pgn_text(
+    text: str,
+    *,
+    source_file_sha256: str,
+    source_file_byte_count: int,
+    source_game_ordinal: int,
+    source_path: Path,
+) -> ParsedGame:
+    """Parse one PGN embedded in a larger content-addressed source document."""
+
+    games = _read_pgn_text(
+        text,
+        source_file_sha256=source_file_sha256,
+        source_file_byte_count=source_file_byte_count,
+        source_path=source_path,
+        first_source_game_ordinal=source_game_ordinal,
+        reject_empty_games=True,
+    )
+    if len(games) != 1:
+        raise ValueError("embedded PGN must contain exactly one complete game")
+    return games[0]
 
 
 def _material_cp(board: chess.Board, color: chess.Color) -> int:

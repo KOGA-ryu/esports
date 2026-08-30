@@ -4,9 +4,10 @@ import hashlib
 import json
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Iterator
+from typing import Iterable, Iterator
 
 from .models import GameAnalysis
 
@@ -52,11 +53,46 @@ CREATE TABLE IF NOT EXISTS intake_attempts (
     errors_json TEXT NOT NULL,
     observed_at_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS source_availability (
+    source_kind TEXT NOT NULL,
+    source_document_sha256 TEXT NOT NULL,
+    source_document_byte_count INTEGER NOT NULL,
+    source_path TEXT NOT NULL,
+    source_game_ordinal INTEGER NOT NULL,
+    source_game_key TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    source_pgn_sha256 TEXT NOT NULL,
+    source_end_time_utc TEXT NOT NULL,
+    game_id TEXT NOT NULL REFERENCES game_analyses(game_id) ON DELETE CASCADE,
+    observed_at_utc TEXT NOT NULL,
+    PRIMARY KEY (source_kind, source_document_sha256, source_game_ordinal)
+);
+CREATE INDEX IF NOT EXISTS source_availability_game_id
+ON source_availability(game_id);
 """
 
 
 def canonical_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _valid_sha256(value: str) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(
+        character in "0123456789abcdef" for character in value
+    )
+
+
+def _canonical_utc(value: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError("UTC timestamp must be a string")
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        try:
+            parsed = datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            raise ValueError("stored UTC timestamp is invalid") from None
+    return parsed.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +117,88 @@ class SourceRecord:
             raise ValueError("source game ordinal must be positive")
         if not isinstance(self.source_path, Path) or not self.source_path.is_absolute():
             raise ValueError("source path must be explicit and absolute")
+
+
+@dataclass(frozen=True, slots=True)
+class StoredAnalysisRecord:
+    analysis: GameAnalysis
+    recorded_at_utc: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.analysis, GameAnalysis):
+            raise TypeError("stored analysis record requires a GameAnalysis")
+        if _canonical_utc(self.recorded_at_utc) != self.recorded_at_utc:
+            raise ValueError("analysis recorded clock is not canonical UTC")
+
+
+@dataclass(frozen=True, slots=True)
+class SourceAvailabilityBinding:
+    game_id: str
+    source_kind: str
+    source_document_sha256: str
+    source_document_byte_count: int
+    source_path: Path = field(compare=False)
+    source_game_ordinal: int
+    source_game_key: str
+    source_url: str
+    source_pgn_sha256: str
+    source_end_time_utc: str
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.game_id, str)
+            or not self.game_id.startswith("game:")
+            or not _valid_sha256(self.game_id[5:])
+        ):
+            raise ValueError("availability game ID is invalid")
+        if self.source_kind != "chess-com-archive-v1":
+            raise ValueError("availability source kind is unsupported")
+        if not _valid_sha256(self.source_document_sha256):
+            raise ValueError("availability document SHA-256 is invalid")
+        if (
+            isinstance(self.source_document_byte_count, bool)
+            or not isinstance(self.source_document_byte_count, int)
+            or self.source_document_byte_count <= 0
+        ):
+            raise ValueError("availability document byte count must be positive")
+        if (
+            isinstance(self.source_game_ordinal, bool)
+            or not isinstance(self.source_game_ordinal, int)
+            or self.source_game_ordinal <= 0
+        ):
+            raise ValueError("availability source game ordinal must be positive")
+        if not isinstance(self.source_path, Path) or not self.source_path.is_absolute():
+            raise ValueError("availability source path must be explicit and absolute")
+        if (
+            not isinstance(self.source_game_key, str)
+            or not self.source_game_key
+            or self.source_game_key != self.source_game_key.strip()
+        ):
+            raise ValueError("availability source game key is invalid")
+        if (
+            not isinstance(self.source_url, str)
+            or not self.source_url
+            or self.source_url != self.source_url.strip()
+        ):
+            raise ValueError("availability source URL is invalid")
+        if not _valid_sha256(self.source_pgn_sha256):
+            raise ValueError("availability PGN SHA-256 is invalid")
+        if _canonical_utc(self.source_end_time_utc) != self.source_end_time_utc:
+            raise ValueError("availability source end clock is not canonical UTC")
+
+
+@dataclass(frozen=True, slots=True)
+class StoredSourceAvailability:
+    binding: SourceAvailabilityBinding
+    observed_at_utc: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.binding, SourceAvailabilityBinding):
+            raise TypeError("stored availability requires a source binding")
+        if _canonical_utc(self.observed_at_utc) != self.observed_at_utc:
+            raise ValueError("source observation clock is not canonical UTC")
+        if self.binding.source_end_time_utc > self.observed_at_utc:
+            raise ValueError("source was observed before its reported game end")
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,6 +369,119 @@ class AnalysisStore:
             self._insert_source(connection, game_id, source)
             return "created" if connection.total_changes > before else "reused"
 
+    def record_source_availability(
+        self,
+        bindings: Iterable[SourceAvailabilityBinding],
+    ) -> tuple[str, ...]:
+        values = tuple(bindings)
+        for binding in values:
+            if not isinstance(binding, SourceAvailabilityBinding):
+                raise TypeError("source availability binding has the wrong type")
+            binding.__post_init__()
+        identities = {
+            (
+                binding.source_kind,
+                binding.source_document_sha256,
+                binding.source_game_ordinal,
+            )
+            for binding in values
+        }
+        if len(identities) != len(values):
+            raise ValueError("source availability input repeats a document ordinal")
+        if not values:
+            return ()
+
+        statuses: list[str] = []
+        with self._connect(write=True) as connection:
+            observed_at_utc = str(
+                connection.execute(
+                    "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"
+                ).fetchone()[0]
+            )
+            for binding in values:
+                if binding.source_end_time_utc > observed_at_utc:
+                    raise ValueError("Chess.com source reports an end time in the future")
+                game_exists = connection.execute(
+                    "SELECT 1 FROM game_analyses WHERE game_id = ?",
+                    (binding.game_id,),
+                ).fetchone()
+                if game_exists is None:
+                    raise ValueError("cannot bind availability to an unknown game")
+
+                same_identity = connection.execute(
+                    "SELECT source_document_byte_count, source_game_key, source_url, "
+                    "source_pgn_sha256, source_end_time_utc, game_id "
+                    "FROM source_availability WHERE source_kind = ? "
+                    "AND source_document_sha256 = ? AND source_game_ordinal = ?",
+                    (
+                        binding.source_kind,
+                        binding.source_document_sha256,
+                        binding.source_game_ordinal,
+                    ),
+                ).fetchone()
+                expected = (
+                    binding.source_document_byte_count,
+                    binding.source_game_key,
+                    binding.source_url,
+                    binding.source_pgn_sha256,
+                    binding.source_end_time_utc,
+                    binding.game_id,
+                )
+                if same_identity is not None:
+                    if tuple(same_identity) != expected:
+                        raise ValueError("source availability document identity conflicts")
+                    statuses.append("reused")
+                    continue
+
+                source_key_rows = connection.execute(
+                    "SELECT game_id, source_url, source_end_time_utc "
+                    "FROM source_availability WHERE source_kind = ? "
+                    "AND source_game_key = ?",
+                    (binding.source_kind, binding.source_game_key),
+                ).fetchall()
+                if any(
+                    tuple(row)
+                    != (
+                        binding.game_id,
+                        binding.source_url,
+                        binding.source_end_time_utc,
+                    )
+                    for row in source_key_rows
+                ):
+                    raise ValueError("Chess.com source game key conflicts with prior evidence")
+
+                end_rows = connection.execute(
+                    "SELECT DISTINCT source_end_time_utc FROM source_availability "
+                    "WHERE source_kind = ? AND game_id = ?",
+                    (binding.source_kind, binding.game_id),
+                ).fetchall()
+                if any(str(row[0]) != binding.source_end_time_utc for row in end_rows):
+                    raise ValueError("Chess.com game end time conflicts with prior evidence")
+
+                connection.execute(
+                    "INSERT INTO source_availability "
+                    "(source_kind, source_document_sha256, "
+                    "source_document_byte_count, source_path, source_game_ordinal, "
+                    "source_game_key, source_url, source_pgn_sha256, "
+                    "source_end_time_utc, game_id, observed_at_utc) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        binding.source_kind,
+                        binding.source_document_sha256,
+                        binding.source_document_byte_count,
+                        str(binding.source_path),
+                        binding.source_game_ordinal,
+                        binding.source_game_key,
+                        binding.source_url,
+                        binding.source_pgn_sha256,
+                        binding.source_end_time_utc,
+                        binding.game_id,
+                        observed_at_utc,
+                    ),
+                )
+                statuses.append("created")
+        return tuple(statuses)
+
     def record_intake_file(self, record: IntakeFileRecord) -> None:
         record.__post_init__()
         with self._connect(write=True) as connection:
@@ -324,6 +555,59 @@ class AnalysisStore:
             if not isinstance(value, dict):
                 raise ValueError("stored analysis is not a JSON object")
             yield GameAnalysis.from_mapping(value)
+
+    def analyses_with_recorded_at(self) -> Iterator[StoredAnalysisRecord]:
+        with self._connect(write=False) as connection:
+            rows = connection.execute(
+                "SELECT payload_sha256, payload_json, inserted_at_utc "
+                "FROM game_analyses ORDER BY game_id"
+            ).fetchall()
+        for expected_digest, payload, inserted_at_utc in rows:
+            actual_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            if actual_digest != expected_digest:
+                raise ValueError("stored analysis payload hash does not match")
+            value = json.loads(payload)
+            if not isinstance(value, dict):
+                raise ValueError("stored analysis is not a JSON object")
+            yield StoredAnalysisRecord(
+                analysis=GameAnalysis.from_mapping(value),
+                recorded_at_utc=_canonical_utc(str(inserted_at_utc)),
+            )
+
+    def source_availability_records(self) -> tuple[StoredSourceAvailability, ...]:
+        with self._connect(write=False) as connection:
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'source_availability'"
+            ).fetchone()
+            if exists is None:
+                return ()
+            rows = connection.execute(
+                "SELECT game_id, source_kind, source_document_sha256, "
+                "source_document_byte_count, source_path, source_game_ordinal, "
+                "source_game_key, source_url, source_pgn_sha256, "
+                "source_end_time_utc, observed_at_utc "
+                "FROM source_availability ORDER BY game_id, observed_at_utc, "
+                "source_document_sha256, source_game_ordinal"
+            ).fetchall()
+        return tuple(
+            StoredSourceAvailability(
+                binding=SourceAvailabilityBinding(
+                    game_id=str(row[0]),
+                    source_kind=str(row[1]),
+                    source_document_sha256=str(row[2]),
+                    source_document_byte_count=int(row[3]),
+                    source_path=Path(str(row[4])),
+                    source_game_ordinal=int(row[5]),
+                    source_game_key=str(row[6]),
+                    source_url=str(row[7]),
+                    source_pgn_sha256=str(row[8]),
+                    source_end_time_utc=_canonical_utc(str(row[9])),
+                ),
+                observed_at_utc=_canonical_utc(str(row[10])),
+            )
+            for row in rows
+        )
 
     def count(self) -> int:
         with self._connect(write=False) as connection:

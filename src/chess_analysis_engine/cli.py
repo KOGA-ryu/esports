@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+from .availability import bind_chesscom_archive, build_player_pregame_snapshot
 from .corpus import intake_corpus
 from .coverage import build_coverage_index
 from .engine import EnginePolicy
@@ -87,6 +88,27 @@ def _parser() -> argparse.ArgumentParser:
     snapshot.add_argument("--player", required=True)
     snapshot.add_argument("--cutoff-utc", required=True)
     snapshot.add_argument("--output", type=Path)
+
+    bind_chesscom = commands.add_parser(
+        "bind-chesscom",
+        help="bind Chess.com end-time evidence to stored games",
+    )
+    bind_chesscom.add_argument("archive_json", type=Path)
+    bind_chesscom.add_argument("--database", required=True, type=Path)
+    bind_chesscom.add_argument(
+        "--execute",
+        action="store_true",
+        help="record matching source clocks; default is a read-only dry run",
+    )
+
+    pregame = commands.add_parser(
+        "pregame-snapshot",
+        help="build a strict local snapshot from prior completed games",
+    )
+    pregame.add_argument("--database", required=True, type=Path)
+    pregame.add_argument("--player", required=True)
+    pregame.add_argument("--cutoff-utc", required=True)
+    pregame.add_argument("--output", type=Path)
 
     coverage = commands.add_parser(
         "coverage", help="show analysis, engine, opening, and intake coverage"
@@ -197,6 +219,30 @@ def _snapshot(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _bind_chesscom(arguments: argparse.Namespace) -> int:
+    report = bind_chesscom_archive(
+        AnalysisStore(arguments.database),
+        arguments.archive_json,
+        dry_run=not arguments.execute,
+    )
+    _print(report.to_mapping())
+    return 0
+
+
+def _pregame_snapshot(arguments: argparse.Namespace) -> int:
+    value = build_player_pregame_snapshot(
+        AnalysisStore(arguments.database),
+        player=arguments.player,
+        cutoff_utc=parse_cutoff_utc(arguments.cutoff_utc),
+    ).to_mapping()
+    raw = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if arguments.output is None:
+        sys.stdout.write(raw)
+    else:
+        arguments.output.write_text(raw, encoding="utf-8")
+    return 0
+
+
 def _coverage(arguments: argparse.Namespace) -> int:
     value = build_coverage_index(AnalysisStore(arguments.database)).to_mapping()
     raw = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
@@ -228,6 +274,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _summary(arguments)
         if arguments.command == "snapshot":
             return _snapshot(arguments)
+        if arguments.command == "bind-chesscom":
+            return _bind_chesscom(arguments)
+        if arguments.command == "pregame-snapshot":
+            return _pregame_snapshot(arguments)
         if arguments.command == "coverage":
             return _coverage(arguments)
         if arguments.command == "game":
